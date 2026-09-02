@@ -1,4 +1,5 @@
 import Foundation
+import CSandbox
 
 public enum Paths {
     public static var home: String { NSHomeDirectory() }
@@ -12,7 +13,7 @@ public enum Paths {
     public static var lockStatePath: String { stateDir + "/lock.json" }
     public static var eventLogPath: String { stateDir + "/events.log" }
 
-    public static func expand(_ p: String) -> String {
+    public static func expand(_ p: String, home: String = Paths.home) -> String {
         var s = p
         if s == "~" { s = home } else if s.hasPrefix("~/") { s = home + String(s.dropFirst(1)) }
         return (s as NSString).standardizingPath
@@ -55,6 +56,16 @@ public enum Paths {
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: p, isDirectory: &isDir) && isDir.boolValue
     }
+
+    /// Owner (uid, gid) of a path, or nil if it cannot be stat'ed.
+    public static func owner(of p: String) -> (uid: Int, gid: Int)? {
+        var u: Int32 = -1, g: Int32 = -1
+        guard csb_path_owner(p, &u, &g) == 0 else { return nil }
+        return (Int(u), Int(g))
+    }
+
+    /// Effective root: the `--system` daemon and `install --system` run this way.
+    public static var isRoot: Bool { geteuid() == 0 }
 
     /// POSIX permission bits of a path, or nil if it cannot be stat'ed.
     public static func mode(of p: String) -> mode_t? {

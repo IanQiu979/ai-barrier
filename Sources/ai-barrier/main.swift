@@ -28,7 +28,7 @@ func parse(_ args: [String]) -> Options {
         if a == "--" { o.passthrough = Array(args[(i + 1)...]); break }
         if a.hasPrefix("--") {
             let name = String(a.dropFirst(2))
-            let valued = ["config", "folder", "tool", "ignore-pid", "action"]
+            let valued = ["config", "folder", "tool", "ignore-pid", "action", "system-root", "user", "log"]
             if valued.contains(name), i + 1 < args.count {
                 if name == "ignore-pid" { o.values[name] = (o.values[name].map { $0 + "," } ?? "") + args[i + 1] }
                 else { o.values[name] = args[i + 1] }
@@ -40,8 +40,26 @@ func parse(_ args: [String]) -> Options {
         }
         i += 1
     }
-    o.configPath = o.values["config"].map(Paths.expand)
+    o.configPath = o.values["config"].map { Paths.expand($0) }
+    if let r = o.values["system-root"] { setenv("AI_BARRIER_SYSTEM_ROOT", Paths.expand(r), 1) }
     return o
+}
+
+/// The real system layout, or the harness one (`--system-root` / `AI_BARRIER_SYSTEM_ROOT`).
+var systemLayout: SystemLayout { SystemLayout.current }
+
+/// The captain's config: `--config`, else `AI_BARRIER_CONFIG`, else the stock path in *their* home
+/// (under sudo `Config.defaultPath` would be root's).
+func userConfigPath(_ o: Options, _ account: Account) -> String {
+    if let p = o.configPath { return p }
+    if let e = ProcessInfo.processInfo.environment["AI_BARRIER_CONFIG"], !e.isEmpty { return Paths.expand(e, home: account.home) }
+    return account.home + "/.config/ai-barrier/config.json"
+}
+
+/// The login user the daemon protects a folder for: `--user`, else who typed `sudo`, else us.
+func captainAccount(_ o: Options) -> Account {
+    if let u = o.values["user"] { return Account.lookup(name: u) ?? { fail("unknown user \(u)") }() }
+    return Account.invoking() ?? { fail("cannot determine the login user; pass --user <name>") }()
 }
 
 func processHits(config: Config, ignoring: Set<pid_t>) -> [ToolMatcher.Hit] {
@@ -103,8 +121,15 @@ func cmdStatus(_ o: Options) {
     print("  folder    \(folder)  (\(fdesc))")
     print("  shims     \(Paths.shimDir)  (on PATH: \(Installers.shimsOnPath ? "yes" : "no — add it first in PATH"))")
     print("  watcher   action=\(cfg.watcher.blockAction.rawValue) poll=\(cfg.watcher.pollIntervalMs)ms (\(cfg.watcher.lockedPollIntervalMs)ms while locked) notify=\(cfg.watcher.notify)")
-    print("  autostart \(autostartSummary())")
-    print("  events    \(Paths.eventLogPath)")
+    let layout = systemLayout
+    if layout.isInstalled {
+        let st = SystemInstall.daemonStatus(layout: layout)
+        print("  system    \(st.pid.map { "root daemon running (pid \($0))" } ?? "root daemon installed but not running") — \(layout.daemonPlistPath); `ai-barrier doctor` for details")
+        print("  events    \(layout.eventLogPath)")
+    } else {
+        print("  autostart \(autostartSummary())")
+        print("  events    \(Paths.eventLogPath)")
+    }
     print("")
     let hits = processHits(config: cfg, ignoring: [getpid()])
     for t in cfg.tools {
@@ -257,6 +282,8 @@ func cmdWatch(_ o: Options) {
     }
     var cfg: Config
     do { cfg = try Config.load(path: o.configPath) } catch { park("\(error)") }
+    let system = o.flags.contains("system")
+    if system && !Paths.isRoot { fail("watch --system must run as root (it is what the LaunchDaemon from `install --system` runs)") }
     if let a = o.values["action"] {
         guard let act = BlockAction(rawValue: a) else { fail("--action must be lock or kill") }
         cfg.watcher.blockAction = act
@@ -276,8 +303,82 @@ func cmdWatch(_ o: Options) {
     }
     let w = Watcher(config: cfg, sink: sink, ignoredPids: ignore)
     w.oneShot = o.flags.contains("once")
+    var stream: FSUsageStream?
+    if system {
+        w.allUsers = true
+        let s = FSUsageStream()
+        do { try s.start(); w.accessSource = s; stream = s }
+        catch { sink.emit(Event(kind: "attribution-lost", detail: "fs_usage could not start: \(error); reads will not be attributed")) }
+    }
     installSignalHandlers()
     w.run(stopFlag: { stopRequested })
+    stream?.stop()
+}
+
+func cmdInstall(_ o: Options) {
+    guard o.flags.contains("system") else { fail("usage: sudo ai-barrier install --system [--config <path>] [--user <login>]") }
+    guard Paths.isRoot else { fail("install --system needs root: sudo ai-barrier install --system") }
+    let layout = systemLayout
+    let account = captainAccount(o)
+    guard account.uid != 0 else { fail("refusing to install for root itself; run via sudo from the login user or pass --user <login>") }
+    // The config is the captain's, so `~` in it means their home, and the copy the daemon reads
+    // must be absolute: root's `~` is /var/root.
+    var cfg: Config
+    do { cfg = try Config.load(path: userConfigPath(o, account)).resolvingHome(account.home) } catch { fail("\(error)") }
+    do { try cfg.validate() } catch { fail("\(error)") }
+    guard cfg.folder != account.home else { fail("refusing to protect the whole home directory") }
+    let source = Installers.selfPath()
+    if Installers.isEphemeralBinary(source) { warnIfEphemeralBinary() }
+    var report: SystemInstall.Report
+    do {
+        report = try SystemInstall.installFiles(config: cfg, layout: layout, sourceBinary: source)
+        SystemInstall.retireUserAgent(account: account, report: &report)
+        let np = try SystemInstall.installNotifyAgent(layout: layout, account: account)
+        report.note("notify   \(np) (\(account.name), LaunchAgent \(layout.notifyLabel))")
+        try SystemInstall.activate(layout: layout, account: account, report: &report)
+    } catch { fail("\(error)") }
+    print("AI Barrier system install for \(account.name) (uid \(account.uid)), protecting \(cfg.folder)")
+    report.lines.forEach { print("  " + $0) }
+    print("""
+
+    The daemon runs as root: `launchctl bootout`, `kill`, editing \(layout.configPath) and chmod-ing a locked
+    folder all fail for \(account.name). Reads inside the folder are attributed per tool in \(layout.eventLogPath).
+    Re-run `sudo ai-barrier install --system` after changing your config; `sudo ai-barrier uninstall --system` reverts.
+    Shims/launchers should point at the root-owned binary: `\(layout.binaryPath) shim install` (as \(account.name)).
+    """)
+}
+
+func cmdUninstall(_ o: Options) {
+    guard o.flags.contains("system") else { fail("usage: sudo ai-barrier uninstall --system [--user <login>]") }
+    guard Paths.isRoot else { fail("uninstall --system needs root: sudo ai-barrier uninstall --system") }
+    let layout = systemLayout
+    guard layout.isInstalled || Paths.exists(layout.binaryPath) else { print("no system install at \(layout.daemonPlistPath)"); return }
+    let account = Account.invoking().flatMap { $0.uid == 0 ? nil : $0 } ?? o.values["user"].flatMap(Account.lookup(name:))
+    do {
+        let r = try SystemInstall.uninstall(layout: layout, account: account)
+        r.lines.forEach { print("  " + $0) }
+        if account == nil { print("  (no login user known; pass --user <login> to also remove the notify agent)") }
+    } catch { fail("\(error)") }
+}
+
+func cmdDoctor(_ o: Options) {
+    let account = captainAccount(o)
+    let cfg = try? Config.load(path: userConfigPath(o, account))
+    let checks = Doctor.run(config: cfg, layout: systemLayout, account: account)
+    print("AI Barrier doctor (\(account.name))")
+    checks.forEach { print($0.line) }
+    let fails = checks.filter { $0.verdict == .fail }.count
+    let warns = checks.filter { $0.verdict == .warn }.count
+    print(fails == 0 ? "\nOK: \(warns) warning\(warns == 1 ? "" : "s")." : "\n\(fails) check\(fails == 1 ? "" : "s") FAILED, \(warns) warning\(warns == 1 ? "" : "s").")
+    exit(fails == 0 ? 0 : 1)
+}
+
+func cmdNotifyAgent(_ o: Options) {
+    let log = o.values["log"].map { Paths.expand($0) } ?? systemLayout.eventLogPath
+    let agent = NotifyAgent(logPath: log)
+    if o.flags.contains("once") { agent.seekToEnd(); return }
+    installSignalHandlers()
+    agent.run(stopFlag: { stopRequested })
 }
 
 func cmdLock(_ o: Options) {
@@ -287,6 +388,11 @@ func cmdLock(_ o: Options) {
 
 func cmdUnlock(_ o: Options) {
     let cfg = loadConfig(o)
+    let layout = systemLayout
+    if !Paths.isRoot, FolderLock.state() == nil, Paths.exists(layout.lockStatePath) {
+        fail("\(cfg.folder) is locked by the root daemon (state in \(layout.lockStatePath)); it unlocks when the tool exits, or: sudo \(layout.binaryPath) unlock --config \(layout.configPath)")
+    }
+    if Paths.isRoot, FolderLock.state() == nil, Paths.exists(layout.lockStatePath) { setenv("AI_BARRIER_HOME", layout.stateDir, 1) }
     do {
         if try FolderLock.unlock(cfg.folder) { print("unlocked \(cfg.folder)") } else { print("not locked") }
     } catch { fail("\(error)") }
@@ -326,7 +432,7 @@ func cmdLauncher(_ o: Options) {
         // Only a non-default config path / state dir needs baking in; the defaults resolve at run time.
         let env = ProcessInfo.processInfo.environment
         let stockConfig = Paths.home + "/.config/ai-barrier/config.json"
-        let configPath = (o.configPath ?? env["AI_BARRIER_CONFIG"].map(Paths.expand)).flatMap { $0 == stockConfig ? nil : $0 }
+        let configPath = (o.configPath ?? env["AI_BARRIER_CONFIG"].map { Paths.expand($0) }).flatMap { $0 == stockConfig ? nil : $0 }
         let home = env["AI_BARRIER_HOME"]
         for t in tools where t.appPath != nil {
             do { let b = try Installers.installLauncher(tool: t, configPath: configPath, homeOverride: home); made.append(b); print("wrote \(b)") } catch { fail("\(error)") }
@@ -443,6 +549,10 @@ func usage() -> Never {
                                        fallback: detect tools started outside the barrier and react
       autostart install|start|stop|remove|status
                                        LaunchAgent so `ai-barrier watch` runs at login (and on volume mount)
+      install --system                 (sudo) root LaunchDaemon + root-owned binary/config/lock state, fs_usage
+                                       read attribution, per-user notify agent; supersedes autostart
+      uninstall --system               (sudo) stop and remove all of the above, restoring the folder
+      doctor                           ownership, daemon state, shim order on PATH, unshimmed tools (exit 1 on FAIL)
       lock | unlock                    manually apply / clear the watcher's folder lock
       tcc reset [tool-id]              revoke Documents/Desktop/Downloads grants (folder must live there)
 
@@ -465,5 +575,9 @@ case "unlock": cmdUnlock(opts)
 case "shim": cmdShim(opts)
 case "launcher": cmdLauncher(opts)
 case "tcc": cmdTcc(opts)
+case "install": cmdInstall(opts)
+case "uninstall": cmdUninstall(opts)
+case "doctor": cmdDoctor(opts)
+case "notify-agent": cmdNotifyAgent(opts)
 default: usage()
 }

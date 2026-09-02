@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <sys/proc_info.h>
 #include <sys/sysctl.h>
+#include <sys/stat.h>
 
 enum { SANDBOX_FILTER_NONE = 0, SANDBOX_FILTER_PATH = 1 };
 #define SANDBOX_CHECK_NO_REPORT 0x40000000
@@ -82,6 +83,21 @@ int csb_pid_open_paths(int pid, char *buf, int cap) {
     }
     free(fds);
     return used;
+}
+
+int csb_pid_has_thread(int pid, unsigned long long tid) {
+    // kdebug (and so fs_usage's "Name.tid") uses the 64-bit unique thread id, the one
+    // pthread_threadid_np() reports. PROC_PIDTHREADID64INFO looks a thread up by exactly that id
+    // and fails when it does not belong to `pid` (PROC_PIDLISTTHREADS returns port handles, not ids).
+    struct proc_threadinfo ti;
+    return proc_pidinfo(pid, PROC_PIDTHREADID64INFO, tid, &ti, sizeof ti) == (int)sizeof ti;
+}
+
+int csb_path_owner(const char *path, int *uid, int *gid) {
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+    *uid = (int)st.st_uid; *gid = (int)st.st_gid;
+    return 0;
 }
 
 int csb_pid_args(int pid, char *buf, int cap, int max_args) {

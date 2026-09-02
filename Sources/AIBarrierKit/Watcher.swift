@@ -7,12 +7,25 @@ import Foundation
 ///     configured block action (lock the folder / kill the process);
 ///  3. for alert-mode tools, notify on start and whenever a process holds an open file or its
 ///     working directory inside the folder (the only access evidence available without root);
-///  4. re-apply the lock if something removed it.
+///  4. re-apply the lock if something removed it;
+///  5. (root mode) turn the `fs_usage` stream into `access` events: which tool read which file.
 public final class Watcher {
     public let config: Config
     public let sink: EventSink
     public var ignoredPids: Set<pid_t>
     public var oneShot = false
+    /// Scan every user's processes (root daemon) instead of only our own uid's.
+    public var allUsers = false
+    /// Where `access` records come from; nil (non-root) means only open-handle evidence.
+    public var accessSource: AccessSource? {
+        didSet { if let s = accessSource { ignoredPids.formUnion(s.ownPids) } }
+    }
+    public var now: () -> Date = Date.init
+
+    private var fdPaths: [String: String] = [:]          // "name.tid:fd" -> path, from open lines
+    private var lastAccess: [String: Date] = [:]         // cooldown per (tool, path, verb, denied)
+    private var reportedSourceFailure = false
+    private var unattributed = 0
 
     private var knownPids: Set<pid_t> = []
     private var offendingTools: Set<String> = []
@@ -52,8 +65,9 @@ public final class Watcher {
         ticks += 1
         let folder = config.folder
         var r = TickResult()
-        let procs = ProcessScanner.snapshot()
+        let procs = ProcessScanner.snapshot(uid: allUsers ? nil : Int(getuid()))
         r.hits = ToolMatcher.hits(in: procs, tools: config.tools, ignoring: ignoredPids)
+        processAccessRecords(procs: procs, hits: r.hits, folder: folder)
         let current = Set(r.hits.map { $0.process.pid })
 
         var offending: [String: ToolMatcher.Hit] = [:]
@@ -147,6 +161,52 @@ public final class Watcher {
         return r
     }
 
+    /// Root mode: every traced syscall on a path inside the folder becomes one `access` event per
+    /// (tool, file, verb) per cooldown window. A `read`/`write` line carries only the fd, so the
+    /// path is remembered from that thread's `open`. Records nobody can be blamed for (a process
+    /// that is not a tool or a tool descendant) are counted, not reported.
+    private func processAccessRecords(procs: [ProcessRecord], hits: [ToolMatcher.Hit], folder: String) {
+        guard let source = accessSource else { return }
+        if let f = source.failure, !reportedSourceFailure {
+            reportedSourceFailure = true
+            sink.emit(Event(kind: "attribution-lost", detail: "\(f); reads are no longer attributed (kernel verdicts and the lock still apply)"))
+        }
+        let records = source.drain()
+        if records.isEmpty { return }
+        let roots = Set([folder, Paths.realpath(folder)])
+        let inside = { (p: String) in roots.contains { Paths.isInside(p, folder: $0) } }
+        var candidates: [AccessAttributor.Candidate]? = nil
+        for rec in records {
+            let key = "\(rec.processName).\(rec.tid):\(rec.fd ?? -1)"
+            var path = rec.path
+            if path == nil, rec.fd != nil { path = fdPaths[key] }
+            if rec.call.lowercased().hasPrefix("close") { fdPaths[key] = nil; continue }
+            guard let p = path, inside(p) else { continue }
+            if rec.call.lowercased().hasPrefix("open"), rec.errno == nil, rec.fd != nil { fdPaths[key] = p }
+            guard let verb = rec.verb else { continue }
+            if candidates == nil { candidates = AccessAttributor.candidates(procs: procs, hits: hits, ignoring: ignoredPids) }
+            guard let who = AccessAttributor.attribute(rec, candidates: candidates!) else { unattributed += 1; continue }
+            let denied = rec.errno != nil
+            let ck = "\(who.tool.id)|\(p)|\(verb.rawValue)|\(denied)"
+            let t = now()
+            if let last = lastAccess[ck], t.timeIntervalSince(last) < TimeInterval(config.watcher.accessCooldownSec) { continue }
+            lastAccess[ck] = t
+            let file = shortName(p)
+            let verbText: String
+            switch verb { case .read: verbText = "read"; case .listed: verbText = "listed"; case .wrote: verbText = "wrote" }
+            if denied {
+                sink.emit(Event(kind: "access", tool: who.tool.id, path: p, pid: who.pid,
+                                detail: "\(who.tool.name) was denied (\(rec.call), errno \(rec.errno!)) \(verb == .listed ? "listing" : verb == .wrote ? "writing" : "reading") \(file)"))
+            } else {
+                sink.emit(Event(kind: "access", tool: who.tool.id, path: p, pid: who.pid,
+                                detail: "\(who.tool.name) \(verbText) \(file)"),
+                          banner: "\(who.tool.name) \(verbText) \(file) in \(shortName(folder))")
+            }
+        }
+        if lastAccess.count > 4096 { lastAccess = lastAccess.filter { now().timeIntervalSince($0.value) < TimeInterval(config.watcher.accessCooldownSec) } }
+        if fdPaths.count > 4096 { fdPaths.removeAll() }
+    }
+
     private func checkAccess(_ h: ToolMatcher.Hit, folder: String) {
         // The kernel reports symlink-resolved paths (/private/tmp/...), so compare against both forms.
         let roots = Set([folder, Paths.realpath(folder)])
@@ -173,7 +233,7 @@ public final class Watcher {
     public func run(stopFlag: () -> Bool) {
         let idleInterval = UInt32(config.watcher.pollIntervalMs) * 1000
         let lockedInterval = UInt32(min(config.watcher.pollIntervalMs, max(config.watcher.lockedPollIntervalMs, 20))) * 1000
-        sink.emit(Event(kind: "watch-start", detail: "protecting \(config.folder); action=\(config.watcher.blockAction.rawValue); poll=\(config.watcher.pollIntervalMs)ms (\(config.watcher.lockedPollIntervalMs)ms while locked); ignoring pids \(ignoredPids.sorted())"))
+        sink.emit(Event(kind: "watch-start", detail: "protecting \(config.folder); action=\(config.watcher.blockAction.rawValue); poll=\(config.watcher.pollIntervalMs)ms (\(config.watcher.lockedPollIntervalMs)ms while locked); \(allUsers ? "all users; " : "")attribution=\(accessSource == nil ? "off (needs root)" : "fs_usage"); ignoring pids \(ignoredPids.sorted())"))
         while !stopFlag() {
             let r = tick()
             if oneShot { break }
@@ -183,7 +243,7 @@ public final class Watcher {
         if lockedByUs, (try? FolderLock.unlock(config.folder)) == true {
             sink.emit(Event(kind: "unlocked", detail: "watcher exiting; restored mode on \(config.folder)"))
         }
-        sink.emit(Event(kind: "watch-stop", detail: "after \(ticks) ticks"))
+        sink.emit(Event(kind: "watch-stop", detail: "after \(ticks) ticks\(unattributed > 0 ? "; \(unattributed) folder accesses by non-tool processes were not attributed" : "")"))
     }
 
     private func shortName(_ p: String) -> String { (p as NSString).lastPathComponent }

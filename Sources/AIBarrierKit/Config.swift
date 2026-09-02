@@ -91,18 +91,23 @@ public struct WatcherConfig: Codable, Equatable {
     /// See docs/FINDINGS.md "watcher lock blast radius" — the lock itself cannot be scoped any
     /// narrower than the whole folder without root, so shortening its duration is what's left.
     public var lockedPollIntervalMs: Int
+    /// Root mode only: one `access` event per (tool, file, verb) within this many seconds, so an
+    /// editor re-reading a file in a loop, or an indexer walking the folder, is one line per file
+    /// rather than one per syscall.
+    public var accessCooldownSec: Int
 
-    public init(pollIntervalMs: Int = 500, blockAction: BlockAction = .lock, notify: Bool = true, lockedPollIntervalMs: Int = 100) {
+    public init(pollIntervalMs: Int = 500, blockAction: BlockAction = .lock, notify: Bool = true, lockedPollIntervalMs: Int = 100, accessCooldownSec: Int = 10) {
         self.pollIntervalMs = pollIntervalMs; self.blockAction = blockAction; self.notify = notify
-        self.lockedPollIntervalMs = lockedPollIntervalMs
+        self.lockedPollIntervalMs = lockedPollIntervalMs; self.accessCooldownSec = accessCooldownSec
     }
-    enum CodingKeys: String, CodingKey { case pollIntervalMs, blockAction, notify, lockedPollIntervalMs }
+    enum CodingKeys: String, CodingKey { case pollIntervalMs, blockAction, notify, lockedPollIntervalMs, accessCooldownSec }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         pollIntervalMs = try c.decodeIfPresent(Int.self, forKey: .pollIntervalMs) ?? 500
         blockAction = try c.decodeIfPresent(BlockAction.self, forKey: .blockAction) ?? .lock
         notify = try c.decodeIfPresent(Bool.self, forKey: .notify) ?? true
         lockedPollIntervalMs = try c.decodeIfPresent(Int.self, forKey: .lockedPollIntervalMs) ?? 100
+        accessCooldownSec = try c.decodeIfPresent(Int.self, forKey: .accessCooldownSec) ?? 10
     }
 }
 
@@ -125,6 +130,14 @@ public struct Config: Codable, Equatable {
 
     /// Absolute, tilde-expanded protected folder.
     public var folder: String { Paths.expand(protectedFolder) }
+
+    /// The same config with `~` resolved against `home` instead of the current user's: the root
+    /// daemon must never expand the captain's `~/Documents/Private` to `/var/root/…`.
+    public func resolvingHome(_ home: String) -> Config {
+        var c = self
+        c.protectedFolder = Paths.expand(protectedFolder, home: home)
+        return c
+    }
 
     public func tool(id: String) -> ToolSpec? { tools.first { $0.id == id } }
 
@@ -228,6 +241,7 @@ public struct Config: Codable, Equatable {
         }
         if watcher.pollIntervalMs < 50 { throw BarrierError.message("watcher.pollIntervalMs must be >= 50") }
         if watcher.lockedPollIntervalMs < 20 { throw BarrierError.message("watcher.lockedPollIntervalMs must be >= 20") }
+        if watcher.accessCooldownSec < 0 { throw BarrierError.message("watcher.accessCooldownSec must be >= 0") }
     }
 
     public func encoded() throws -> Data {

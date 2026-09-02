@@ -151,7 +151,7 @@ public enum Installers {
     public static func launchAgentPath(dir: String = launchAgentsDir()) -> String { dir + "/\(watchAgentLabel).plist" }
     public static func watchLogPath() -> String { Paths.home + "/Library/Logs/ai-barrier/watch.log" }
 
-    static func xmlEscape(_ s: String) -> String {
+    public static func xmlEscape(_ s: String) -> String {
         s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
          .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
     }
@@ -224,7 +224,7 @@ public enum Installers {
     }
 
     @discardableResult
-    static func launchctl(_ args: [String]) -> (status: Int32, output: String) {
+    public static func launchctl(_ args: [String]) -> (status: Int32, output: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         p.arguments = args

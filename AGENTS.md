@@ -19,6 +19,8 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 - Pure-JS agents (qwen, kimi, pi, gemini) are only visible through argv matching of interpreter processes (`ProcessRecord.scriptPath`); a new npm-based tool needs a `pathPatterns` entry for its package directory. Non-interpreters are deliberately never matched by their arguments.
 - `ai-barrier launch` execs the GUI app in the foreground; in a script run it in the background (or via the wrapper app with `open`) or the step blocks until the app quits. When the plain app is already running it exits 1 instead.
 - Under launchd, `watch --launchd` exits 0 (parks) on a missing config/folder; a non-zero exit is respawned. Keep that contract when adding startup checks.
+- **Root mode needs sudo and must never be tested against the real system paths.** `install --system`, `watch --system`, `fs_usage` and `ktrace` all refuse non-root. Prove root behaviour only through `scripts/acceptance-m1.sh`, which uses `--system-root` (harness labels `*.harness`, scratch config with a single fake `cursor` tool) and removes its daemon on exit. Never `launchctl bootstrap` a plist with the real `dev.ai-barrier.watch` label from a test.
+- `fs_usage -w` prints `Name.<thread id>`, not a pid, and a 16-byte comm name; `AccessAttributor` maps it back via `PROC_PIDTHREADID64INFO` (`PROC_PIDLISTTHREADS` returns handles, not those ids). `FolderLock` as root also `chown`s the folder to root; anything that touches the lock must restore owner *and* mode.
 
 ## Maintaining this file
 

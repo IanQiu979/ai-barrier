@@ -37,8 +37,9 @@ public enum ProcessScanner {
         interpreters.contains(basename) || basename.hasPrefix("python3.")
     }
 
-    /// Snapshot of every process owned by `uid` (default: the current user).
-    public static func snapshot(uid: Int = Int(getuid())) -> [ProcessRecord] {
+    /// Snapshot of every process owned by `uid` (default: the current user; nil = every user,
+    /// which only root can inspect fully — the `--system` daemon's case).
+    public static func snapshot(uid: Int? = Int(getuid())) -> [ProcessRecord] {
         var pids = [Int32](repeating: 0, count: 8192)
         let n = Int(csb_list_pids(&pids, Int32(pids.count)))
         var out: [ProcessRecord] = []
@@ -47,7 +48,8 @@ public enum ProcessScanner {
             let pid = pids[i]
             if pid <= 0 { continue }
             let u = Int(csb_pid_uid(pid))
-            if u != uid { continue }
+            if u < 0 { continue }
+            if let want = uid, u != want { continue }
             _ = csb_pid_path(pid, &buf, Int32(buf.count))
             let path = String(cString: buf)
             _ = csb_pid_name(pid, &buf, Int32(buf.count))

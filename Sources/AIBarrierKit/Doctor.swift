@@ -1,0 +1,147 @@
+import Foundation
+
+/// `ai-barrier doctor`: is the install actually hardened and complete? Ownership of every
+/// root-owned piece, the LaunchDaemon's state, whether the shim dir wins on PATH, and which
+/// catalogued tools are installed on this Mac but not shimmed. Pure reporting; never fixes.
+public enum Doctor {
+    public enum Verdict: String { case pass = "PASS", fail = "FAIL", warn = "WARN", info = "info" }
+
+    public struct Check: Equatable {
+        public var verdict: Verdict
+        public var name: String
+        public var detail: String
+        public init(_ verdict: Verdict, _ name: String, _ detail: String) { self.verdict = verdict; self.name = name; self.detail = detail }
+        public var line: String { "  [\(verdict.rawValue.padding(toLength: 4, withPad: " ", startingAt: 0))] \(name): \(detail)" }
+    }
+
+    /// Owner and mode of a path against what a hardened install needs (root:wheel, no group/other write).
+    public static func ownership(_ path: String, wantMode: mode_t) -> Check {
+        let name = "owned by root: \((path as NSString).lastPathComponent)"
+        guard let o = Paths.owner(of: path), let m = Paths.mode(of: path) else { return Check(.fail, name, "missing: \(path)") }
+        let desc = String(format: "uid %d gid %d mode %03o", o.uid, o.gid, m)
+        if o.uid != 0 { return Check(.fail, name, "\(path) is owned by uid \(o.uid), not root (\(desc)); a same-user process can replace it") }
+        if m & 0o022 != 0 { return Check(.fail, name, "\(path) is group/world writable (\(desc))") }
+        if m != wantMode { return Check(.warn, name, "\(path) has mode \(String(format: "%03o", m)), expected \(String(format: "%03o", wantMode))") }
+        return Check(.pass, name, "\(path) (\(desc))")
+    }
+
+    /// Which directory `which cmd` would pick on this PATH, skipping nothing.
+    static func firstOnPath(_ cmd: String, path: String) -> String? {
+        for dir in path.split(separator: ":").map(String.init) {
+            if FileManager.default.isExecutableFile(atPath: dir + "/" + cmd) { return dir + "/" + cmd }
+        }
+        return nil
+    }
+
+    /// Shim checks: the shim dir must be on PATH, and for every shimmed command the shim must be
+    /// what PATH resolves first — a real `cursor` earlier on PATH silently bypasses the barrier.
+    public static func shimChecks(config: Config, shimDir: String = Paths.shimDir,
+                                  path: String = ProcessInfo.processInfo.environment["PATH"] ?? "",
+                                  installed: (ToolSpec) -> Bool = { $0.isInstalled }) -> [Check] {
+        var out: [Check] = []
+        let dirs = path.split(separator: ":").map(String.init)
+        let onPath = dirs.contains { Paths.realpath($0) == Paths.realpath(shimDir) }
+        let targets = Installers.shimTargets(config: config, installed: installed)
+        if !onPath {
+            out.append(Check(targets.make.isEmpty ? .warn : .fail, "shim dir on PATH", "\(shimDir) is not on PATH; add `export PATH=\"\(shimDir):$PATH\"` to ~/.zshrc"))
+        } else if let first = dirs.first, Paths.realpath(first) != Paths.realpath(shimDir) {
+            out.append(Check(.warn, "shim dir on PATH", "\(shimDir) is on PATH but not first (\(first) is); anything earlier that ships the same command wins"))
+        } else {
+            out.append(Check(.pass, "shim dir on PATH", "\(shimDir) is first on PATH"))
+        }
+        var missing: [String] = []
+        for (t, cmd) in targets.make {
+            let shim = shimDir + "/" + cmd
+            guard Paths.exists(shim) else { missing.append("\(cmd) (\(t.id))"); continue }
+            guard onPath else { continue }
+            let resolved = firstOnPath(cmd, path: path) ?? "nothing"
+            if Paths.realpath(resolved) == Paths.realpath(shim) {
+                out.append(Check(.pass, "shim wins: \(cmd)", "PATH resolves \(cmd) to the shim"))
+            } else {
+                out.append(Check(.fail, "shim wins: \(cmd)", "PATH resolves \(cmd) to \(resolved), before the shim; move \(shimDir) first on PATH"))
+            }
+        }
+        if !missing.isEmpty {
+            out.append(Check(.fail, "installed but not shimmed", missing.joined(separator: ", ") + " — run `ai-barrier shim install`"))
+        } else if !targets.make.isEmpty {
+            out.append(Check(.pass, "installed but not shimmed", "none; every installed CLI tool has its shim"))
+        }
+        if !targets.skipped.isEmpty { out.append(Check(.info, "not installed on this Mac", targets.skipped.joined(separator: ", "))) }
+        return out
+    }
+
+    /// Everything about the root install: files, ownership, launchd state, notify agent, and
+    /// leftovers of the per-user watcher that would fight the daemon.
+    public static func systemChecks(layout: SystemLayout, account: Account, config: Config?) -> [Check] {
+        var out: [Check] = []
+        guard layout.isInstalled else {
+            out.append(Check(.info, "system install", "not installed; the watcher (if any) runs as you and a same-user process can stop it. `sudo ai-barrier install --system` hardens it"))
+            let ua = Installers.launchAgentPath(dir: account.home + "/Library/LaunchAgents")
+            if Paths.exists(ua) {
+                let st = Installers.watchAgentStatus(uid: account.uid)
+                out.append(Check(.info, "per-user watcher", st.pid.map { "running (pid \($0)) via \(ua)" } ?? (st.loaded ? "loaded, not running" : "installed, not loaded")))
+            }
+            return out
+        }
+        out.append(Check(.pass, "system install", "\(layout.daemonPlistPath)\(layout.isHarness ? " (harness root \(layout.root))" : "")"))
+        out.append(ownership(layout.daemonPlistPath, wantMode: 0o644))
+        out.append(ownership(layout.binaryPath, wantMode: 0o755))
+        out.append(ownership(layout.configPath, wantMode: 0o644))
+        out.append(ownership(layout.stateDir, wantMode: 0o755))
+        if Paths.exists(layout.lockStatePath) { out.append(ownership(layout.lockStatePath, wantMode: 0o644)) }
+        let st = SystemInstall.daemonStatus(layout: layout)
+        if let pid = st.pid {
+            out.append(Check(.pass, "daemon", "running as root (pid \(pid), system/\(layout.daemonLabel)); only root can stop it"))
+        } else if st.loaded {
+            out.append(Check(.fail, "daemon", "loaded but not running (last exit \(st.lastExit.map(String.init) ?? "?")); tail: " + Installers.watchLogTail(2, path: layout.watchLogPath).joined(separator: " | ")))
+        } else {
+            out.append(Check(.fail, "daemon", "not loaded in the system domain; `sudo ai-barrier install --system` again"))
+        }
+        if let data = FileManager.default.contents(atPath: layout.configPath), let sys = try? Config.decode(data) {
+            let folder = sys.folder
+            if !Paths.isDirectory(folder) { out.append(Check(.fail, "protected folder", "missing: \(folder)")) }
+            else if let o = Paths.owner(of: folder), let m = Paths.mode(of: folder) {
+                if Paths.exists(layout.lockStatePath) {
+                    let ok = o.uid == 0 && m == 0
+                    out.append(Check(ok ? .pass : .fail, "protected folder", ok ? "\(folder) locked by the daemon (root-owned, mode 000): only root can chmod it" : "\(folder) is recorded as locked but is uid \(o.uid) mode \(String(format: "%03o", m))"))
+                } else {
+                    out.append(Check(.pass, "protected folder", String(format: "%@ (uid %d, mode %03o, not locked)", folder, o.uid, m)))
+                }
+            }
+            if let user = config, user.folder != folder {
+                out.append(Check(.warn, "config drift", "your config protects \(user.folder) but the daemon's protects \(folder); `sudo ai-barrier install --system` re-copies yours"))
+            }
+        } else {
+            out.append(Check(.fail, "daemon config", "cannot read/parse \(layout.configPath)"))
+        }
+        let np = layout.notifyPlistPath(home: account.home)
+        if !Paths.exists(np) {
+            out.append(Check(.warn, "notify agent", "not installed (\(np)); banners from the daemon will not reach Notification Center"))
+        } else {
+            let ns = SystemInstall.notifyStatus(layout: layout, uid: account.uid)
+            out.append(Check(ns.pid != nil ? .pass : .warn, "notify agent", ns.pid.map { "running (pid \($0)) — posts the daemon's banners in your session" } ?? "installed but not running; `launchctl bootstrap gui/\(account.uid) \(np)`"))
+        }
+        let ua = Installers.launchAgentPath(dir: account.home + "/Library/LaunchAgents")
+        if Paths.exists(ua) || Installers.watchAgentStatus(uid: account.uid).loaded {
+            out.append(Check(.warn, "per-user watcher", "\(ua) still present alongside the daemon; two watchers fight over the lock — `ai-barrier autostart remove`"))
+        }
+        out.append(Check(.info, "events", layout.eventLogPath))
+        return out
+    }
+
+    public static func launcherChecks(config: Config) -> [Check] {
+        let missing = config.tools.filter { $0.mode != .off && $0.appPath != nil && $0.isInstalled && !Paths.exists(Installers.launcherPath(for: $0)) }.map { $0.id }
+        return missing.isEmpty ? [] : [Check(.info, "GUI tools without a Dock launcher", missing.joined(separator: ", ") + " — `ai-barrier launcher install`")]
+    }
+
+    public static func run(config: Config?, layout: SystemLayout, account: Account) -> [Check] {
+        var out = systemChecks(layout: layout, account: account, config: config)
+        if let c = config {
+            out += shimChecks(config: c)
+            out += launcherChecks(config: c)
+        } else {
+            out.append(Check(.warn, "config", "no user config; `ai-barrier init --folder <path>`"))
+        }
+        return out
+    }
+}
