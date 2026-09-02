@@ -30,14 +30,21 @@ public struct ToolSpec: Codable, Equatable {
     public var launchArgs: [String]
     /// CLI names to shim onto PATH so they always start inside the barrier.
     public var shims: [String]
+    /// Per-tool override of `watcher.blockAction`. Lets the watcher `kill` a tool nobody ever
+    /// runs outside the barrier on purpose (a GUI app with a Dock launcher) while it only `lock`s
+    /// for tools that other automation legitimately runs; the folder is then locked for the
+    /// captain only while a lock-action tool is the offender.
+    public var blockAction: BlockAction?
 
     public init(id: String, name: String, mode: ToolMode, bundleIds: [String] = [], appPath: String? = nil,
-                executables: [String] = [], pathPatterns: [String] = [], launchArgs: [String] = [], shims: [String] = []) {
+                executables: [String] = [], pathPatterns: [String] = [], launchArgs: [String] = [], shims: [String] = [],
+                blockAction: BlockAction? = nil) {
         self.id = id; self.name = name; self.mode = mode; self.bundleIds = bundleIds; self.appPath = appPath
         self.executables = executables; self.pathPatterns = pathPatterns; self.launchArgs = launchArgs; self.shims = shims
+        self.blockAction = blockAction
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, mode, bundleIds, appPath, executables, pathPatterns, launchArgs, shims }
+    enum CodingKeys: String, CodingKey { case id, name, mode, bundleIds, appPath, executables, pathPatterns, launchArgs, shims, blockAction }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -50,6 +57,7 @@ public struct ToolSpec: Codable, Equatable {
         pathPatterns = try c.decodeIfPresent([String].self, forKey: .pathPatterns) ?? []
         launchArgs = try c.decodeIfPresent([String].self, forKey: .launchArgs) ?? []
         shims = try c.decodeIfPresent([String].self, forKey: .shims) ?? []
+        blockAction = try c.decodeIfPresent(BlockAction.self, forKey: .blockAction)
     }
 
     /// The main executable inside `appPath`, read from Info.plist (falls back to the bundle name).
@@ -65,9 +73,11 @@ public struct ToolSpec: Codable, Equatable {
         return app + "/Contents/MacOS/" + exe
     }
 
+    /// Whether the real tool is present: its app bundle, or one of its commands on PATH. Our own
+    /// shim dir is skipped so an installed shim never counts as the tool being installed.
     public var isInstalled: Bool {
         if let app = appPath, FileManager.default.fileExists(atPath: app) { return true }
-        return executables.contains { Paths.which($0) != nil }
+        return (executables + shims).contains { Paths.which($0, skipping: [Paths.shimDir]) != nil }
     }
 }
 
@@ -75,16 +85,24 @@ public struct WatcherConfig: Codable, Equatable {
     public var pollIntervalMs: Int
     public var blockAction: BlockAction
     public var notify: Bool
+    /// Poll cadence used only while the folder is locked (or a kill-mode offender is present), so
+    /// the captain's own lockout ends as soon as possible after the offending tool exits. Kept
+    /// separate from `pollIntervalMs` (the idle cadence) so a quiet system does not busy-poll.
+    /// See docs/FINDINGS.md "watcher lock blast radius" — the lock itself cannot be scoped any
+    /// narrower than the whole folder without root, so shortening its duration is what's left.
+    public var lockedPollIntervalMs: Int
 
-    public init(pollIntervalMs: Int = 500, blockAction: BlockAction = .lock, notify: Bool = true) {
+    public init(pollIntervalMs: Int = 500, blockAction: BlockAction = .lock, notify: Bool = true, lockedPollIntervalMs: Int = 100) {
         self.pollIntervalMs = pollIntervalMs; self.blockAction = blockAction; self.notify = notify
+        self.lockedPollIntervalMs = lockedPollIntervalMs
     }
-    enum CodingKeys: String, CodingKey { case pollIntervalMs, blockAction, notify }
+    enum CodingKeys: String, CodingKey { case pollIntervalMs, blockAction, notify, lockedPollIntervalMs }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         pollIntervalMs = try c.decodeIfPresent(Int.self, forKey: .pollIntervalMs) ?? 500
         blockAction = try c.decodeIfPresent(BlockAction.self, forKey: .blockAction) ?? .lock
         notify = try c.decodeIfPresent(Bool.self, forKey: .notify) ?? true
+        lockedPollIntervalMs = try c.decodeIfPresent(Int.self, forKey: .lockedPollIntervalMs) ?? 100
     }
 }
 
@@ -119,7 +137,9 @@ public struct Config: Codable, Equatable {
                      appPath: "/Applications/Claude.app",
                      executables: ["claude"],
                      pathPatterns: ["/.local/share/claude/versions/", "/.claude/local/"],
-                     launchArgs: [],
+                     // Claude.app is Electron (Claude Helper (GPU/Renderer).app), so `launch` needs
+                     // the same --no-sandbox as Cursor; the CLI (`run`) never sees launchArgs.
+                     launchArgs: ["--no-sandbox"],
                      shims: ["claude"]),
             ToolSpec(id: "cursor", name: "Cursor", mode: .block,
                      bundleIds: ["com.todesktop.230313mzl4w4u92"],
@@ -143,6 +163,33 @@ public struct Config: Codable, Equatable {
                      executables: ["codex"],
                      pathPatterns: ["/@openai/codex/"],
                      shims: ["codex"]),
+            // Opencode (npm `opencode-ai`): a real Mach-O binary behind the `opencode` PATH shim,
+            // not a JS entrypoint, so match by pathPattern (its basename varies, e.g.
+            // "opencode.exe" per the package's per-platform build layout) as well as by name.
+            ToolSpec(id: "opencode", name: "Opencode", mode: .block,
+                     executables: ["opencode"],
+                     pathPatterns: ["/opencode-ai/"],
+                     shims: ["opencode"]),
+            // Pure-JS agents: to the kernel each is `node <bin symlink>`, so they are matched via
+            // the interpreter's script (basename from `executables`, package dir from
+            // `pathPatterns`), see ProcessRecord.scriptPath.
+            ToolSpec(id: "qwen", name: "Qwen Code", mode: .block,
+                     executables: ["qwen"],
+                     pathPatterns: ["/@qwen-code/qwen-code/"],
+                     shims: ["qwen"]),
+            ToolSpec(id: "kimi", name: "Kimi Code", mode: .block,
+                     executables: ["kimi"],
+                     pathPatterns: ["/@moonshot-ai/kimi-code/"],
+                     shims: ["kimi"]),
+            // `pi` is too generic a basename to trust on its own (any binary called pi would
+            // match), so only the package path identifies it; the shim name is still `pi`.
+            ToolSpec(id: "pi", name: "Pi coding agent", mode: .block,
+                     pathPatterns: ["/@earendil-works/pi-coding-agent/"],
+                     shims: ["pi"]),
+            ToolSpec(id: "gemini", name: "Gemini CLI", mode: .block,
+                     executables: ["gemini"],
+                     pathPatterns: ["/@google/gemini-cli/"],
+                     shims: ["gemini"]),
         ]
     }
 
@@ -180,6 +227,7 @@ public struct Config: Codable, Equatable {
             if !seen.insert(t.id).inserted { throw BarrierError.message("duplicate tool id: \(t.id)") }
         }
         if watcher.pollIntervalMs < 50 { throw BarrierError.message("watcher.pollIntervalMs must be >= 50") }
+        if watcher.lockedPollIntervalMs < 20 { throw BarrierError.message("watcher.lockedPollIntervalMs must be >= 20") }
     }
 
     public func encoded() throws -> Data {

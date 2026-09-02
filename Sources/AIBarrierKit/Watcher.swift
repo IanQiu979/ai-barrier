@@ -22,6 +22,13 @@ public final class Watcher {
     private var lockedByUs = false
     public private(set) var ticks = 0
 
+    /// What the watcher does when `tool` runs outside the barrier: the tool's own `blockAction`
+    /// if set, else the global `watcher.blockAction`.
+    public static func effectiveAction(for tool: ToolSpec, config: Config) -> BlockAction {
+        tool.blockAction ?? config.watcher.blockAction
+    }
+    public func action(for tool: ToolSpec) -> BlockAction { Watcher.effectiveAction(for: tool, config: config) }
+
     public init(config: Config, sink: EventSink, ignoredPids: Set<pid_t> = []) {
         self.config = config; self.sink = sink
         var ignore = ignoredPids
@@ -71,12 +78,18 @@ public final class Watcher {
         }
         for h in r.offenders { checkAccess(h, folder: folder) }
 
-        let action = config.watcher.blockAction.rawValue
         for (id, h) in offending where !offendingTools.contains(id) {
             let n = r.offenders.filter { $0.tool.id == id }.count
+            let act = action(for: h.tool)
+            let howToAvoid: String
+            if h.tool.appPath != nil { howToAvoid = "open it from the \"\(h.tool.name) (AI Barrier)\" launcher (`ai-barrier launcher install`)" }
+            else if let shim = h.tool.shims.first { howToAvoid = "run `\(shim)` with the shim dir first on PATH (`ai-barrier shim install`)" }
+            else { howToAvoid = "start it with `ai-barrier run --tool \(h.tool.id) -- …`" }
             sink.emit(Event(kind: "unsandboxed-tool", tool: id, pid: h.process.pid,
-                            detail: "\(h.tool.name) is running outside the barrier (\(n) process\(n == 1 ? "" : "es"), e.g. \(h.process.basename)) and could read \(folder); applying \(action)"),
-                      banner: "\(h.tool.name) started outside the barrier — \(config.watcher.blockAction == .lock ? "locking" : "killing it to protect") \(shortName(folder))")
+                            detail: "\(h.tool.name) is running outside the barrier (\(n) process\(n == 1 ? "" : "es"), e.g. \(h.process.basename), pid \(h.process.pid)) and could read \(folder); applying \(act.rawValue). \(act == .lock ? "Quit \(h.tool.name) to get the folder back; " : "")Next time \(howToAvoid) so the kernel denies it instead."),
+                      banner: act == .lock
+                        ? "\(h.tool.name) started outside the barrier — \(shortName(folder)) is locked until you quit it"
+                        : "\(h.tool.name) started outside the barrier — stopping it to protect \(shortName(folder))")
         }
         for (id, h) in contained where offending[id] == nil && !containedTools.contains(id) {
             sink.emit(Event(kind: "contained-tool", tool: id, pid: h.process.pid,
@@ -95,13 +108,15 @@ public final class Watcher {
         containedTools = Set(contained.keys).subtracting(offending.keys)
         alertingTools = Set(alerting.keys)
 
-        switch config.watcher.blockAction {
-        case .kill:
-            for h in r.offenders where kill(h.process.pid, SIGTERM) == 0 {
-                sink.emit(Event(kind: "killed", tool: h.tool.id, pid: h.process.pid, detail: "sent SIGTERM to \(h.process.basename)"))
-            }
-        case .lock:
-            let want = !r.offenders.isEmpty
+        // Each offender gets its own tool's action; the folder is locked only while at least one
+        // lock-action tool is outside the barrier, so a kill-action tool never costs the captain
+        // access to the folder.
+        for h in r.offenders where action(for: h.tool) == .kill && kill(h.process.pid, SIGTERM) == 0 {
+            sink.emit(Event(kind: "killed", tool: h.tool.id, pid: h.process.pid, detail: "sent SIGTERM to \(h.process.basename)"))
+        }
+        do {
+            let lockers = offending.filter { action(for: $0.value.tool) == .lock }
+            let want = !lockers.isEmpty
             if want {
                 if FolderLock.tampered(folder) {
                     sink.emit(Event(kind: "tamper", detail: "lock on \(folder) was removed while a tool is running; re-applying"),
@@ -110,7 +125,7 @@ public final class Watcher {
                 if !FolderLock.isLocked(folder) || FolderLock.tampered(folder) {
                     do {
                         try FolderLock.lock(folder)
-                        if !lockedByUs { sink.emit(Event(kind: "locked", detail: "chmod 000 \(folder) while \(offending.keys.sorted().joined(separator: ", ")) runs")) }
+                        if !lockedByUs { sink.emit(Event(kind: "locked", detail: "chmod 000 \(folder) while \(lockers.keys.sorted().joined(separator: ", ")) runs")) }
                         lockedByUs = true
                     } catch { sink.emit(Event(kind: "error", detail: "lock failed: \(error)")) }
                 }
@@ -118,7 +133,8 @@ public final class Watcher {
                 do {
                     _ = try FolderLock.unlock(folder)
                     lockedByUs = false
-                    sink.emit(Event(kind: "unlocked", detail: "restored mode on \(folder); no unsandboxed block-mode tools running"))
+                    sink.emit(Event(kind: "unlocked", detail: "restored mode on \(folder); no unsandboxed lock-action tools running"),
+                              banner: "\(shortName(folder)) is yours again")
                 } catch { sink.emit(Event(kind: "error", detail: "unlock failed: \(error)")) }
             }
         }
@@ -149,13 +165,20 @@ public final class Watcher {
     }
 
     /// Run until `stopFlag` becomes true, unlocking on the way out.
+    ///
+    /// Polls faster whenever the folder is actually locked (or, in kill mode, an offender was just
+    /// seen) than while idle: the lock itself cannot be scoped narrower than the whole folder
+    /// without root (see docs/FINDINGS.md), so the only lever left to shrink the captain's lockout
+    /// is ending it sooner once the offending tool exits.
     public func run(stopFlag: () -> Bool) {
-        let interval = UInt32(config.watcher.pollIntervalMs) * 1000
-        sink.emit(Event(kind: "watch-start", detail: "protecting \(config.folder); action=\(config.watcher.blockAction.rawValue); poll=\(config.watcher.pollIntervalMs)ms; ignoring pids \(ignoredPids.sorted())"))
+        let idleInterval = UInt32(config.watcher.pollIntervalMs) * 1000
+        let lockedInterval = UInt32(min(config.watcher.pollIntervalMs, max(config.watcher.lockedPollIntervalMs, 20))) * 1000
+        sink.emit(Event(kind: "watch-start", detail: "protecting \(config.folder); action=\(config.watcher.blockAction.rawValue); poll=\(config.watcher.pollIntervalMs)ms (\(config.watcher.lockedPollIntervalMs)ms while locked); ignoring pids \(ignoredPids.sorted())"))
         while !stopFlag() {
-            tick()
+            let r = tick()
             if oneShot { break }
-            usleep(interval)
+            let active = r.locked || !r.offenders.isEmpty
+            usleep(active ? lockedInterval : idleInterval)
         }
         if lockedByUs, (try? FolderLock.unlock(config.folder)) == true {
             sink.emit(Event(kind: "unlocked", detail: "watcher exiting; restored mode on \(config.folder)"))

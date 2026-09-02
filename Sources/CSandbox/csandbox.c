@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/proc_info.h>
+#include <sys/sysctl.h>
 
 enum { SANDBOX_FILTER_NONE = 0, SANDBOX_FILTER_PATH = 1 };
 #define SANDBOX_CHECK_NO_REPORT 0x40000000
@@ -14,8 +15,11 @@ int csb_is_sandboxed(int pid) {
 }
 
 int csb_may_read(int pid, const char *path) {
-    int denied = sandbox_check(pid, "file-read-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, path);
-    return denied == 0;
+    // 0 = allowed, 1 = denied, -1 = error (e.g. the pid is exiting). An error is reported as
+    // "allowed": for a dying process it changes nothing, and for a live one the watcher then
+    // fails closed (locks) instead of silently trusting a verdict it never got.
+    int r = sandbox_check(pid, "file-read-data", SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, path);
+    return r <= 0;
 }
 
 int csb_list_pids(int *buf, int cap) {
@@ -77,5 +81,36 @@ int csb_pid_open_paths(int pid, char *buf, int cap) {
         used += snprintf(buf + used, cap - used, "%s\n", vi.pvip.vip_path);
     }
     free(fds);
+    return used;
+}
+
+int csb_pid_args(int pid, char *buf, int cap, int max_args) {
+    // KERN_PROCARGS2 layout: int argc; exec_path\0; \0 padding; argv[0]\0 argv[1]\0 ...; envp...
+    // Works for same-user processes without privileges. The whole block can be up to KERN_ARGMAX
+    // bytes, so it is read into one static buffer (the scanner is single-threaded).
+    static char *block = NULL;
+    static size_t argmax = 0;
+    buf[0] = 0;
+    if (!block) {
+        int mib[2] = { CTL_KERN, KERN_ARGMAX };
+        int am = 0; size_t len = sizeof am;
+        if (sysctl(mib, 2, &am, &len, NULL, 0) != 0 || am <= 0) return 0;
+        argmax = (size_t)am;
+        block = malloc(argmax);
+        if (!block) { argmax = 0; return 0; }
+    }
+    int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+    size_t size = argmax;
+    if (sysctl(mib, 3, block, &size, NULL, 0) != 0 || size < sizeof(int)) return 0;
+    int argc; memcpy(&argc, block, sizeof argc);
+    const char *p = block + sizeof(int), *end = block + size;
+    p += strnlen(p, (size_t)(end - p));            // exec path
+    while (p < end && *p == 0) p++;               // padding
+    int used = 0, n = 0;
+    while (p < end && n < argc && n < max_args && used < cap - 1) {
+        size_t l = strnlen(p, (size_t)(end - p));
+        used += snprintf(buf + used, cap - used, "%s\n", p);
+        p += l + 1; n++;
+    }
     return used;
 }

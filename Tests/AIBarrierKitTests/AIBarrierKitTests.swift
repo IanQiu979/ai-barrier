@@ -7,7 +7,25 @@ final class ConfigTests: XCTestCase {
         let data = try cfg.encoded()
         let back = try Config.decode(data)
         XCTAssertEqual(cfg, back)
-        XCTAssertEqual(back.tools.map { $0.id }, ["claude-code", "cursor", "chatgpt", "codex"])
+        XCTAssertEqual(back.tools.map { $0.id }, ["claude-code", "cursor", "chatgpt", "codex", "opencode", "qwen", "kimi", "pi", "gemini"])
+        XCTAssertTrue(back.tools.allSatisfy { $0.blockAction == nil }, "no per-tool override by default")
+    }
+
+    func testPerToolBlockActionRoundTripsAndWins() throws {
+        var cfg = Config.makeDefault(folder: "/tmp/p")
+        cfg.tools[1].blockAction = .kill
+        let back = try Config.decode(try cfg.encoded())
+        XCTAssertEqual(back.tools[1].blockAction, .kill)
+        XCTAssertEqual(Watcher.effectiveAction(for: back.tools[1], config: back), .kill)
+        XCTAssertEqual(Watcher.effectiveAction(for: back.tools[0], config: back), .lock, "others follow the global default")
+        let minimal = try Config.decode(#"{"protectedFolder":"/tmp/p","tools":[{"id":"x","mode":"block","blockAction":"kill"}]}"#.data(using: .utf8)!)
+        XCTAssertEqual(minimal.tools[0].blockAction, .kill)
+    }
+
+    func testElectronAppsLaunchWithoutTheirOwnSandbox() {
+        for id in ["claude-code", "cursor", "chatgpt"] {
+            XCTAssertEqual(Config.makeDefault(folder: "/tmp/p").tool(id: id)?.launchArgs, ["--no-sandbox"], id)
+        }
     }
 
     func testMinimalConfigFillsDefaults() throws {
@@ -19,6 +37,13 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(cfg.tools[0].name, "x")
         XCTAssertEqual(cfg.watcher.pollIntervalMs, 500)
         XCTAssertEqual(cfg.watcher.blockAction, .lock)
+        XCTAssertEqual(cfg.watcher.lockedPollIntervalMs, 100)
+    }
+
+    func testRejectsTooFastLockedPoll() {
+        var cfg = Config.makeDefault(folder: "/tmp/p")
+        cfg.watcher.lockedPollIntervalMs = 5
+        XCTAssertThrowsError(try cfg.validate())
     }
 
     func testTildeExpansion() {
@@ -98,6 +123,32 @@ final class MatcherTests: XCTestCase {
         XCTAssertEqual(ToolMatcher.match(p, tools: tools)?.id, "codex")
     }
 
+    func testMatchesOpencodeByPathPatternDespiteExeSuffix() {
+        // The published binary's basename is "opencode.exe" (its per-platform build naming), not
+        // "opencode" — the PATH shim's name — so this only matches via pathPatterns.
+        let p = rec("/Users/me/.npm-global/lib/node_modules/opencode-ai/bin/opencode.exe")
+        XCTAssertEqual(ToolMatcher.match(p, tools: tools)?.id, "opencode")
+    }
+
+    func testInterpreterProcessesMatchByScript() {
+        // `qwen` on PATH is an npm bin symlink to a JS entrypoint; the kernel sees `node <symlink>`.
+        let node = "/opt/homebrew/bin/node"
+        let byBasename = ProcessRecord(pid: 1, ppid: 0, uid: 501, name: "node", path: node, args: [node, "/Users/me/.npm-global/bin/qwen"])
+        XCTAssertEqual(ToolMatcher.match(byBasename, tools: tools)?.id, "qwen")
+        let byPackagePath = ProcessRecord(pid: 2, ppid: 0, uid: 501, name: "node", path: node,
+                                          args: ["node", "--enable-source-maps", "/Users/me/.npm-global/lib/node_modules/@moonshot-ai/kimi-code/dist/main.mjs", "--yolo"])
+        XCTAssertEqual(ToolMatcher.match(byPackagePath, tools: tools)?.id, "kimi")
+        let pi = ProcessRecord(pid: 3, ppid: 0, uid: 501, name: "node", path: node, args: [node, "/Users/me/.npm-global/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"])
+        XCTAssertEqual(ToolMatcher.match(pi, tools: tools)?.id, "pi")
+        // A random binary called `pi`, or node running some other script, is not a tool.
+        XCTAssertNil(ToolMatcher.match(rec("/usr/local/bin/pi"), tools: tools))
+        XCTAssertNil(ToolMatcher.match(ProcessRecord(pid: 4, ppid: 0, uid: 501, name: "node", path: node, args: [node, "/Users/me/proj/server.js"]), tools: tools))
+        // Only interpreters are attributed by their arguments: an editor opening the qwen entrypoint is not qwen.
+        XCTAssertNil(ToolMatcher.match(ProcessRecord(pid: 5, ppid: 0, uid: 501, name: "vim", path: "/usr/bin/vim", args: ["vim", "/Users/me/.npm-global/bin/qwen"]), tools: tools))
+        // Relative script paths cannot be attributed (no cwd), so they are ignored rather than guessed.
+        XCTAssertNil(ToolMatcher.match(ProcessRecord(pid: 6, ppid: 0, uid: 501, name: "node", path: node, args: [node, "qwen"]), tools: tools))
+    }
+
     func testIgnoresUnrelatedAndOffTools() {
         XCTAssertNil(ToolMatcher.match(rec("/usr/bin/vim"), tools: tools))
         XCTAssertNil(ToolMatcher.match(rec("/System/Library/CursorUIViewService.xpc/Contents/MacOS/CursorUIViewService"), tools: tools))
@@ -151,5 +202,98 @@ final class InstallerTests: XCTestCase {
         let s = Installers.shimScript(tool: t, command: "claude", barrier: "/opt/ai-barrier")
         XCTAssertTrue(s.hasPrefix("#!/bin/sh\n"))
         XCTAssertTrue(s.contains("exec \"/opt/ai-barrier\" run --tool claude-code -- claude \"$@\""))
+    }
+
+    func testShimTargetsSkipAbsentTools() {
+        let cfg = Config.makeDefault(folder: "/tmp/p")
+        let r = Installers.shimTargets(config: cfg, installed: { ["claude-code", "cursor"].contains($0.id) })
+        XCTAssertEqual(r.make.map { $0.1 }, ["claude", "cursor", "cursor-agent"])
+        XCTAssertEqual(r.skipped, ["codex", "opencode", "qwen", "kimi", "pi", "gemini"])
+    }
+
+    func testEphemeralBinaryDetection() {
+        XCTAssertTrue(Installers.isEphemeralBinary("/Users/me/src/ai-barrier/.build/release/ai-barrier"))
+        XCTAssertFalse(Installers.isEphemeralBinary("/Users/me/.local/bin/ai-barrier"))
+    }
+
+    func testLauncherBundleShape() throws {
+        let dir = NSTemporaryDirectory() + "aib-launchers-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let fakeApp = dir + "/Fake.app"
+        try FileManager.default.createDirectory(atPath: fakeApp + "/Contents/Resources", withIntermediateDirectories: true)
+        try "<plist version=\"1.0\"><dict><key>CFBundleIconFile</key><string>Fake</string></dict></plist>".write(toFile: fakeApp + "/Contents/Info.plist", atomically: true, encoding: .utf8)
+        try "icns".write(toFile: fakeApp + "/Contents/Resources/Fake.icns", atomically: true, encoding: .utf8)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: fakeApp)
+        let bundle = try Installers.installLauncher(tool: tool, barrier: "/opt/ai-barrier", dir: dir)
+        XCTAssertEqual(bundle, dir + "/Fake (AI Barrier).app")
+        let exe = try String(contentsOfFile: bundle + "/Contents/MacOS/launch")
+        XCTAssertTrue(exe.contains("exec '/opt/ai-barrier' launch fake"), exe)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: bundle + "/Contents/MacOS/launch"))
+        let plist = try String(contentsOfFile: bundle + "/Contents/Info.plist")
+        XCTAssertTrue(plist.contains("<key>CFBundleIdentifier</key><string>dev.ai-barrier.launcher.fake</string>"))
+        XCTAssertTrue(plist.contains("<key>CFBundleIconFile</key><string>Fake.icns</string>"))
+        XCTAssertTrue(Paths.exists(bundle + "/Contents/Resources/Fake.icns"), "the real app's icon is copied so the Dock tile looks the same")
+        XCTAssertTrue(try Installers.removeLauncher(tool: tool, dir: dir))
+        XCTAssertFalse(try Installers.removeLauncher(tool: tool, dir: dir))
+    }
+
+    func testLauncherScriptBakesInNonDefaultConfig() {
+        let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: "/Applications/Cursor.app")
+        let plain = Installers.launcherScript(tool: tool, barrier: "/opt/ai-barrier")
+        XCTAssertEqual(plain, "#!/bin/sh\n# AI Barrier launcher: starts Cursor inside the barrier.\nexec '/opt/ai-barrier' launch cursor\n")
+        let custom = Installers.launcherScript(tool: tool, barrier: "/opt/ai barrier", configPath: "/tmp/it's/cfg.json", homeOverride: "/tmp/home")
+        XCTAssertTrue(custom.contains("export AI_BARRIER_HOME='/tmp/home'"))
+        XCTAssertTrue(custom.contains("exec '/opt/ai barrier' launch cursor --config '/tmp/it'\\''s/cfg.json'"), custom)
+    }
+
+    func testParseLaunchctlPrint() {
+        let running = """
+        gui/501/dev.ai-barrier.watch = {
+        \tactive count = 1
+        \tpath = /Users/me/Library/LaunchAgents/dev.ai-barrier.watch.plist
+        \tstate = running
+        \tprogram = /Users/me/.local/bin/ai-barrier
+        \tpid = 4242
+        }
+        """
+        XCTAssertEqual(Installers.parseAgentStatus(exitStatus: 0, output: running), .init(loaded: true, pid: 4242, lastExit: nil))
+        let parked = "gui/501/dev.ai-barrier.watch = {\n\tstate = not running\n\tlast exit code = 0\n}\n"
+        XCTAssertEqual(Installers.parseAgentStatus(exitStatus: 0, output: parked), .init(loaded: true, pid: nil, lastExit: 0))
+        XCTAssertEqual(Installers.parseAgentStatus(exitStatus: 113, output: "Could not find service"), .init(loaded: false, pid: nil, lastExit: nil))
+    }
+
+    func testWatchAgentPlistShape() {
+        let p = Installers.watchAgentPlist(barrier: "/opt/ai-barrier", configPath: "/tmp/cfg.json", logPath: "/tmp/watch.log")
+        XCTAssertTrue(p.contains("<key>Label</key><string>dev.ai-barrier.watch</string>"))
+        XCTAssertTrue(p.contains("<string>/opt/ai-barrier</string>"))
+        XCTAssertTrue(p.contains("<string>watch</string>"))
+        XCTAssertTrue(p.contains("<string>--launchd</string>"), "watch must park (exit 0) on a missing config/folder under launchd")
+        XCTAssertTrue(p.contains("<string>--config</string>"))
+        XCTAssertTrue(p.contains("<string>/tmp/cfg.json</string>"))
+        XCTAssertTrue(p.contains("<key>RunAtLoad</key><true/>"))
+        XCTAssertTrue(p.contains("<key>StartOnMount</key><true/>"), "re-fires when a protected folder's volume is plugged in")
+        XCTAssertNoThrow(try PropertyListSerialization.propertyList(from: p.data(using: .utf8)!, format: nil), "must be a valid plist")
+        // KeepAlive must only respawn on a crash (non-zero exit), never on a clean intentional
+        // stop, or `launchctl bootout`/logout would fight its own shutdown. See the comment above
+        // watchAgentPlist for the prior-art incident this mirrors.
+        XCTAssertTrue(p.contains("<key>SuccessfulExit</key><false/>"))
+        XCTAssertFalse(p.contains("EnvironmentVariables"), "no AI_BARRIER_HOME override given, so none should be emitted")
+    }
+
+    func testWatchAgentPlistCarriesHomeOverride() {
+        let p = Installers.watchAgentPlist(barrier: "/opt/ai-barrier", configPath: "/tmp/cfg.json", homeOverride: "/tmp/scratch-home", logPath: "/tmp/watch.log")
+        XCTAssertTrue(p.contains("<key>AI_BARRIER_HOME</key><string>/tmp/scratch-home</string>"))
+    }
+
+    func testInstallAndRemoveWatchAgentRoundTrips() throws {
+        let dir = NSTemporaryDirectory() + "aib-launchagents-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = try Installers.installWatchAgent(configPath: "/tmp/cfg.json", barrier: "/opt/ai-barrier", dir: dir)
+        XCTAssertEqual(path, dir + "/dev.ai-barrier.watch.plist")
+        XCTAssertTrue(Paths.exists(path))
+        XCTAssertFalse(Installers.isWatchAgentLoaded(uid: 999999), "an unused fake uid must never be loaded")
+        XCTAssertTrue(try Installers.removeWatchAgent(dir: dir))
+        XCTAssertFalse(Paths.exists(path))
+        XCTAssertFalse(try Installers.removeWatchAgent(dir: dir), "second remove has nothing to do")
     }
 }

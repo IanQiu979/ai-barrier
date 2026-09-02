@@ -23,4 +23,8 @@ int csb_pid_ppid(int pid);
 /// prefixed by its current working directory on the first line. Returns bytes written.
 int csb_pid_open_paths(int pid, char *buf, int cap);
 
+/// Newline-separated argv of `pid` (at most `max_args` entries, same user only). Returns bytes
+/// written, 0 if unavailable. This is how interpreter processes (`node …/bin/qwen`) get attributed.
+int csb_pid_args(int pid, char *buf, int cap, int max_args);
+
 #endif

@@ -7,14 +7,36 @@ public struct ProcessRecord: Equatable, Hashable {
     public let uid: Int
     public let name: String
     public let path: String
+    /// argv, filled only for interpreter processes (node, bun, deno, python): a pure-JS agent such
+    /// as `qwen` or `kimi` is just `node …/bin/qwen` to the kernel, so its executable path says
+    /// nothing and the script it runs is the only thing that identifies it.
+    public let args: [String]
 
-    public init(pid: pid_t, ppid: pid_t, uid: Int, name: String, path: String) {
-        self.pid = pid; self.ppid = ppid; self.uid = uid; self.name = name; self.path = path
+    public init(pid: pid_t, ppid: pid_t, uid: Int, name: String, path: String, args: [String] = []) {
+        self.pid = pid; self.ppid = ppid; self.uid = uid; self.name = name; self.path = path; self.args = args
     }
     public var basename: String { (path as NSString).lastPathComponent }
+
+    /// The script an interpreter process is running: the first argument after argv[0] that is an
+    /// absolute path (interpreter flags such as `--enable-source-maps` are skipped). Nil for
+    /// non-interpreters, so a stray `vim …/bin/qwen` is never attributed to a tool.
+    public var scriptPath: String? {
+        guard ProcessScanner.isInterpreter(basename) || ProcessScanner.isInterpreter(name) else { return nil }
+        for a in args.dropFirst() {
+            if a.hasPrefix("-") { continue }
+            return a.hasPrefix("/") ? a : nil
+        }
+        return nil
+    }
 }
 
 public enum ProcessScanner {
+    /// Executables whose argv[1] (the script) identifies the tool rather than the binary itself.
+    public static let interpreters: Set<String> = ["node", "bun", "deno", "python", "python3", "iojs"]
+    public static func isInterpreter(_ basename: String) -> Bool {
+        interpreters.contains(basename) || basename.hasPrefix("python3.")
+    }
+
     /// Snapshot of every process owned by `uid` (default: the current user).
     public static func snapshot(uid: Int = Int(getuid())) -> [ProcessRecord] {
         var pids = [Int32](repeating: 0, count: 8192)
@@ -30,7 +52,13 @@ public enum ProcessScanner {
             let path = String(cString: buf)
             _ = csb_pid_name(pid, &buf, Int32(buf.count))
             let name = String(cString: buf)
-            out.append(ProcessRecord(pid: pid, ppid: csb_pid_ppid(pid), uid: u, name: name, path: path))
+            var args: [String] = []
+            let base = (path as NSString).lastPathComponent
+            if isInterpreter(base) || isInterpreter(name) {
+                _ = csb_pid_args(pid, &buf, Int32(buf.count), 8)
+                args = String(cString: buf).split(separator: "\n").map(String.init)
+            }
+            out.append(ProcessRecord(pid: pid, ppid: csb_pid_ppid(pid), uid: u, name: name, path: path, args: args))
         }
         return out
     }
@@ -59,10 +87,18 @@ public enum ProcessScanner {
 public enum ToolMatcher {
     /// Which configured tool (if any) a process belongs to. Pure function; testable.
     public static func match(_ p: ProcessRecord, tools: [ToolSpec]) -> ToolSpec? {
+        // For an interpreter the script stands in for the executable: `node ~/.npm-global/bin/qwen`
+        // matches executables by the script's basename and pathPatterns by the script's path in
+        // both its literal and symlink-resolved forms (the npm bin symlink points into the package).
+        let script = p.scriptPath
+        let scriptPaths = script.map { [$0, Paths.realpath($0)] } ?? []
+        let scriptBase = script.map { ($0 as NSString).lastPathComponent }
         for t in tools {
             if let app = t.appPath, Paths.isInside(p.path, folder: app) { return t }
             if t.executables.contains(p.basename) || t.executables.contains(p.name) { return t }
             if t.pathPatterns.contains(where: { p.path.contains($0) }) { return t }
+            if let b = scriptBase, t.executables.contains(b) { return t }
+            if t.pathPatterns.contains(where: { pat in scriptPaths.contains { $0.contains(pat) } }) { return t }
         }
         return nil
     }

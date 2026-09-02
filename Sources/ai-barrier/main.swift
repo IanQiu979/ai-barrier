@@ -48,6 +48,19 @@ func processHits(config: Config, ignoring: Set<pid_t>) -> [ToolMatcher.Hit] {
     ToolMatcher.hits(in: ProcessScanner.snapshot(), tools: config.tools, ignoring: ignoring)
 }
 
+/// Shims, launchers and the LaunchAgent all embed the absolute path of this binary.
+func warnIfEphemeralBinary() {
+    let me = Installers.selfPath()
+    if Installers.isEphemeralBinary(me) {
+        FileHandle.standardError.write("""
+        WARNING: this ai-barrier binary lives in a build directory (\(me)).
+                 Everything installed now points at that path and breaks when the build dir is cleaned or moved.
+                 Prefer: swift build -c release && cp .build/release/ai-barrier ~/.local/bin/ && ~/.local/bin/ai-barrier …
+
+        """.data(using: .utf8)!)
+    }
+}
+
 var stopRequested = false
 func installSignalHandlers() {
     signal(SIGINT) { _ in stopRequested = true }
@@ -89,13 +102,15 @@ func cmdStatus(_ o: Options) {
     if FolderLock.isLocked(folder) { fdesc += FolderLock.tampered(folder) ? ", LOCKED (tampered!)" : ", LOCKED by watcher" }
     print("  folder    \(folder)  (\(fdesc))")
     print("  shims     \(Paths.shimDir)  (on PATH: \(Installers.shimsOnPath ? "yes" : "no — add it first in PATH"))")
-    print("  watcher   action=\(cfg.watcher.blockAction.rawValue) poll=\(cfg.watcher.pollIntervalMs)ms notify=\(cfg.watcher.notify)")
+    print("  watcher   action=\(cfg.watcher.blockAction.rawValue) poll=\(cfg.watcher.pollIntervalMs)ms (\(cfg.watcher.lockedPollIntervalMs)ms while locked) notify=\(cfg.watcher.notify)")
+    print("  autostart \(autostartSummary())")
     print("  events    \(Paths.eventLogPath)")
     print("")
     let hits = processHits(config: cfg, ignoring: [getpid()])
     for t in cfg.tools {
         let running = hits.filter { $0.tool.id == t.id }
-        var line = "  \(t.id.padding(toLength: 12, withPad: " ", startingAt: 0)) \(t.name.padding(toLength: 12, withPad: " ", startingAt: 0)) mode=\(t.mode.rawValue.padding(toLength: 5, withPad: " ", startingAt: 0)) installed=\(t.isInstalled ? "yes" : "no ")"
+        var line = "  \(t.id.padding(toLength: 12, withPad: " ", startingAt: 0)) \(t.name.padding(toLength: 16, withPad: " ", startingAt: 0)) mode=\(t.mode.rawValue.padding(toLength: 5, withPad: " ", startingAt: 0)) installed=\(t.isInstalled ? "yes" : "no ")"
+        if t.mode == .block, let a = t.blockAction { line += " action=\(a.rawValue)" }
         if let app = t.appPath, Paths.exists(Installers.launcherPath(for: ToolSpec(id: t.id, name: t.name, mode: t.mode, appPath: app))) { line += " launcher=yes" }
         print(line)
         if running.isEmpty { print("               not running"); continue }
@@ -117,6 +132,15 @@ func cmdStatus(_ o: Options) {
     if !hits.isEmpty && hits.contains(where: { $0.tool.mode == .block && Sandbox.mayRead(pid: $0.process.pid, path: folder) }) && !FolderLock.isLocked(folder) {
         print("\n  ! a block-mode tool is running outside the barrier and the folder is not locked. Is `ai-barrier watch` running?")
     }
+}
+
+func autostartSummary() -> String {
+    let path = Installers.launchAgentPath()
+    guard Paths.exists(path) else { return "not installed — run `ai-barrier autostart install`" }
+    let st = Installers.watchAgentStatus()
+    if !st.loaded { return "installed, not loaded — run `ai-barrier autostart start`" }
+    if let pid = st.pid { return "running (pid \(pid), via launchd)" }
+    return "loaded but not running (last exit \(st.lastExit.map(String.init) ?? "?")) — see \(Installers.watchLogPath())"
 }
 
 func cmdCheck(_ o: Options) {
@@ -191,6 +215,20 @@ func cmdLaunch(_ o: Options) {
     }
     let extra = Array(o.positional.dropFirst(2)) + o.passthrough
     let sink = EventSink(notify: cfg.watcher.notify); sink.quiet = true
+    // Single-instance apps (Cursor, ChatGPT, Claude) hand a second launch to the running one and
+    // exit 0, so a Dock click on the wrapper while an unsandboxed copy is running would silently
+    // do nothing and leave the folder locked. Refuse instead, loudly enough to be seen from the Dock.
+    if tool.mode == .block {
+        var ignore: Set<pid_t> = [getpid()]
+        for a in ProcessScanner.ancestors(of: getpid()) { ignore.insert(a) }
+        let outside = processHits(config: cfg, ignoring: ignore).filter { $0.tool.id == tool.id && Sandbox.mayRead(pid: $0.process.pid, path: cfg.folder) }
+        if let h = outside.first(where: { $0.process.path == exe }) ?? outside.first {
+            let msg = "\(tool.name) is already running outside the barrier (pid \(h.process.pid), \(h.process.basename)). Quit it, then open \(tool.name) (AI Barrier) again."
+            sink.emit(Event(kind: "launch-refused", tool: tool.id, pid: h.process.pid, detail: msg),
+                      banner: "\(tool.name) is already running outside the barrier — quit it and reopen it from the AI Barrier launcher")
+            fail(msg)
+        }
+    }
     switch tool.mode {
     case .block:
         let argv = [exe] + tool.launchArgs + extra
@@ -209,21 +247,30 @@ func cmdLaunch(_ o: Options) {
 }
 
 func cmdWatch(_ o: Options) {
-    var cfg = loadConfig(o)
+    // Under launchd (KeepAlive SuccessfulExit=false) a "nothing to do" condition must exit 0 so the
+    // job parks until the next login or volume mount instead of respawning every 10 s.
+    let launchd = o.flags.contains("launchd")
+    func park(_ why: String) -> Never {
+        guard launchd else { fail(why) }
+        FileHandle.standardError.write("ai-barrier watch: \(why); parked until next login or volume mount (`ai-barrier autostart start` to retry now)\n".data(using: .utf8)!)
+        exit(0)
+    }
+    var cfg: Config
+    do { cfg = try Config.load(path: o.configPath) } catch { park("\(error)") }
     if let a = o.values["action"] {
         guard let act = BlockAction(rawValue: a) else { fail("--action must be lock or kill") }
         cfg.watcher.blockAction = act
     }
-    guard Paths.isDirectory(cfg.folder) else { fail("protected folder missing: \(cfg.folder)") }
+    guard Paths.isDirectory(cfg.folder) else { park("protected folder missing: \(cfg.folder)") }
     var ignore: Set<pid_t> = []
     for s in (o.values["ignore-pid"] ?? "").split(separator: ",") { if let p = Int32(s) { ignore.insert(p) } }
     let sink = EventSink(notify: cfg.watcher.notify && !o.flags.contains("no-notify"))
-    if cfg.watcher.blockAction == .kill {
-        let targets = cfg.tools.filter { $0.mode == .block }.map { $0.id }.joined(separator: ", ")
+    let killTargets = cfg.tools.filter { $0.mode == .block && Watcher.effectiveAction(for: $0, config: cfg) == .kill }.map { $0.id }
+    if !killTargets.isEmpty {
         FileHandle.standardError.write("""
-        WARNING: kill mode will SIGTERM every process of these tools whenever they run outside the barrier: \(targets)
+        WARNING: the watcher will SIGTERM every process of these tools whenever they run outside the barrier: \(killTargets.joined(separator: ", "))
                  That includes agent sessions you or other automation started on purpose. Prefer the default lock action,
-                 or trim `tools` in the config to exactly the tools you mean.
+                 set `blockAction` per tool, or trim `tools` in the config to exactly the tools you mean.
 
         """.data(using: .utf8)!)
     }
@@ -249,9 +296,12 @@ func cmdShim(_ o: Options) {
     let cfg = loadConfig(o)
     switch o.positional.dropFirst().first ?? "" {
     case "install":
+        warnIfEphemeralBinary()
         do {
             let made = try Installers.installShims(config: cfg)
             made.forEach { print("wrote \($0)") }
+            let skipped = Installers.shimTargets(config: cfg).skipped
+            if !skipped.isEmpty { print("skipped (not installed on this Mac): " + skipped.joined(separator: ", ")) }
             print("\nAdd the shim dir FIRST on PATH (e.g. in ~/.zshrc):\n  export PATH=\"\(Paths.shimDir):$PATH\"")
             if !Installers.shimsOnPath { print("(it is not on PATH in this shell yet)") }
         } catch { fail("\(error)") }
@@ -271,14 +321,82 @@ func cmdLauncher(_ o: Options) {
     let tools = ids.isEmpty ? cfg.tools.filter { $0.appPath != nil && $0.isInstalled } : ids.map { id in cfg.tool(id: id) ?? { fail("unknown tool \(id)") }() }
     switch sub {
     case "install":
+        warnIfEphemeralBinary()
+        var made: [String] = []
+        // Only a non-default config path / state dir needs baking in; the defaults resolve at run time.
+        let env = ProcessInfo.processInfo.environment
+        let stockConfig = Paths.home + "/.config/ai-barrier/config.json"
+        let configPath = (o.configPath ?? env["AI_BARRIER_CONFIG"].map(Paths.expand)).flatMap { $0 == stockConfig ? nil : $0 }
+        let home = env["AI_BARRIER_HOME"]
         for t in tools where t.appPath != nil {
-            do { print("wrote \(try Installers.installLauncher(tool: t))") } catch { fail("\(error)") }
+            do { let b = try Installers.installLauncher(tool: t, configPath: configPath, homeOverride: home); made.append(b); print("wrote \(b)") } catch { fail("\(error)") }
         }
-        print("Open these from ~/Applications (or drag to the Dock); they start the app inside the barrier.")
+        if made.isEmpty { print("nothing to wrap: no configured tool with an appPath is installed") ; return }
+        print("""
+
+        Pin them: open ~/Applications in Finder and drag each "(AI Barrier)" app onto the Dock, then remove the
+        original app's Dock icon so the barrier'd one is the habit. Opening one starts the app inside the barrier;
+        if the plain app is already running it refuses (banner) instead of silently handing off to it.
+        """)
     case "remove":
         for t in tools { do { print((try Installers.removeLauncher(tool: t)) ? "removed \(Installers.launcherPath(for: t))" : "no launcher for \(t.id)") } catch { fail("\(error)") } }
     default:
         fail("usage: ai-barrier launcher install|remove [tool-id...]")
+    }
+}
+
+func cmdAutostart(_ o: Options) {
+    let cfg = loadConfig(o)
+    let configPath = o.configPath ?? Config.defaultPath
+    let path = Installers.launchAgentPath()
+    switch o.positional.dropFirst().first ?? "" {
+    case "install":
+        guard Paths.isDirectory(cfg.folder) else { fail("protected folder missing: \(cfg.folder); run `ai-barrier init` first") }
+        warnIfEphemeralBinary()
+        do {
+            let written = try Installers.installWatchAgent(configPath: configPath)
+            print("wrote \(written)")
+            print("logs at \(Installers.watchLogPath())")
+            let killTargets = cfg.tools.filter { $0.mode == .block && Watcher.effectiveAction(for: $0, config: cfg) == .kill }.map { $0.id }
+            if !killTargets.isEmpty { print("note: at every login the watcher will KILL these tools when they run outside the barrier: \(killTargets.joined(separator: ", "))") }
+            if Installers.isWatchAgentLoaded() {
+                print("A previous version is loaded; restarting it with the new file.")
+                _ = try? Installers.bootoutWatchAgent()
+                try Installers.startWatchAgent()
+                print(autostartSummary())
+            } else {
+                print("""
+
+                Not started yet — installing only writes the file. `ai-barrier autostart start` loads it now and at
+                every future login (`stop` unloads it until the next login; `remove` deletes it).
+                """)
+            }
+        } catch { fail("\(error)") }
+    case "start":
+        do {
+            try Installers.startWatchAgent()
+            usleep(700_000)   // give it a moment so a parked job (config/folder missing) shows up as such
+            let st = Installers.watchAgentStatus()
+            print(autostartSummary())
+            if st.loaded && st.pid == nil { Installers.watchLogTail().forEach { print("  log: \($0)") } }
+        } catch { fail("\(error)") }
+    case "stop":
+        guard Installers.isWatchAgentLoaded() else { print("not loaded"); return }
+        do { print((try Installers.bootoutWatchAgent()) ? "stopped (unloaded until next login; `autostart remove` to delete)" : "launchctl bootout failed") } catch { fail("\(error)") }
+    case "remove":
+        do {
+            let wasLoaded = Installers.isWatchAgentLoaded()
+            if try Installers.removeWatchAgent() { print("removed \(path)\(wasLoaded ? " (was loaded; stopped it)" : "")") }
+            else { print("no autostart agent installed") }
+        } catch { fail("\(error)") }
+    case "status":
+        guard Paths.exists(path) else { print("not installed. Run `ai-barrier autostart install`."); return }
+        print("installed  \(path)")
+        print("state      \(autostartSummary())")
+        print("log        \(Installers.watchLogPath())")
+        Installers.watchLogTail(3).forEach { print("             \($0)") }
+    default:
+        fail("usage: ai-barrier autostart install|start|stop|remove|status")
     }
 }
 
@@ -318,11 +436,13 @@ func usage() -> Never {
       check                            self-test: prove the sandbox denies the folder on this Mac
       profile                          print the generated sandbox profile
       run [--tool <id>] -- <cmd> ...   run a CLI tool (e.g. claude) inside the barrier
-      launch <tool-id> [args]          start a GUI tool (cursor, chatgpt) inside the barrier
-      shim install|remove|path         PATH shims so `claude`/`cursor`/`codex` always enter the barrier
-      launcher install|remove [id..]   ~/Applications wrappers so Dock launches enter the barrier
+      launch <tool-id> [args]          start a GUI tool (cursor, chatgpt, claude-code) inside the barrier
+      shim install|remove|path         PATH shims so `claude`/`cursor`/`codex`/`qwen`/… always enter the barrier
+      launcher install|remove [id..]   ~/Applications wrappers to pin in the Dock; opening one enters the barrier
       watch [--once] [--action lock|kill] [--ignore-pid N] [--no-notify]
                                        fallback: detect tools started outside the barrier and react
+      autostart install|start|stop|remove|status
+                                       LaunchAgent so `ai-barrier watch` runs at login (and on volume mount)
       lock | unlock                    manually apply / clear the watcher's folder lock
       tcc reset [tool-id]              revoke Documents/Desktop/Downloads grants (folder must live there)
 
@@ -339,6 +459,7 @@ case "profile": cmdProfile(opts)
 case "run": cmdRun(opts)
 case "launch": cmdLaunch(opts)
 case "watch": cmdWatch(opts)
+case "autostart": cmdAutostart(opts)
 case "lock": cmdLock(opts)
 case "unlock": cmdUnlock(opts)
 case "shim": cmdShim(opts)
