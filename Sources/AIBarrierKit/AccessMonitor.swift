@@ -103,9 +103,10 @@ public protocol AccessSource: AnyObject {
     var failure: String? { get }
 }
 
-/// Runs `fs_usage -w -e -f filesys` (root only) and buffers its parsed lines. `-e` keeps
-/// fs_usage's own activity out; the watcher filters everything else by path, so no process
-/// list is passed and the process never has to be restarted when tools come and go.
+/// Runs `fs_usage -w -e -F -f filesys` (root only) and buffers its parsed lines. `-e` keeps
+/// fs_usage's own activity out; `-F` keeps the front of long paths; the watcher filters
+/// everything else by path, so no process list is passed and the process never has to be
+/// restarted when tools come and go.
 public final class FSUsageStream: AccessSource {
     public static let fsUsage = "/usr/bin/fs_usage"
     public private(set) var ownPids: Set<pid_t> = []

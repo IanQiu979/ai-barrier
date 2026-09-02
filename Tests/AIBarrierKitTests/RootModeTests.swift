@@ -113,11 +113,20 @@ final class WatcherAccessTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: folder) }
         // A real child process the scanner will see, matched as an alert-mode tool named after its binary.
+        // Copied under a unique name (not "sleep") so the test is not flaky when other concurrent
+        // sessions on this shared box happen to be running their own unrelated `sleep` processes,
+        // which would make the tool-name match ambiguous and collapse pid attribution to nil.
+        let binName = "aibslp\(getpid())"
+        let binPath = NSTemporaryDirectory() + binName
+        try? FileManager.default.removeItem(atPath: binPath)
+        try FileManager.default.copyItem(atPath: "/bin/sleep", toPath: binPath)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binPath)
+        defer { try? FileManager.default.removeItem(atPath: binPath) }
         let child = Process()
-        child.executableURL = URL(fileURLWithPath: "/bin/sleep"); child.arguments = ["30"]
+        child.executableURL = URL(fileURLWithPath: binPath); child.arguments = ["30"]
         try child.run()
         defer { child.terminate() }
-        var cfg = Config(protectedFolder: folder, tools: [ToolSpec(id: "sleepy", name: "Sleepy", mode: .alert, executables: ["sleep"])])
+        var cfg = Config(protectedFolder: folder, tools: [ToolSpec(id: "sleepy", name: "Sleepy", mode: .alert, executables: [binName])])
         cfg.watcher.notify = false
         // notify stays on so banners are attached to events; postsBanners off keeps osascript quiet.
         let sink = EventSink(notify: true); sink.quiet = true; sink.postsBanners = false
@@ -133,12 +142,12 @@ final class WatcherAccessTests: XCTestCase {
         let real = Paths.realpath(folder)   // fs_usage reports resolved paths (/private/tmp/...)
         let notes = real + "/notes.txt"
         src.queue = [
-            FSUsageRecord(time: "t", call: "open", fd: 5, flags: "R_____", path: notes, processName: "sleep", tid: 1),
-            FSUsageRecord(time: "t", call: "read", fd: 5, processName: "sleep", tid: 1),          // path via the fd
-            FSUsageRecord(time: "t", call: "open", fd: 6, flags: "R_____", path: "/etc/hosts", processName: "sleep", tid: 1),
-            FSUsageRecord(time: "t", call: "stat64", path: notes, processName: "sleep", tid: 1),  // metadata: ignored
+            FSUsageRecord(time: "t", call: "open", fd: 5, flags: "R_____", path: notes, processName: binName, tid: 1),
+            FSUsageRecord(time: "t", call: "read", fd: 5, processName: binName, tid: 1),          // path via the fd
+            FSUsageRecord(time: "t", call: "open", fd: 6, flags: "R_____", path: "/etc/hosts", processName: binName, tid: 1),
+            FSUsageRecord(time: "t", call: "stat64", path: notes, processName: binName, tid: 1),  // metadata: ignored
             FSUsageRecord(time: "t", call: "open", fd: 7, flags: "R_____", path: notes, processName: "vim", tid: 9), // not a tool
-            FSUsageRecord(time: "t", call: "open", errno: 13, flags: "R_____", path: real + "/secret.txt", processName: "sleep", tid: 1),
+            FSUsageRecord(time: "t", call: "open", errno: 13, flags: "R_____", path: real + "/secret.txt", processName: binName, tid: 1),
         ]
         w.tick()
         let access = events.filter { $0.kind == "access" }
@@ -148,11 +157,11 @@ final class WatcherAccessTests: XCTestCase {
         XCTAssertTrue(access[0].line.contains("access tool=sleepy path=\(notes)"), access[0].line)
         XCTAssertTrue(access[1].detail.contains("was denied"), access[1].detail); XCTAssertNil(access[1].banner)
         // Same file again inside the cooldown: silent. After it: reported again.
-        src.queue = [FSUsageRecord(time: "t", call: "open", fd: 8, flags: "R_____", path: notes, processName: "sleep", tid: 1)]
+        src.queue = [FSUsageRecord(time: "t", call: "open", fd: 8, flags: "R_____", path: notes, processName: binName, tid: 1)]
         w.tick()
         XCTAssertEqual(events.filter { $0.kind == "access" }.count, 2)
         clock = clock.addingTimeInterval(TimeInterval(cfg.watcher.accessCooldownSec + 1))
-        src.queue = [FSUsageRecord(time: "t", call: "open", fd: 8, flags: "R_____", path: notes, processName: "sleep", tid: 1)]
+        src.queue = [FSUsageRecord(time: "t", call: "open", fd: 8, flags: "R_____", path: notes, processName: binName, tid: 1)]
         w.tick()
         XCTAssertEqual(events.filter { $0.kind == "access" }.count, 3)
         // The source dying is reported exactly once and the watcher keeps ticking.
