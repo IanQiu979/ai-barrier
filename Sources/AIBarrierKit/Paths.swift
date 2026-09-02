@@ -1,0 +1,65 @@
+import Foundation
+
+public enum Paths {
+    public static var home: String { NSHomeDirectory() }
+
+    /// Per-user runtime state: shims, launchers, lock state, event log.
+    public static var stateDir: String {
+        if let env = ProcessInfo.processInfo.environment["AI_BARRIER_HOME"], !env.isEmpty { return expand(env) }
+        return home + "/.ai-barrier"
+    }
+    public static var shimDir: String { stateDir + "/bin" }
+    public static var lockStatePath: String { stateDir + "/lock.json" }
+    public static var eventLogPath: String { stateDir + "/events.log" }
+
+    public static func expand(_ p: String) -> String {
+        var s = p
+        if s == "~" { s = home } else if s.hasPrefix("~/") { s = home + String(s.dropFirst(1)) }
+        return (s as NSString).standardizingPath
+    }
+
+    /// Canonical path with every symlink resolved (e.g. /tmp -> /private/tmp). If the path does not
+    /// exist yet, the longest existing ancestor is resolved and the rest appended unchanged.
+    public static func realpath(_ p: String) -> String {
+        if let r = Darwin.realpath(p, nil) {
+            defer { free(r) }
+            return String(cString: r)
+        }
+        let ns = p as NSString
+        let parent = ns.deletingLastPathComponent
+        if parent.isEmpty || parent == p { return p }
+        return (realpath(parent) as NSString).appendingPathComponent(ns.lastPathComponent)
+    }
+
+    /// True if `path` is `folder` or inside it (after tilde expansion, no symlink resolution).
+    public static func isInside(_ path: String, folder: String) -> Bool {
+        let f = folder.hasSuffix("/") ? String(folder.dropLast()) : folder
+        return path == f || path.hasPrefix(f + "/")
+    }
+
+    /// Look an executable up on PATH, optionally skipping directories (used to bypass our own shims).
+    public static func which(_ name: String, skipping skip: [String] = []) -> String? {
+        if name.contains("/") { return FileManager.default.isExecutableFile(atPath: name) ? name : nil }
+        let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+        for dir in path.split(separator: ":").map(String.init) {
+            if skip.contains(where: { realpath($0) == realpath(dir) }) { continue }
+            let candidate = dir + "/" + name
+            if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
+        }
+        return nil
+    }
+
+    public static func exists(_ p: String) -> Bool { FileManager.default.fileExists(atPath: p) }
+
+    public static func isDirectory(_ p: String) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: p, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    /// POSIX permission bits of a path, or nil if it cannot be stat'ed.
+    public static func mode(of p: String) -> mode_t? {
+        var st = stat()
+        guard stat(p, &st) == 0 else { return nil }
+        return st.st_mode & 0o7777
+    }
+}
