@@ -15,6 +15,10 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 - Quit GUI apps you launched with `osascript … quit`, not `pkill -f <App>.app`; the latter matches unrelated processes whose executables live under the bundle (ChatGPT.app ships node and Codex helpers).
 - A second Cursor launch hands off to an already-running instance and exits 0, so a barrier'd launch must be the first instance.
 - Config folder paths are compared in both literal and symlink-resolved forms (`/tmp` vs `/private/tmp`); keep that when adding path checks.
+- Shims, launcher apps and the LaunchAgent embed the absolute path of the `ai-barrier` binary at install time (`Installers.selfPath()`); install from a stable copy, never from `.build/`. `Paths.home` is `NSHomeDirectory()`, which ignores `HOME=`, so scratch installs must use the `dir:` parameters, not an env override.
+- Pure-JS agents (qwen, kimi, pi, gemini) are only visible through argv matching of interpreter processes (`ProcessRecord.scriptPath`); a new npm-based tool needs a `pathPatterns` entry for its package directory. Non-interpreters are deliberately never matched by their arguments.
+- `ai-barrier launch` execs the GUI app in the foreground; in a script run it in the background (or via the wrapper app with `open`) or the step blocks until the app quits. When the plain app is already running it exits 1 instead.
+- Under launchd, `watch --launchd` exits 0 (parks) on a missing config/folder; a non-zero exit is respawned. Keep that contract when adding startup checks.
 
 ## Maintaining this file
 

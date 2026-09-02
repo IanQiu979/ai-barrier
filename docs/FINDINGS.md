@@ -129,7 +129,7 @@ started by the test (pids 48554, 14844), very likely other firstmate lanes' agen
 into the tool: kill mode prints a loud warning listing the tools it will hit, the catalog now
 keeps Codex CLI as its own entry, and `scripts/demo.sh` only quits apps it launched itself.
 
-## Recommended next steps (out of week-1 scope)
+## Recommended next steps (out of week-1 scope; see the week-2 revision below)
 
 1. **Endpoint Security** (entitlement being filed by the captain): `ES_EVENT_TYPE_AUTH_OPEN`
    gives true per-process deny with attribution for *every* launch path, no wrapper required.
@@ -139,3 +139,152 @@ keeps Codex CLI as its own entry, and `scripts/demo.sh` only quits apps it launc
 3. **Launch-path coverage**: a LaunchAgent for `ai-barrier watch`, and `ai-barrier launcher`
    wrapper apps pinned in the Dock so GUI tools start inside the barrier by habit.
 4. Keep the folder under `~/Documents` so TCC is a second fence for Dock-launched GUI apps.
+
+## Week 2 (2026-09-02): launch-path coverage without Endpoint Security
+
+Everything below runs as the same non-root admin user and needs no entitlement. Evidence was
+gathered with a scratch config/state dir (`AI_BARRIER_CONFIG`, `AI_BARRIER_HOME`) protecting a
+scratch folder, so the numbers in the logs are that folder's.
+
+### 8. LaunchAgent for the watcher (`ai-barrier autostart`)
+
+`autostart install` writes `~/Library/LaunchAgents/dev.ai-barrier.watch.plist` running
+`ai-barrier watch --launchd --config <path>` with `RunAtLoad`, `StartOnMount`, and
+`KeepAlive = {SuccessfulExit = false}` — the same shape as the captain's other login items
+(`com.agent1.server.plist`), which hit the respawn-loop trap with plain `KeepAlive=true` on a
+permanent error. `--launchd` makes "nothing to do" (config or folder missing, e.g. an unplugged
+drive) exit 0 so the job parks until the next login or mount; `StartOnMount` is what brings it back
+when the drive returns. Observed:
+
+```
+$ ai-barrier autostart start          # launchctl bootstrap gui/<uid> <plist>
+running (pid 63212, via launchd)
+$ ai-barrier autostart stop           # launchctl bootout -> SIGTERM -> our handler -> exit 0
+stopped (unloaded until next login; `autostart remove` to delete)
+  mode after stop: 755                # lock released on the way out; no respawn, no process left
+$ mv protected protected.away; ai-barrier autostart start
+loaded but not running (last exit 0)  # launchctl print: state = not running, runs = 1
+  log: ai-barrier watch: protected folder missing: …; parked until next login or volume mount
+```
+
+Installing only writes the file; `start`/`stop` are the explicit, visible steps that load and unload
+it. A launchd job gets no shell environment, so the plist carries `AI_BARRIER_HOME` when one was
+set at install time, and the config path is always passed explicitly.
+
+### 9. Dock-pinnable wrapper apps (`ai-barrier launcher`)
+
+`~/Applications/<Tool> (AI Barrier).app` is a plain bundle whose executable is a shell script that
+execs `ai-barrier launch <id>`, which execs `sandbox-exec`, which execs the real app. Opened the
+same way the Dock does (`open <bundle>`):
+
+```
+  cursor       Cursor           mode=block installed=yes
+               pid 69859  Cursor: denied by kernel (sandboxed)
+               pid 69992 (+6 helpers)  Cursor Helper: denied by kernel (sandboxed)
+               pid 70066 (+1 helpers)  Cursor Helper (Plugin): denied by kernel (sandboxed)
+$ lsappinfo info -only name,bundleid,executablepath <pid>
+"LSDisplayName"="Cursor"  "CFBundleIdentifier"="com.todesktop.230313mzl4w4u92"
+"CFBundleExecutablePath"="/Applications/Cursor.app/Contents/MacOS/Cursor"
+```
+
+Because the exec chain keeps one pid, LaunchServices identifies the running process as Cursor
+itself (name, bundle id, icon), so the Dock behaves as if Cursor had been opened normally. The
+wrapper copies the app's `.icns` so the pinned tile looks the same before launch.
+
+Two behaviours around the single-instance handoff (§4) are now handled by `launch`:
+
+* Opening the tile while the barrier'd instance is running hands off to it (exit 0), as before.
+* Opening the tile while a **plain** instance is running used to hand off silently, leaving the
+  user believing they were inside the barrier while the watcher kept the folder locked. It now
+  refuses (exit 1, `launch-refused` event, Notification Center banner):
+  `Cursor is already running outside the barrier (pid 70416, Cursor). Quit it, then open Cursor (AI Barrier) again.`
+
+Since a Dock launch carries no environment, a non-default config path or `AI_BARRIER_HOME` is baked
+into the wrapper script at install time, like the LaunchAgent. `Claude.app` is Electron (it ships
+`Claude Helper (GPU).app`), so its catalog entry now passes `--no-sandbox` like Cursor; that
+launch was not exercised here (Claude desktop is the captain's live app).
+
+### 10. Catalog: pure-JS agents need argv, not the executable path
+
+Also installed on this Mac: Opencode (`opencode-ai`, a Mach-O binary named `opencode.exe`),
+Qwen Code (`@qwen-code/qwen-code`), Kimi Code (`@moonshot-ai/kimi-code`) and Pi
+(`@earendil-works/pi-coding-agent`). The last three are JS entrypoints: to `proc_pidpath` they are
+just `/opt/homebrew/bin/node`, so neither `executables` nor `pathPatterns` could ever match them.
+`sysctl KERN_PROCARGS2` (same-user, no privileges) exposes argv, and for interpreter processes
+(`node`, `bun`, `deno`, `python*`) the first non-flag absolute argument is the script; it is matched
+by basename (the npm bin symlink is called `qwen`) and by literal/realpath package directory.
+Non-interpreters are never attributed by their arguments, so `vim ~/.npm-global/bin/qwen` is not
+"qwen", and relative script paths are ignored rather than guessed.
+
+```
+$ node ./qwen &                      # any script whose path ends in /qwen
+$ ai-barrier status
+  qwen         Qwen Code        mode=block installed=yes
+               pid 61781  node: CAN READ FOLDER — outside the barrier
+$ ai-barrier run --tool qwen -- qwen --version
+0.22.3                               # runs inside the barrier like any CLI
+```
+
+Gemini CLI (`@google/gemini-cli`) is in the catalog on the same pattern but is not installed here.
+`shim install` now skips tools that are not installed, so absent catalog entries cost nothing.
+Caveat for shimmed CLIs that sandbox their *own* shell commands with Seatbelt (Codex CLI does on
+macOS; Claude Code can): the kernel refuses nested profiles (§4), so inside the barrier that inner
+sandbox cannot be applied and those tools will either fall back or fail to run commands. Not
+measured here; check before shimming a lane that relies on it.
+
+### 11. The lock's blast radius
+
+The lock is `chmod 000` on the folder, so it locks the owner out too. Nothing available to a
+same-user process can narrow that per process (that is §1 again), so week 2 attacked duration and
+frequency instead:
+
+| Change | Effect |
+|---|---|
+| `lockedPollIntervalMs` (default 100 ms, idle stays 500 ms) | Lock lifts within ~100 ms of the offending tool exiting instead of up to 500 ms; idle CPU unchanged |
+| Per-tool `blockAction` | A tool set to `kill` never triggers the lock; the folder is locked only while a *lock*-action tool is the offender. Observed: with `qwen: kill`, the fake qwen was SIGTERMed and the `locked … while …` line lists only the lock-action tools |
+| `launch` refuses a plain running instance | Removes the case where the user thinks they are inside the barrier but the lock stays on |
+| Banners say what to do | "…is locked until you quit it" on lock, "…is yours again" on unlock, and the event names the launcher/shim to use next time |
+| Dock tiles + shims + LaunchAgent | Fewer launches happen outside the barrier in the first place |
+
+What remains, and matters on this Mac: every block-mode CLI agent that other automation starts
+(the captain's Codex and Claude Code lanes) is an offender for as long as it runs, so with the
+default catalog the folder is effectively locked whenever a lane is active. During testing the
+scratch folder was locked by `claude-code`, `codex` and a `node_repl` process inside ChatGPT.app
+for the whole run. The honest options are: start those lanes through the shims (they are then
+contained and cost nothing — subject to the nested-sandbox caveat in §10), or set those tools to
+`alert` and accept no protection from them. Faster idle polling does not help this case and was
+left at 500 ms.
+
+### 12. Should the protected folder live under `~/Documents`?
+
+Recommendation: **yes, for GUI apps, as long as the captain's projects stay outside `~/Documents`**
+(they do: the standing rule puts projects under `~/Developer`). Reasoning from what is already
+measured:
+
+* `sandbox_check` reflects TCC (§4, §6), and the watcher's "offender" test is exactly
+  `sandbox_check(pid, file-read-data, folder)`. A Dock-launched Cursor/ChatGPT/Claude that has been
+  denied Documents therefore shows as `denied by kernel (TCC)` and is *contained*: no lock, the
+  captain keeps the folder, and no wrapper is needed for that launch. That is the biggest lock-UX
+  win available without root, and it costs one "Don't Allow" click per app.
+* It is a fence per app bundle for the whole of `~/Documents`, not per folder: the same "Don't
+  Allow" also keeps Cursor out of every other Documents file, which is fine only if no Cursor
+  project lives there.
+* It does nothing for CLI tools: `claude`, `codex`, `qwen` inherit whatever the terminal app was
+  granted, and the captain's terminal certainly has Documents access. Shims remain the mechanism
+  for those.
+* It is one click from gone: "Allow" on the prompt (or Full Disk Access for the app) lifts the
+  fence until `ai-barrier tcc reset`. Nothing can *set* a deny programmatically (§ table).
+* `~/Desktop` and `~/Downloads` get the same treatment; `~/Documents` is the least likely to have
+  the app legitimately opened there.
+
+Not re-tested this week (needs clicking the TCC prompt); §5 is the evidence that the deny takes
+effect. No folder was moved.
+
+### Revised next steps
+
+1. Endpoint Security (unchanged; needs the entitlement).
+2. Root watcher mode via `fs_usage` (unchanged).
+3. ~~LaunchAgent and Dock wrappers~~ — shipped (§8, §9).
+4. Move the folder under `~/Documents` and `tcc reset` the GUI apps once (§12).
+5. Start automation-driven agent lanes through the shims, after checking their own sandboxing
+   still works inside ours (§10/§11).
