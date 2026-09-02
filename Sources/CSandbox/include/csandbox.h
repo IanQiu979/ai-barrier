@@ -23,6 +23,13 @@ int csb_pid_ppid(int pid);
 /// prefixed by its current working directory on the first line. Returns bytes written.
 int csb_pid_open_paths(int pid, char *buf, int cap);
 
+/// 1 if `tid` (a 64-bit kernel thread id, the number `fs_usage -w` appends to a process name)
+/// belongs to `pid`, else 0. Same user only unless root.
+int csb_pid_has_thread(int pid, unsigned long long tid);
+
+/// Owner uid/gid of a path (-1 on error).
+int csb_path_owner(const char *path, int *uid, int *gid);
+
 /// Newline-separated argv of `pid` (at most `max_args` entries, same user only). Returns bytes
 /// written, 0 if unavailable. This is how interpreter processes (`node …/bin/qwen`) get attributed.
 int csb_pid_args(int pid, char *buf, int cap, int max_args);

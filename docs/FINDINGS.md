@@ -288,3 +288,85 @@ effect. No folder was moved.
 4. Move the folder under `~/Documents` and `tcc reset` the GUI apps once (§12).
 5. Start automation-driven agent lanes through the shims, after checking their own sandboxing
    still works inside ours (§10/§11).
+
+## M1 (2026-09-03): hardened root install mode
+
+Goal: an AI agent running as the captain cannot switch the barrier off, and the log says who read
+what. Mechanism: POSIX ownership by root, the launchd system domain, `fs_usage`. Built on this Mac
+**without** sudo (the session had no password), so the spikes below split into what was measured
+as a normal user and what `scripts/acceptance-m1.sh` measures the first time the captain runs it.
+
+### 13. Spikes
+
+**(a) A non-root user cannot bootout or signal a system-domain job — confirmed.** launchd checks
+the caller before it even looks the label up, so this was provable without installing anything:
+
+```
+$ launchctl bootout system/dev.ai-barrier.spike-nonexistent
+Boot-out failed: 1: Operation not permitted          # system domain: refused before lookup
+$ launchctl kill SIGTERM system/dev.ai-barrier.spike-nonexistent
+Not privileged to signal service.
+$ launchctl bootout gui/502/dev.ai-barrier.spike-nonexistent
+Boot-out failed: 3: No such process                  # own domain: the lookup happens
+```
+
+`launchctl print system/<label>` *is* readable as a normal user, which is what `doctor` and
+`status` use to report the daemon's pid without sudo. And `kill(2)` on a root process from a
+non-root uid is EPERM by POSIX; the acceptance script asserts both.
+
+**(b) `fs_usage` cost — not measured here.** `fs_usage` and `ktrace` both refuse to run as
+non-root (`'fs_usage' must be run as root...`), and this session could not sudo. The acceptance
+script prints lifetime `%cpu`/rss of `fs_usage` and the daemon at idle and after activity, and
+`--real-cursor` samples it while Cursor has the scratch file open. **The numbers are still owed.**
+
+**(c) `fs_usage`, as settled, with two format facts from its man page that shaped the parser:**
+wide mode appends the kernel **thread id** to the process name (`Cursor.1234567`), not the pid,
+and the name is the 16-byte comm (`Cursor Helper (P`); long pathnames are trimmed from the *left*
+by default and from the right with `-F`. `ktrace trace --ndjson` would give raw kdebug records
+with pids but no decoded pathnames (that is what fs_usage adds on top of the same kdebug stream), so
+it would not be cheaper, only more work. Decision: `fs_usage -w -e -F -f filesys`, no process
+list (so it never has to be restarted as tools come and go), everything filtered by path in the
+daemon.
+
+### 14. What the root mode does, and how attribution gets back to a pid
+
+* **Layout.** `/Library/PrivilegedHelperTools/ai-barrier` (the daemon's and the shims' binary),
+  `/etc/ai-barrier/config.json`, `/var/db/ai-barrier/{lock.json,events.log}`,
+  `/Library/LaunchDaemons/dev.ai-barrier.watch.plist`, all root:wheel 755/644. Chosen over
+  `/Library/Application Support` and `/Library/Logs` because those are group-admin writable: an
+  admin-user process could `mv` a root-owned subdirectory aside and plant its own binary for
+  launchd to respawn. The parents used here are root-only.
+* **Lock = chown root + chmod 000.** `chmod` is permitted to the owner or root, so a chmod-only
+  lock can always be undone by the folder's owner (§7, §11). Taking ownership closes that; the
+  original uid/gid/mode are recorded in the root-owned `lock.json` and restored on unlock, on
+  daemon exit, and by `uninstall --system`. `FolderLock.tampered` now also fires when the owner is
+  no longer root.
+* **All users' processes.** As root the scanner snapshots every uid; `sandbox_check`, `libproc`
+  and `KERN_PROCARGS2` all work across users for root, so the block/alert/contained logic is
+  unchanged.
+* **Attribution.** Each fs_usage line inside the folder is matched to the daemon's own process
+  table: tool processes plus their descendants (a `cat` under Claude Code is Claude Code). Name
+  match is exact, or prefix when the record name is 16 bytes (comm truncation). Several same-named
+  candidates are disambiguated by asking the kernel who owns the thread:
+  `proc_pidinfo(pid, PROC_PIDTHREADID64INFO, tid)` succeeds only for the pid the 64-bit thread id
+  belongs to (`PROC_PIDLISTTHREADS` returns port handles, not those ids — measured, see
+  `testKernelThreadLookupOnSelf`). `read`/`write` lines carry only an fd, so the path is remembered
+  from that thread's `open`. Metadata-only calls are dropped; one `access` per (tool, file, verb)
+  per `accessCooldownSec`. Denied attempts (`[  1]` from a sandbox, `[ 13]` from the lock) are
+  logged as `was denied …`, no banner.
+* **Banners.** A LaunchDaemon has no UI session, so the daemon writes the banner text into the
+  event's JSON and `ai-barrier notify-agent` (LaunchAgent `dev.ai-barrier.notify`, per user) tails
+  the log and posts it. Killing the helper loses banners, never enforcement.
+* **Harness.** `--system-root <dir>` / `AI_BARRIER_SYSTEM_ROOT` prefixes the whole layout and
+  suffixes the labels with `.harness`, so the acceptance script bootstraps a throwaway daemon into
+  the real system domain from a root-owned scratch root and removes it on exit. Nothing under
+  `/Library`, `/etc` or `/var/db` is touched.
+
+### Not yet verified (needs the captain's sudo)
+
+Everything in §14 that touches root is exercised only by unit tests of the pure parts (plist
+shape, parser, attributor, lock state, doctor checks) and by `scripts/acceptance-m1.sh`, which had
+not been run when this was written. Specifically unproven on this Mac: `launchctl bootstrap
+system` from the harness path, the daemon's `fs_usage` stream shape on macOS 26.2 (the parser is
+tolerant of the documented column variants, and a dead stream is reported once as
+`attribution-lost` while the lock and kernel verdicts keep working), and the (b) numbers.
