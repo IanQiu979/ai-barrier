@@ -1,7 +1,7 @@
 import Foundation
 import CSandbox
 
-/// One line of `fs_usage -w -f filesys` output, e.g.
+/// One line of `fs_usage -w -e -F -f filesys` output, e.g.
 ///
 ///     12:00:01.123456  open       F=12   (R_____)  /Users/me/Private/notes.txt   0.000031   Cursor.1234567
 ///     12:00:01.123470  read       F=12  B=0x1c                                   0.000005   Cursor.1234567
