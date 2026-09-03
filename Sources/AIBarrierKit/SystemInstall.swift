@@ -152,6 +152,7 @@ public enum SystemInstall {
 
     public struct Report {
         public var lines: [String] = []
+        public init() {}
         public mutating func note(_ s: String) { lines.append(s) }
     }
 

@@ -21,6 +21,12 @@ public final class Watcher {
     public var oneShot = false
     /// Scan every user's processes (root daemon) instead of only our own uid's.
     public var allUsers = false
+    /// M3: uid of the agent user. A block-mode tool running as that uid is contained by
+    /// construction (POSIX denies it the folder), whatever `sandbox_check` says — the kernel
+    /// oracle only reflects Seatbelt and TCC, not mode bits.
+    public var agentUid: Int?
+    /// Process source; replaceable so tests can feed a synthetic table.
+    public var snapshot: (Int?) -> [ProcessRecord] = ProcessScanner.snapshot
     /// Where `access` records come from; nil (non-root) means only open-handle evidence.
     public var accessSource: AccessSource? {
         didSet { if let s = accessSource { ignoredPids.formUnion(s.ownPids) } }
@@ -80,7 +86,7 @@ public final class Watcher {
         ticks += 1
         let folder = config.folder
         var r = TickResult()
-        let procs = ProcessScanner.snapshot(uid: allUsers ? nil : Int(getuid()))
+        let procs = snapshot(allUsers ? nil : Int(getuid()))
         r.hits = ToolMatcher.hits(in: procs, tools: config.tools, ignoring: ignoredPids)
         processAccessRecords(procs: procs, hits: r.hits, folder: folder)
         let current = Set(r.hits.map { $0.process.pid })
@@ -91,7 +97,10 @@ public final class Watcher {
         for h in r.hits {
             switch h.tool.mode {
             case .block:
-                if Sandbox.mayRead(pid: h.process.pid, path: folder) {
+                if let a = agentUid, h.process.uid == a {
+                    r.contained.append(h)
+                    if contained[h.tool.id] == nil { contained[h.tool.id] = h }
+                } else if Sandbox.mayRead(pid: h.process.pid, path: folder) {
                     r.offenders.append(h)
                     if offending[h.tool.id] == nil { offending[h.tool.id] = h }
                 } else {
@@ -132,8 +141,9 @@ public final class Watcher {
                         : "\(h.tool.name) started outside the barrier — stopping it to protect \(shortName(folder))")
         }
         for (id, h) in contained where offending[id] == nil && !containedTools.contains(id) {
+            let how = (agentUid != nil && h.process.uid == agentUid!) ? "as uid \(h.process.uid) (the agent user); POSIX denies it" : "inside the barrier; the kernel denies it"
             sink.emit(Event(kind: "contained-tool", tool: id, pid: h.process.pid,
-                            detail: "\(h.tool.name) is running inside the barrier; the kernel denies it \(folder)"))
+                            detail: "\(h.tool.name) is running \(how) \(folder)"))
         }
         for (id, h) in alerting where !alertingTools.contains(id) {
             sink.emit(Event(kind: "tool-started", tool: id, pid: h.process.pid,
