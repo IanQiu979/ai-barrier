@@ -9,6 +9,11 @@ import Foundation
 ///     working directory inside the folder (the only access evidence available without root);
 ///  4. re-apply the lock if something removed it;
 ///  5. (root mode) turn the `fs_usage` stream into `access` events: which tool read which file.
+///
+/// For a `closed-until-human` folder (vault) step 2's reaction changes: the folder is never
+/// chmod-locked; while the vault is mounted an unsandboxed block-mode tool gets it ejected
+/// (`hdiutil detach -force`), and an expired open window is closed the same way. Unmounted, there
+/// is nothing to read, so an offender is only logged.
 public final class Watcher {
     public let config: Config
     public let sink: EventSink
@@ -21,6 +26,12 @@ public final class Watcher {
         didSet { if let s = accessSource { ignoredPids.formUnion(s.ownPids) } }
     }
     public var now: () -> Date = Date.init
+
+    // Vault mode; overridable so tests can simulate a mounted vault without hdiutil.
+    public var vaultIsMounted: (String) -> Bool = Vault.isMounted
+    public var vaultEject: (String) throws -> Void = { try Vault.detach(mountpoint: $0, force: true) }
+    public var vaultSession: () -> VaultSession? = Vault.session
+    public var vaultClearSession: () -> Void = Vault.clearSession
 
     private var fdPaths: [String: String] = [:]          // "name.tid:fd" -> path, from open lines
     private var lastAccess: [String: Date] = [:]         // cooldown per (tool, path, verb, denied)
@@ -56,6 +67,10 @@ public final class Watcher {
         public var offenders: [ToolMatcher.Hit] = []   // block-mode, unsandboxed, can read folder
         public var contained: [ToolMatcher.Hit] = []   // block-mode, kernel says denied
         public var locked = false
+        /// Vault mode: mounted at the end of this tick.
+        public var vaultOpen = false
+        /// Vault mode: this tick ejected the volume.
+        public var ejected = false
     }
 
     /// One poll. Events fire on *tool-level* transitions (a Chromium app is a swarm of helper
@@ -92,6 +107,8 @@ public final class Watcher {
         }
         for h in r.offenders { checkAccess(h, folder: folder) }
 
+        let vault = config.isVault
+        let mountedBefore = vault && vaultIsMounted(folder)
         for (id, h) in offending where !offendingTools.contains(id) {
             let n = r.offenders.filter { $0.tool.id == id }.count
             let act = action(for: h.tool)
@@ -99,8 +116,17 @@ public final class Watcher {
             if h.tool.appPath != nil { howToAvoid = "open it from the \"\(h.tool.name) (AI Barrier)\" launcher (`ai-barrier launcher install`)" }
             else if let shim = h.tool.shims.first { howToAvoid = "run `\(shim)` with the shim dir first on PATH (`ai-barrier shim install`)" }
             else { howToAvoid = "start it with `ai-barrier run --tool \(h.tool.id) -- …`" }
+            let who = "\(h.tool.name) is running outside the barrier (\(n) process\(n == 1 ? "" : "es"), e.g. \(h.process.basename), pid \(h.process.pid))"
+            if vault {
+                // The reaction is the eject below (or the kill); the folder is never chmod-locked.
+                let reaction = act == .kill ? "stopping it" : (mountedBefore ? "ejecting the vault" : "the vault is closed, nothing to read")
+                sink.emit(Event(kind: "unsandboxed-tool", tool: id, pid: h.process.pid,
+                                detail: "\(who); \(reaction). Next time \(howToAvoid) so the kernel denies it instead."),
+                          banner: act == .kill ? "\(h.tool.name) started outside the barrier — stopping it to protect \(shortName(folder))" : nil)
+                continue
+            }
             sink.emit(Event(kind: "unsandboxed-tool", tool: id, pid: h.process.pid,
-                            detail: "\(h.tool.name) is running outside the barrier (\(n) process\(n == 1 ? "" : "es"), e.g. \(h.process.basename), pid \(h.process.pid)) and could read \(folder); applying \(act.rawValue). \(act == .lock ? "Quit \(h.tool.name) to get the folder back; " : "")Next time \(howToAvoid) so the kernel denies it instead."),
+                            detail: "\(who) and could read \(folder); applying \(act.rawValue). \(act == .lock ? "Quit \(h.tool.name) to get the folder back; " : "")Next time \(howToAvoid) so the kernel denies it instead."),
                       banner: act == .lock
                         ? "\(h.tool.name) started outside the barrier — \(shortName(folder)) is locked until you quit it"
                         : "\(h.tool.name) started outside the barrier — stopping it to protect \(shortName(folder))")
@@ -128,7 +154,31 @@ public final class Watcher {
         for h in r.offenders where action(for: h.tool) == .kill && kill(h.process.pid, SIGTERM) == 0 {
             sink.emit(Event(kind: "killed", tool: h.tool.id, pid: h.process.pid, detail: "sent SIGTERM to \(h.process.basename)"))
         }
-        do {
+        if vault {
+            // Any block-mode tool outside the barrier ejects the volume, whatever its lock/kill
+            // action: the kill above may not land (a swarm, a respawning helper) and the data is
+            // what matters. An expired window is closed the same way, without a banner about tools.
+            if mountedBefore {
+                if !offending.isEmpty {
+                    let names = offending.values.map { $0.tool.name }.sorted().joined(separator: ", ")
+                    do {
+                        try vaultEject(folder)
+                        vaultClearSession()
+                        r.ejected = true
+                        sink.emit(Event(kind: "ejected", tool: offending.keys.sorted().first, detail: "ejected \(folder) because \(names) started outside the barrier; `ai-barrier vault open` again once it has quit"),
+                                  banner: "\(names) started outside the barrier — \(shortName(folder)) was ejected")
+                    } catch { sink.emit(Event(kind: "error", detail: "eject failed: \(error)"), banner: "Could not eject \(shortName(folder)) — \(names) is running outside the barrier") }
+                } else if let s = vaultSession(), s.folder == folder, s.expired(at: now()) {
+                    do {
+                        try vaultEject(folder)
+                        vaultClearSession()
+                        r.ejected = true
+                        sink.emit(Event(kind: "vault-closed", detail: "closed \(folder): the open window ended"), banner: "\(shortName(folder)) closed — the open window ended")
+                    } catch { sink.emit(Event(kind: "error", detail: "closing the expired vault failed: \(error)")) }
+                }
+            }
+            r.vaultOpen = vaultIsMounted(folder)
+        } else {
             let lockers = offending.filter { action(for: $0.value.tool) == .lock }
             let want = !lockers.isEmpty
             if want {
@@ -152,7 +202,7 @@ public final class Watcher {
                 } catch { sink.emit(Event(kind: "error", detail: "unlock failed: \(error)")) }
             }
         }
-        r.locked = FolderLock.isLocked(folder)
+        r.locked = !vault && FolderLock.isLocked(folder)
 
         for gone in knownPids.subtracting(current) {
             reportedAccess = reportedAccess.filter { !$0.hasPrefix("\(gone):") }
@@ -233,11 +283,13 @@ public final class Watcher {
     public func run(stopFlag: () -> Bool) {
         let idleInterval = UInt32(config.watcher.pollIntervalMs) * 1000
         let lockedInterval = UInt32(min(config.watcher.pollIntervalMs, max(config.watcher.lockedPollIntervalMs, 20))) * 1000
-        sink.emit(Event(kind: "watch-start", detail: "protecting \(config.folder); action=\(config.watcher.blockAction.rawValue); poll=\(config.watcher.pollIntervalMs)ms (\(config.watcher.lockedPollIntervalMs)ms while locked); \(allUsers ? "all users; " : "")attribution=\(accessSource == nil ? "off (needs root)" : "fs_usage"); ignoring pids \(ignoredPids.sorted())"))
+        sink.emit(Event(kind: "watch-start", detail: "protecting \(config.folder) (\(config.mode.rawValue)\(config.isVault ? ", offenders eject the vault" : "")); action=\(config.watcher.blockAction.rawValue); poll=\(config.watcher.pollIntervalMs)ms (\(config.watcher.lockedPollIntervalMs)ms while locked); \(allUsers ? "all users; " : "")attribution=\(accessSource == nil ? "off (needs root)" : "fs_usage"); ignoring pids \(ignoredPids.sorted())"))
         while !stopFlag() {
             let r = tick()
             if oneShot { break }
-            let active = r.locked || !r.offenders.isEmpty
+            // A mounted vault is polled at the fast cadence too: the window is bounded, and the
+            // eject should land within one poll of the tool appearing.
+            let active = r.locked || !r.offenders.isEmpty || r.vaultOpen
             usleep(active ? lockedInterval : idleInterval)
         }
         if lockedByUs, (try? FolderLock.unlock(config.folder)) == true {
