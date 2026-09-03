@@ -185,10 +185,79 @@ public enum Doctor {
         return out
     }
 
+    /// M3: the agent user exists and is what `user create` makes (standard, hidden, marked), the
+    /// sudoers rule lets the captain start every shimmed tool as it, the protected folder is sealed
+    /// against it, every granted directory still carries its ACE, and what the agent could read in
+    /// the captain's home is spelled out.
+    public static func agentUserChecks(config: Config, account: Account, grants: Grants?,
+                                       installed: (ToolSpec) -> Bool = { $0.isInstalled }) -> [Check] {
+        guard let au = config.agentUser else { return [] }
+        var out: [Check] = []
+        guard let agent = AgentUser.lookup(au.name) else {
+            out.append(Check(.fail, "agent user", "\(au.name) does not exist; `sudo ai-barrier user create` (or drop `agentUser` from the config)"))
+            return out
+        }
+        out.append(Check(.pass, "agent user", "\(au.name) (uid \(agent.uid), home \(agent.home))"))
+        if AgentUser.isAdmin(au.name) { out.append(Check(.fail, "agent user is standard", "\(au.name) is in the admin group; it could sudo its way to the folder")) }
+        else { out.append(Check(.pass, "agent user is standard", "not in the admin group")) }
+        out.append(AgentUser.isHidden(au.name) ? Check(.pass, "agent user hidden", "not shown at the login window")
+                                                : Check(.warn, "agent user hidden", "IsHidden is not set; `sudo dscl . -create /Users/\(au.name) IsHidden 1`"))
+        if !Paths.isDirectory(agent.home) { out.append(Check(.fail, "agent home", "missing: \(agent.home)")) }
+        let shimDirs = [Paths.shimDir, Paths.stateDir(home: account.home) + "/bin"]
+        let cmds = Sudoers.commands(config: config, skippingShimDirs: shimDirs, installed: installed)
+        if cmds.isEmpty {
+            out.append(Check(.warn, "sudoers", "no shimmed tool is installed, nothing to allow"))
+        } else {
+            for c in cmds {
+                let r = AgentUser.sudoPermits(agent: au.name, command: c, asUser: account.name)
+                out.append(r.ok ? Check(.pass, "sudoers: \((c as NSString).lastPathComponent)", "\(account.name) may run \(c) as \(au.name) without a password")
+                                : Check(.fail, "sudoers: \((c as NSString).lastPathComponent)", "not permitted (\(r.detail.isEmpty ? "no rule" : r.detail)); `sudo ai-barrier user sudoers`"))
+            }
+        }
+        let folder = config.folder
+        let groups = ACL.groups(of: agent)
+        if config.isVault {
+            if Vault.isMounted(folder) {
+                out.append(ACL.canRead(folder, account: agent, groups: groups)
+                           ? Check(.fail, "vault sealed against agent", "the mounted vault at \(folder) is readable by \(au.name); `chmod 700 \(folder)` while it is open")
+                           : Check(.pass, "vault sealed against agent", "mounted volume is not readable by \(au.name)"))
+            } else {
+                out.append(Check(.pass, "vault sealed against agent", "closed; nothing mounted to read"))
+            }
+        } else if Paths.isDirectory(folder) {
+            out.append(ACL.canRead(folder, account: agent, groups: groups) || ACL.canTraverse(folder, account: agent, groups: groups)
+                       ? Check(.fail, "folder sealed against agent", "\(folder) is reachable by \(au.name) (mode \(String(format: "%03o", Paths.mode(of: folder) ?? 0)) or an ACE); `chmod 700 \(folder)`")
+                       : Check(.pass, "folder sealed against agent", "\(folder) mode \(String(format: "%03o", Paths.mode(of: folder) ?? 0)): \(au.name) is denied by construction"))
+        }
+        if let g = grants, g.user == au.name {
+            for d in g.dirs {
+                if !Paths.isDirectory(d) { out.append(Check(.warn, "grant", "\(d) no longer exists; `ai-barrier revoke \(d)` forgets it")) }
+                else if !ACL.hasFullGrant(d, user: au.name) { out.append(Check(.fail, "grant", "\(d) lost its ACE for \(au.name); `ai-barrier grant \(d)` again")) }
+                else {
+                    let blocked = ACL.blockedAncestors(of: d, account: agent)
+                    out.append(blocked.isEmpty ? Check(.pass, "grant", d)
+                                               : Check(.fail, "grant", "\(d) is granted but \(au.name) cannot traverse \(blocked.joined(separator: ", ")); `chmod +a \"\(au.name) allow search\" <dir>`"))
+                }
+            }
+            if g.dirs.isEmpty { out.append(Check(.info, "grants", "none; `ai-barrier grant <project-dir>` before running an agent there")) }
+        } else {
+            out.append(Check(.info, "grants", "none recorded; `ai-barrier grant <project-dir>` before running an agent there"))
+        }
+        let exposed = HomeExposure.scan(home: account.home, agent: agent)
+        if HomeExposure.homeOpen(home: account.home, agent: agent) {
+            let names = exposed.map { $0.name }
+            out.append(Check(.info, "home visible to agent", names.isEmpty ? "nothing at the top level" : "\(names.count) top-level entries readable or traversable by \(au.name) (staff-readable): " + names.prefix(12).joined(separator: ", ") + (names.count > 12 ? ", …" : "")))
+        } else {
+            out.append(Check(.info, "home visible to agent", "\(account.home) is closed to \(au.name); granted projects outside it work, ones inside need a traverse ACE"))
+        }
+        return out
+    }
+
     public static func run(config: Config?, layout: SystemLayout, account: Account) -> [Check] {
         var out = systemChecks(layout: layout, account: account, config: config)
         if let c = config {
             out += vaultChecks(config: c)
+            out += agentUserChecks(config: c, account: account, grants: Grants.load(path: Grants.path(stateDir: Paths.stateDir(home: account.home))))
             out += shimChecks(config: c)
             out += launcherChecks(config: c)
         } else {

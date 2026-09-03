@@ -16,8 +16,13 @@ Week-1 status: the enforcement question is answered and both answers are shipped
   LaunchDaemon with root-owned binary/config/lock state, so an agent running as you cannot stop it,
   edit it or chmod the lock away, and `fs_usage` attribution logs *who read what*:
   `access tool=cursor path=…/notes.txt`. `ai-barrier doctor` audits the install.
-* File permissions/ACLs alone **cannot** do this on macOS; see [docs/FINDINGS.md](docs/FINDINGS.md)
-  for the evidence and the limitations of each layer.
+* **The AI user** (M3): `sudo ai-barrier user create` makes a hidden standard macOS user `ai`;
+  the shims then start CLI agents as it (`sudo -u ai`, passwordless for exactly the agent binaries)
+  and the protected folder is `chmod 700` yours, so it is unreadable **by construction**: no
+  watcher, no catalog entry, no sandbox. `ai-barrier grant <project>` hands the agent exactly the
+  directories it works in. CLI tools only; GUI apps stay on the sandbox + vault.
+* File permissions/ACLs alone **cannot** do this per *process* on macOS, only per *user*; see
+  [docs/FINDINGS.md](docs/FINDINGS.md) for the evidence and the limitations of each layer.
 
 ## Build
 
@@ -86,6 +91,51 @@ Denied attempts (sandboxed tool, or the lock) are logged too, without a banner. 
 `scripts/acceptance-m1.sh` proves all of this on your Mac with a throwaway daemon under a scratch
 root (`--system-root`), then removes it.
 
+### The AI user (M3): deny by construction
+
+```sh
+sudo ~/.local/bin/ai-barrier user create      # hidden standard user `ai`, sudoers rule, config mirror, chmod 700 the folder
+ai-barrier grant ~/Developer/my-project       # ACLs: `ai` may read/write this tree; you keep write on what it creates
+cd ~/Developer/my-project && claude           # the shim runs `sudo -u ai claude …`; the terminal stays yours
+ai-barrier user status                        # what exists, what is granted, what `ai` can see in your home
+ai-barrier revoke ~/Developer/my-project      # take the tree back
+sudo ai-barrier user remove                   # delete the user, its home, the sudoers file, every grant
+```
+
+`user create` prints the five things it is about to change and asks first. What then exists on
+your Mac: the account (`sysadminctl`, hidden from the login window, random discarded password, in
+`staff`, shell `/bin/zsh`, home `/Users/ai` with a copy of your `~/.claude/{settings.json,CLAUDE.md,
+commands,agents,skills}` and similar per-tool config, plus a `.gitconfig` carrying your git identity
+and `safe.directory = *`); `/etc/sudoers.d/ai-barrier-ai`, which lets *you* run the installed
+agent binaries (`~/.local/bin/claude`, …) as `ai` without a password and nothing else;
+`"agentUser": {"name": "ai"}` in your config; and `~/.ai-barrier/grants.json`. Re-run
+`sudo ai-barrier user sudoers` after installing a new tool, `sudo ai-barrier user sync` after
+changing your tool config.
+
+With `agentUser` set, `ai-barrier run` (and so every shim) becomes
+`sudo -n -H -u ai --preserve-env=TERM,LANG,…,GIT_AUTHOR_*,ANTHROPIC_API_KEY,CLAUDE_CODE_OAUTH_TOKEN -- <real binary> …`
+instead of `sandbox-exec`. The denial is the folder's mode bits, so the tool's own inner sandbox
+works again and no catalog entry is needed for a new tool: anything running as `ai` cannot read a
+700 folder of yours. The watcher treats a catalogued tool running as *you* as an offender exactly
+as before and one running as `ai` as contained. `ai-barrier status` lists the agent's processes.
+
+What breaks for an agent running as `ai`, and the fix for each:
+
+| Breaks | Why | Fix |
+|---|---|---|
+| Authentication (Claude Code, Codex, …) | `ai` has no keychain and cannot read your `~/.claude/.credentials.json` | `claude setup-token` as yourself and `export CLAUDE_CODE_OAUTH_TOKEN=…` (or `ANTHROPIC_API_KEY`) in your shell; the shim preserves it. Or once: `sudo -u ai -H claude /login`, which stores the token in `/Users/ai/.claude` |
+| git identity / "dubious ownership" | `~ai/.gitconfig` is not yours; git refuses repos owned by another user | `user create` seeds `[user]` from your `.gitconfig` and `safe.directory = *`; `GIT_AUTHOR_*` env is preserved too |
+| SSH (push, `git@github.com`) | your ssh-agent socket and keys are yours (700/600) | HTTPS remotes with a token (`gh auth` as `ai`, or `GIT_ASKPASS`), or a separate deploy key in `/Users/ai/.ssh` |
+| Editing files the agent created | they are owned by `ai`, mode 644 | already handled: `grant` adds an inheritable ACL entry for *you* on the tree |
+| A project outside a granted tree | POSIX says read-only or nothing | `ai-barrier grant <dir>`; `run` warns when the cwd is not granted |
+| A project under a 700 directory of yours | `ai` cannot traverse the parent | `grant` prints the `chmod +a "ai allow search" <parent>` to run (traverse without listing) |
+| Anything you left group-readable in `~` | your home is 750 `staff`, and every local user is in `staff` | `ai-barrier user status` lists it; `chmod 700` what is private (`~/.ssh` is 755 by default on some setups) |
+| GUI apps (Cursor, ChatGPT) as `ai` | another uid has no WindowServer/LaunchServices session | not supported; they keep the sandbox launchers and the vault |
+
+`scripts/acceptance-m3.sh` proves all of it on your Mac with a throwaway user `aiharness` and a
+scratch project, then removes them (`--real-claude` runs the real Claude Code through the shim
+against the folder, expecting `EACCES`, and against the project, expecting a read and a write).
+
 ## Commands
 
 | Command | What it does |
@@ -106,6 +156,11 @@ root (`--system-root`), then removes it.
 | `watch [--once] [--action lock\|kill] [--ignore-pid N] [--no-notify] [--launchd]` | The fallback watcher (`--launchd`: exit 0 and park when the config/folder is missing) |
 | `lock` / `unlock` | Manually apply / clear the watcher's folder lock (`unlock` also recovers after a crash) |
 | `tcc reset [tool-id]` | Revoke Documents/Desktop/Downloads grants so GUI apps re-prompt (folder must live there) |
+| `user create [--name ai] [-y]` | (sudo) Hidden standard macOS user for CLI agents + `/etc/sudoers.d/ai-barrier-<name>` + config mirror into its home + `chmod 700` the folder + `agentUser` in your config |
+| `user remove [--keep-home] [--force] [-y]` | (sudo) Revoke every grant, delete the sudoers file, the user and its home, drop `agentUser` |
+| `user sudoers` / `user sync` | (sudo) Rewrite the sudoers rule from the installed tools / re-copy your tool config into the agent's home |
+| `user status` | Account, sudoers scope, folder sealed, every grant's ACL and reachability, what the agent can see in your home |
+| `grant <dir> …` / `revoke <dir> … \| --all` | ACL entries giving the agent user a project tree (inherited by new files; you keep write on what it creates), recorded in `~/.ai-barrier/grants.json` |
 
 `--config <path>` or `AI_BARRIER_CONFIG` overrides the config location; `AI_BARRIER_HOME`
 overrides the state dir (`~/.ai-barrier`: shims, lock state, `events.log`). `--system-root <dir>` /
@@ -118,6 +173,7 @@ overrides the state dir (`~/.ai-barrier`: shims, lock state, `events.log`). `--s
 {
   "protectedFolder": "~/Documents/Private",
   "watcher": { "pollIntervalMs": 500, "lockedPollIntervalMs": 100, "blockAction": "lock", "notify": true, "accessCooldownSec": 10 },
+  "agentUser": { "name": "ai", "preserveEnv": ["TERM", "LANG", "GIT_AUTHOR_NAME", "CLAUDE_CODE_OAUTH_TOKEN", "..."] },
   "tools": [
     { "id": "claude-code", "name": "Claude Code", "mode": "block",
       "bundleIds": ["com.anthropic.claudefordesktop"], "appPath": "/Applications/Claude.app",

@@ -9,6 +9,11 @@ public enum Paths {
         if let env = ProcessInfo.processInfo.environment["AI_BARRIER_HOME"], !env.isEmpty { return expand(env) }
         return home + "/.ai-barrier"
     }
+    /// The state dir of a given account (under sudo `stateDir` would be root's), honouring `AI_BARRIER_HOME`.
+    public static func stateDir(home: String) -> String {
+        if let env = ProcessInfo.processInfo.environment["AI_BARRIER_HOME"], !env.isEmpty { return expand(env, home: home) }
+        return home + "/.ai-barrier"
+    }
     public static var shimDir: String { stateDir + "/bin" }
     public static var lockStatePath: String { stateDir + "/lock.json" }
     public static var eventLogPath: String { stateDir + "/events.log" }

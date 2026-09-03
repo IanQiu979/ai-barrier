@@ -548,3 +548,160 @@ it). For unsandboxed processes only the eject helps, which is another reason it 
 1. The captain: enrol a fingerprint, run `scripts/acceptance-m2.sh --touch-id` (Touch ID end to
    end), then `vault migrate` the real folder.
 2. M3 (AI user) closes the open-window gap; M8's SE-key item is done early by 15.1.
+
+## M3 (2026-09-03): the AI user — deny by construction
+
+Goal: a protected folder is unreadable to AI agents regardless of tool, catalog, launch path or
+sandbox, because the agents run as a **different macOS user** and the folder is `chmod 700` and
+the captain's. §1 showed an ACL cannot name a process; it can name a user, so the AI becomes one.
+Built on this Mac as the same non-root user as M1/M2 (`sudo` needs a password this session does
+not have), so the spikes split again into what was measured here and what
+`scripts/acceptance-m3.sh` measures the first time the captain runs it. Shipped:
+`Sources/AIBarrierKit/AgentUser.swift`, `ai-barrier user …`, `grant`/`revoke`, the user mode of
+`run`, the watcher's uid rule, `doctor`'s agent checks, and the acceptance script.
+
+### 16. Spikes
+
+#### 16.1 Measured here, without root
+
+* **The captain's home is `750`, group `staff`, with `group:everyone deny delete`.** Every local
+  user `sysadminctl` creates is in `staff`, so a standard `ai` user *can* walk into the home and
+  read anything left group-readable: on this Mac `~/.gitconfig` (644), `~/.config` (755, which
+  holds `ai-barrier/config.json`), `~/.npm`, `~/.local` (755, which is why `~/.local/bin/claude`
+  is executable by it), `~/Developer` (755) and `~/.ssh` (**755** here, keys presumably 600). What
+  it cannot enter: `~/Documents` (700), `~/.claude` (700, so `.credentials.json` 600 is doubly
+  closed), `~/.claude.json` (600). So the plan's premise holds exactly as stated: *the protected
+  folder* is sealed by its own mode; the rest of the home is as private as the captain left it.
+  `ai-barrier user status` lists what the agent can see at the top level, and `doctor` fails if
+  the protected folder (or a mounted vault) is reachable by the agent.
+* **ACL inheritance does the collaboration.** As the owner, no sudo: `chmod +a "<user> allow
+  list,search,read,…,delete_child,…,file_inherit,directory_inherit"` on a directory makes every
+  file and directory created inside it afterwards carry an `inherited` copy (files get the
+  file-vocabulary form: `read,write,execute,delete,append,…`). Inheritance is per directory, not
+  per creator, so one inheritable entry *for the captain* on the project means files the agent
+  creates (owner `ai`, mode 644 under sudo's default umask 022) are still writable by the
+  captain. Existing files do **not** inherit; `grant` walks the tree with `find -type d|f -exec
+  chmod +a`, which never follows a symlink, because `chmod -R` does follow one when it sets an
+  ACL (it errored on a dangling link, i.e. it tried the target) and a project symlink into the
+  protected folder would otherwise drag the entry onto it. Adding the same entry twice is a
+  no-op. Removing the entry from the top directory alone leaves every child's inherited copy in
+  place, so `revoke` walks the tree too; `chmod -a` with the directory-form text matches the
+  inherited file-form entry, and `inherited` is not accepted in the text. `acl_get_link_np` +
+  `acl_to_text` give `user:<uuid>:<name>:<uid>:allow,inherited,file_inherit,directory_inherit:<perms>`,
+  which `ACL.entries` parses without spawning `ls`.
+* **`chmod +a "ai allow …"` cannot be written until the user exists** (`Unable to translate 'ai'
+  to a UUID`, the same error as §1), which is why the unit tests use `daemon` as a stand-in and
+  `grant` refuses without the account.
+* **`visudo -cf <file>` works unprivileged**, so the sudoers rule is unit-tested against the real
+  parser. **`sudo -n -l -u <user> <cmd>`** answers "would this be allowed" without running it
+  (`sudo: a password is required`, exit 1, when there is no rule), which is what `run`, `user
+  status` and `doctor` use. `/etc/sudoers.d` exists and is included on macOS 26.2; file names with
+  a dot are ignored there, hence `ai-barrier-<user>`. sudo is 1.9.17p2.
+* **libproc is not per-user for reading.** `proc_pidpath`/`PROC_PIDTBSDINFO` on another user's
+  pid work from an unprivileged process, so `status` can list the agent's tool processes without
+  root (the watcher's uid filter was a choice, not a limit).
+* Claude Code 2.1.259 keeps its OAuth credentials in **both** the login keychain (`Claude
+  Code-credentials`) and `~/.claude/.credentials.json` (600), has `claude setup-token` for a
+  long-lived token and honours `CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY`; its state is
+  `~/.claude` (700) and `~/.claude.json` (600), and the binary is `~/.local/bin/claude →
+  ~/.local/share/claude/versions/<v>`, so the sudoers rule names the symlink, which survives updates.
+
+#### 16.2 Owed to the acceptance script (needs the captain's sudo)
+
+`scripts/acceptance-m3.sh` creates a **harness user `aiharness`** (never the real `ai`), the
+sudoers file `/etc/sudoers.d/ai-barrier-aiharness`, ACLs on a scratch project under
+`/private/tmp`, and removes all of it on exit, asserting each removal. It prints, in order: the
+account facts (uid ≥ 501, not admin, hidden, home), the sudoers scope (`sudo -l` says yes for
+`claude`, no for `/bin/sh`), **structural denial** (`cat`, `ls`, python `open()` and a write on the
+folder as the harness user, with no watcher running: expected `Permission denied` / `Errno 13`),
+grant/revoke round trip (agent writes, captain edits and deletes the agent's files, revoke removes
+every inherited entry), the daily-driver facts (HOME under `sudo -H`, umask, tty ownership under
+sudo's pty, keychain and ssh-agent unreachable, which top-level home entries are visible, `git
+status`/`commit` as the agent inside the captain's repo and the resulting author), `--real-claude`
+(Claude Code through the shim path: EACCES on the folder, read + write on the project, where it
+kept its state as the agent), the GUI spike (§16.3) and the watcher classification (§17).
+**None of that had been run when this was written.**
+
+Predicted from the facts above and coded for, to be confirmed by the script:
+
+| Expectation | Why | Coded |
+|---|---|---|
+| `sudo -u ai claude` runs with the *captain's* HOME unless `-H` | macOS's stock sudoers keeps `HOME` (`env_keep`), so the tool would try the captain's 700 `~/.claude` and fail | `run` passes `-H` |
+| git refuses the captain's repo as `ai` (`dubious ownership`) | git ≥ 2.35.2 checks the owner of `.git` | mirrored `~ai/.gitconfig` sets `safe.directory = *` |
+| commits made as `ai` carry the captain's identity | copied from the captain's `[user]` into `~ai/.gitconfig`; `GIT_AUTHOR_*` env preserved too | `Mirror.sync`, `preserveEnv` |
+| no SSH as `ai` | the agent socket dir (`/private/tmp/com.apple.launchd.*`) is 700 the captain's, keys are 600 | documented; use HTTPS + token, or a deploy key in `~ai/.ssh` |
+| no keychain as `ai` | the captain's login keychain is theirs; `ai` has none until something creates one | token by env (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`), or `sudo -u ai -H claude /login` once, which writes `~ai/.claude/.credentials.json` |
+| interactive TUIs work | sudo 1.9.17 defaults to `use_pty`, the agent owns the new pty; inherited fds work either way | nothing needed; script prints tty owner |
+
+#### 16.3 GUI tools as another user: not attempted beyond a probe
+
+The plan expected "not cleanly". The mechanism facts: a process whose uid is not the console
+session's owner has no Mach bootstrap in that session and WindowServer refuses it
+(`_RegisterApplication(), FAILED TO establish the default connection to the WindowServer`), and
+LaunchServices refuses `open` for another uid. `launchctl asuser` changes the bootstrap namespace,
+not the uid, and nothing in this design should hand the agent a session anyway. The script probes
+both (`TextEdit` binary and `open -a TextEdit` as the harness user, `--real-cursor` for Cursor
+with `--no-sandbox` and a scratch user-data dir) and records whether a window appears. **Decision
+as planned: M3 is CLI-only; GUI tools stay on M2's Seatbelt + vault.** If the probe surprises,
+this section is where the evidence goes.
+
+### 17. What the user mode does
+
+* **`user create` (sudo).** `sysadminctl -addUser <name> -fullName "AI Barrier agent" -shell
+  /bin/zsh -home /Users/<name> -password <32 random bytes, never stored>`, then `dscl … IsHidden 1`
+  and a `Comment` marker so `user remove` never deletes an unrelated account of that name. No
+  `-admin`; primary group `staff`; nobody can log in as it (`sudo -u` needs no target password).
+  `/bin/zsh` rather than `/usr/bin/false` because agents spawn `$SHELL`. Then: mirror the captain's
+  tool config (`Mirror.specs`: settings, instructions, commands, agents, skills; never credentials,
+  history or sessions) into the agent's home, chowned to it, plus `.gitconfig` `[user]` and
+  `[safe]`; write `/etc/sudoers.d/ai-barrier-<name>` (root:wheel 440, after `visudo -cf`):
+  `Cmnd_Alias AI_BARRIER_AGENTS = <real path of every installed shimmed tool>` and `<captain>
+  ALL=(<name>) NOPASSWD:SETENV: AI_BARRIER_AGENTS` — the captain may start *those binaries* as the
+  agent and nothing else, and `SETENV` is what lets `--preserve-env` through; seal the protected
+  folder (`chmod g-rwx,o-rwx`); record `"agentUser": {"name": …}` in the captain's config. The
+  command prints all five steps and asks before doing them.
+* **`grant <dir>` (as the captain).** Refuses the protected folder, anything inside or containing
+  it, the vault image, `/` and the home, and directories the captain does not own. Adds the
+  captain's inheritable entry and the agent's to the directory, then to every existing
+  subdirectory (both) and file (agent only), records the directory in `~/.ai-barrier/grants.json`,
+  and lists ancestors the agent cannot traverse with the `chmod +a "<name> allow search"` to fix
+  each (traverse without listing). `revoke` reverses it tree-wide; `revoke --all` and `user
+  remove` use the registry.
+* **`run` in user mode.** When the config has `agentUser` and the tool is `block`, the shim path
+  (`ai-barrier run --tool claude-code -- claude …`) becomes `sudo -n -H -u <name>
+  --preserve-env=<list> -- <real> …` instead of `sandbox-exec`: `-n` so a missing rule is an error
+  (checked first with `sudo -l`, with the fix in the message), `-H` for the agent's HOME, the shim
+  dir stripped from `PATH` so a nested `claude` cannot re-enter the shim (sudo from the agent has
+  no rule and would prompt for a password nobody knows), a warning when the cwd is not granted.
+  The Seatbelt profile is **not** applied on top: the denial is the mode bits, and skipping the
+  sandbox gives tools that sandbox their own commands (§10) their inner sandbox back. Terminal,
+  tty and cwd stay the captain's. GUI `launch` is untouched.
+* **Watcher.** A block-mode tool process whose uid is the agent's is *contained*
+  (`contained-tool … running as uid N (the agent user); POSIX denies it`), whatever
+  `sandbox_check` says — the kernel oracle only knows Seatbelt and TCC, not mode bits, and would
+  otherwise call every agent process an offender and lock the folder. The same tool running as the
+  captain is an offender exactly as before. The per-user watcher never sees the agent's processes
+  (uid filter); the root daemon does, and applies the rule.
+* **`doctor` / `user status`.** Account exists, standard, hidden; `sudo -l` per shimmed binary;
+  folder (or mounted vault) unreachable by the agent; every grant still carries its entry and is
+  reachable; top-level home entries the agent can see.
+* **What `user remove` leaves.** Nothing: grants revoked from the registry, sudoers file deleted,
+  `sysadminctl -deleteUser -secure` (or `--keep-home`), `agentUser` dropped from the config,
+  registry deleted. The account is refused unless it carries the marker (`--force` overrides).
+
+Known limits of this mode, by design: a granted project is readable by every local user if its
+mode says so (grant/revoke govern the agent's *write* access and its access to 700 trees; make a
+project `750`/`700` for privacy); a symlink target outside a granted tree is not granted; the
+agent still sees the network and the whole of `/usr`, `/opt`, `/Applications`; and while a vault
+is open its mounted root must not be group/other-readable (`doctor` checks; `chmod 700` the mount
+point while open).
+
+### Revised next steps
+
+1. The captain: `scripts/acceptance-m3.sh --real-claude` with `CLAUDE_CODE_OAUTH_TOKEN` exported
+   (from `claude setup-token`), read §16.2's table against its output, then decide on
+   `sudo ai-barrier user create` for real and whether the firstmate lanes move to the `ai` user
+   (plan §10 default: they keep running as the captain until this is workable day to day).
+2. If the home exposure (§16.1) is unwanted: an `ai` user in its own primary group instead of
+   `staff` closes the 750 home entirely; `grant` would then also add traverse entries to `~` and
+   `~/Developer`. Not built; one flag and a `dseditgroup` away.

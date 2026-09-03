@@ -175,11 +175,14 @@ public struct Config: Codable, Equatable {
     public var vault: VaultConfig?
     public var watcher: WatcherConfig
     public var tools: [ToolSpec]
+    /// M3: when set, `run` starts CLI tools as this separate user instead of sandboxing them, and
+    /// the watcher treats processes of that user as contained. Written by `ai-barrier user create`.
+    public var agentUser: AgentUserConfig?
 
-    public init(protectedFolder: String, mode: FolderMode = .openUntilAI, vault: VaultConfig? = nil, watcher: WatcherConfig = WatcherConfig(), tools: [ToolSpec]) {
-        self.protectedFolder = protectedFolder; self.mode = mode; self.vault = vault; self.watcher = watcher; self.tools = tools
+    public init(protectedFolder: String, mode: FolderMode = .openUntilAI, vault: VaultConfig? = nil, watcher: WatcherConfig = WatcherConfig(), tools: [ToolSpec], agentUser: AgentUserConfig? = nil) {
+        self.protectedFolder = protectedFolder; self.mode = mode; self.vault = vault; self.watcher = watcher; self.tools = tools; self.agentUser = agentUser
     }
-    enum CodingKeys: String, CodingKey { case protectedFolder, mode, vault, watcher, tools }
+    enum CodingKeys: String, CodingKey { case protectedFolder, mode, vault, watcher, tools, agentUser }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         protectedFolder = try c.decode(String.self, forKey: .protectedFolder)
@@ -187,6 +190,7 @@ public struct Config: Codable, Equatable {
         vault = try c.decodeIfPresent(VaultConfig.self, forKey: .vault)
         watcher = try c.decodeIfPresent(WatcherConfig.self, forKey: .watcher) ?? WatcherConfig()
         tools = try c.decodeIfPresent([ToolSpec].self, forKey: .tools) ?? []
+        agentUser = try c.decodeIfPresent(AgentUserConfig.self, forKey: .agentUser)
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -195,6 +199,7 @@ public struct Config: Codable, Equatable {
         try c.encodeIfPresent(vault, forKey: .vault)
         try c.encode(watcher, forKey: .watcher)
         try c.encode(tools, forKey: .tools)
+        try c.encodeIfPresent(agentUser, forKey: .agentUser)
     }
 
     /// True for a `closed-until-human` folder: the folder is a mount point and the watcher ejects
@@ -316,6 +321,7 @@ public struct Config: Codable, Equatable {
         if watcher.pollIntervalMs < 50 { throw BarrierError.message("watcher.pollIntervalMs must be >= 50") }
         if watcher.lockedPollIntervalMs < 20 { throw BarrierError.message("watcher.lockedPollIntervalMs must be >= 20") }
         if watcher.accessCooldownSec < 0 { throw BarrierError.message("watcher.accessCooldownSec must be >= 0") }
+        try agentUser?.validate()
         if isVault {
             guard let v = vault else { throw BarrierError.message("mode closed-until-human needs a `vault` section (run `ai-barrier vault create`)") }
             if !v.imagePath.hasPrefix("/") { throw BarrierError.message("vault.image must be absolute (or start with ~): \(v.image)") }

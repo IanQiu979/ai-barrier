@@ -29,7 +29,7 @@ func parse(_ args: [String]) -> Options {
         if a == "--" { o.passthrough = Array(args[(i + 1)...]); break }
         if a.hasPrefix("--") {
             let name = String(a.dropFirst(2))
-            let valued = ["config", "folder", "tool", "ignore-pid", "action", "system-root", "user", "log", "for", "image", "size", "presence", "session"]
+            let valued = ["config", "folder", "tool", "ignore-pid", "action", "system-root", "user", "log", "for", "image", "size", "presence", "session", "name"]
             if valued.contains(name), i + 1 < args.count {
                 if name == "ignore-pid" { o.values[name] = (o.values[name].map { $0 + "," } ?? "") + args[i + 1] }
                 else { o.values[name] = args[i + 1] }
@@ -124,6 +124,13 @@ func cmdStatus(_ o: Options) {
     print("  folder    \(folder)  (\(fdesc))")
     print("  mode      \(cfg.mode.rawValue)\(cfg.isVault ? "" : " (plain folder; `ai-barrier vault create|migrate` turns it into a vault)")")
     if let v = cfg.vault, cfg.isVault { print("  vault     \(vaultSummary(cfg, v))") }
+    var agent: Account?
+    if let au = cfg.agentUser {
+        agent = AgentUser.lookup(au.name)
+        let grants = Grants.load()?.dirs.count ?? 0
+        print("  agent     " + (agent.map { "\(au.name) (uid \($0.uid)); CLI tools run as it through the shims, \(grants) granted director\(grants == 1 ? "y" : "ies"); `ai-barrier user status`" }
+                                ?? "\(au.name) MISSING — `sudo ai-barrier user create` (shimmed tools refuse to start until then)"))
+    }
     print("  shims     \(Paths.shimDir)  (on PATH: \(Installers.shimsOnPath ? "yes" : "no — add it first in PATH"))")
     print("  watcher   action=\(cfg.watcher.blockAction.rawValue) poll=\(cfg.watcher.pollIntervalMs)ms (\(cfg.watcher.lockedPollIntervalMs)ms while locked) notify=\(cfg.watcher.notify)")
     let layout = systemLayout
@@ -137,13 +144,19 @@ func cmdStatus(_ o: Options) {
     }
     print("")
     let hits = processHits(config: cfg, ignoring: [getpid()])
+    let agentHits = agent.map { ToolMatcher.hits(in: ProcessScanner.snapshot(uid: Int($0.uid)), tools: cfg.tools) } ?? []
     for t in cfg.tools {
         let running = hits.filter { $0.tool.id == t.id }
+        let asAgent = agentHits.filter { $0.tool.id == t.id }
         var line = "  \(t.id.padding(toLength: 12, withPad: " ", startingAt: 0)) \(t.name.padding(toLength: 16, withPad: " ", startingAt: 0)) mode=\(t.mode.rawValue.padding(toLength: 5, withPad: " ", startingAt: 0)) installed=\(t.isInstalled ? "yes" : "no ")"
         if t.mode == .block, let a = t.blockAction { line += " action=\(a.rawValue)" }
         if let app = t.appPath, Paths.exists(Installers.launcherPath(for: ToolSpec(id: t.id, name: t.name, mode: t.mode, appPath: app))) { line += " launcher=yes" }
         print(line)
-        if running.isEmpty { print("               not running"); continue }
+        if !asAgent.isEmpty {
+            let names = Set(asAgent.map { $0.process.basename }).sorted().joined(separator: ", ")
+            print("               \(asAgent.count) process\(asAgent.count == 1 ? "" : "es") running as \(cfg.agentUser!.name) (\(names)): denied by construction")
+        }
+        if running.isEmpty { print(asAgent.isEmpty ? "               not running" : "               none running as you"); continue }
         // Collapse to one line per distinct executable so Chromium helper swarms stay readable.
         var seen: [String: (pid_t, Int, Bool, Bool)] = [:]
         for h in running {
@@ -242,6 +255,7 @@ func cmdRun(_ o: Options) {
     let sink = EventSink(notify: cfg.watcher.notify); sink.quiet = true
     switch mode {
     case .block:
+        if let au = cfg.agentUser { runAsAgent(cfg: cfg, au: au, tool: tool, real: real, args: Array(o.passthrough.dropFirst()), sink: sink) }
         sink.emit(Event(kind: "run-sandboxed", tool: tool?.id, detail: "\(real) inside barrier for \(cfg.folder)"))
         // Chromium-based apps launched as plain commands also need --no-sandbox.
         let err = Sandbox.exec(profile: Sandbox.profile(for: cfg), argv: argv, env: ["AI_BARRIER": "1"])
@@ -330,6 +344,10 @@ func cmdWatch(_ o: Options) {
     }
     let w = Watcher(config: cfg, sink: sink, ignoredPids: ignore)
     w.oneShot = o.flags.contains("once")
+    if let au = cfg.agentUser {
+        if let a = AgentUser.lookup(au.name) { w.agentUid = Int(a.uid) }
+        else { sink.emit(Event(kind: "error", detail: "agent user \(au.name) does not exist; tools that should run as it will be seen as offenders")) }
+    }
     var stream: FSUsageStream?
     if system {
         w.allUsers = true
@@ -558,6 +576,238 @@ func cmdTcc(_ o: Options) {
         }
     }
     print("Those apps will now re-prompt for \(svc.replacingOccurrences(of: "SystemPolicy", with: "").replacingOccurrences(of: "Folder", with: "")) access; answer Don't Allow.")
+}
+
+
+// MARK: - agent user (M3)
+
+/// `run` in user mode: the tool starts as the agent user via sudo instead of under Seatbelt.
+/// The protected folder is 700 and the captain's, so the denial needs no sandbox (and the tool's
+/// own inner sandbox, which the kernel refuses to nest, works again; docs/FINDINGS.md §10).
+func runAsAgent(cfg: Config, au: AgentUserConfig, tool: ToolSpec?, real: String, args: [String], sink: EventSink) -> Never {
+    guard let agent = AgentUser.lookup(au.name) else {
+        fail("agent user \(au.name) does not exist. `sudo ai-barrier user create` makes it; removing `agentUser` from the config goes back to the sandbox")
+    }
+    let permit = AgentUser.sudoPermits(agent: au.name, command: real)
+    guard permit.ok else {
+        fail("sudo will not run \(real) as \(au.name) without a password\(permit.detail.isEmpty ? "" : " (\(permit.detail))"). `sudo ai-barrier user sudoers` rewrites the rule from the installed tools")
+    }
+    let cwd = FileManager.default.currentDirectoryPath
+    let groups = ACL.groups(of: agent)
+    if !(Grants.load()?.covers(cwd) ?? false) {
+        let can = ACL.canRead(cwd, account: agent, groups: groups) && ACL.blockedAncestors(of: cwd, account: agent).isEmpty
+        FileHandle.standardError.write("ai-barrier: \(cwd) is not a granted directory; \(au.name) \(can ? "can read it (mode bits) but not write" : "cannot even enter it"). `ai-barrier grant \"\(cwd)\"` fixes that.\n".data(using: .utf8)!)
+    }
+    // The shims must not be on the agent's PATH: a nested `claude` would re-enter `run`, and sudo
+    // from the agent user has no rule (and would prompt for a password nobody knows).
+    let shim = Paths.realpath(Paths.shimDir)
+    let path = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init).filter { Paths.realpath($0) != shim }
+    setenv("PATH", path.joined(separator: ":"), 1)
+    setenv("AI_BARRIER", "1", 1)
+    setenv("AI_BARRIER_USER", au.name, 1)
+    sink.emit(Event(kind: "run-as-user", tool: tool?.id, detail: "\(real) as \(au.name) (uid \(agent.uid)) from \(cwd); \(cfg.folder) is denied by construction"))
+    let argv = AgentUser.sudoArgv(agent: au.name, real: real, args: args, preserveEnv: au.preserveEnv)
+    var cargs = argv.map { strdup($0) } + [nil]
+    execv(argv[0], &cargs)
+    fail("execv \(argv[0]) failed: \(String(cString: strerror(errno)))")
+}
+
+/// The captain's config as written (tildes kept) and as resolved against *their* home, plus its path.
+func captainConfig(_ o: Options, _ account: Account) -> (raw: Config, resolved: Config, path: String) {
+    let path = userConfigPath(o, account)
+    do {
+        let raw = try Config.load(path: path)
+        return (raw, raw.resolvingHome(account.home), path)
+    } catch { fail("\(error)") }
+}
+
+func saveCaptainConfig(_ cfg: Config, path: String, account: Account) {
+    do { try cfg.save(path: path) } catch { fail("saving \(path): \(error)") }
+    if Paths.isRoot { chown(path, account.uid, account.gid); chown((path as NSString).deletingLastPathComponent, account.uid, account.gid) }
+}
+
+func agentName(_ o: Options, _ cfg: Config) -> String {
+    let name = o.values["name"] ?? cfg.agentUser?.name ?? AgentUserConfig.defaultName
+    do { try AgentUserConfig(name: name).validate() } catch { fail("\(error)") }
+    return name
+}
+
+func shimDirsToSkip(_ account: Account) -> [String] { [Paths.shimDir, Paths.stateDir(home: account.home) + "/bin"] }
+
+func cmdUser(_ o: Options) {
+    let sub = o.positional.dropFirst().first ?? ""
+    let account = captainAccount(o)
+    guard account.uid != 0 else { fail("run this via sudo from your login user (or pass --user <login>)") }
+    let (raw, cfg, cfgPath) = captainConfig(o, account)
+    let grantsPath = Grants.path(stateDir: Paths.stateDir(home: account.home))
+    switch sub {
+    case "create":
+        guard Paths.isRoot else { fail("user create needs root: sudo ai-barrier user create") }
+        let name = agentName(o, raw)
+        if let existing = AgentUser.lookup(name) {
+            fail("user \(name) already exists (uid \(existing.uid)). `sudo ai-barrier user sudoers` / `user sync` refresh its pieces; `sudo ai-barrier user remove` deletes it")
+        }
+        let cmds = Sudoers.commands(config: cfg, skippingShimDirs: shimDirsToSkip(account), extraDirs: Sudoers.wellKnownBinDirs(home: account.home))
+        let plan = Mirror.plan(config: cfg, home: account.home)
+        let seal = !cfg.isVault && Paths.isDirectory(cfg.folder) && !Seal.isSealed(cfg.folder)
+        print("""
+        This will change your Mac (undo: `sudo ai-barrier user remove`):
+          1. create a hidden standard macOS user "\(name)" with home /Users/\(name), a random password nobody keeps, shell /bin/zsh
+          2. write /etc/sudoers.d/ai-barrier-\(name): \(account.name) may run \(cmds.isEmpty ? "(no installed agent CLI found yet)" : cmds.joined(separator: ", ")) as \(name) without a password
+          3. \(seal ? "chmod \(cfg.folder) to 700 (currently \(String(format: "%03o", Paths.mode(of: cfg.folder) ?? 0))) so \(name) is denied by construction" : "leave \(cfg.folder) as is (already sealed against other users)")
+          4. copy \(plan.isEmpty ? "nothing (no tool config found)" : plan.joined(separator: ", ")) from \(account.home) into /Users/\(name), owned by \(name)\(Mirror.gitIdentity(home: account.home) != nil ? ", and seed its .gitconfig with your git identity" : "")
+          5. record "agentUser": {"name": "\(name)"} in \(cfgPath); from then on the shims start CLI tools as \(name)
+        """)
+        confirm("Continue?", o)
+        var report = SystemInstall.Report()
+        do {
+            let agent = try AgentUser.create(name: name, report: &report)
+            let synced = try Mirror.sync(config: cfg, captain: account, agent: agent)
+            report.note("mirror   " + (synced.isEmpty ? "nothing to copy" : synced.joined(separator: ", ") + " → \(agent.home)"))
+            if cmds.isEmpty {
+                report.note("sudoers  NOT written: no installed agent CLI found on PATH; install one, then `sudo ai-barrier user sudoers`")
+            } else {
+                let p = try Sudoers.install(captain: account.name, agent: name, commands: cmds)
+                report.note("sudoers  \(p) (root:wheel 440): \(account.name) → \(name) for \(cmds.count) binar\(cmds.count == 1 ? "y" : "ies")")
+            }
+            if seal, let was = try Seal.seal(cfg.folder) { report.note("sealed   \(cfg.folder): mode \(String(format: "%03o", was)) → \(String(format: "%03o", Paths.mode(of: cfg.folder) ?? 0))") }
+            var out = raw
+            out.agentUser = AgentUserConfig(name: name, preserveEnv: raw.agentUser?.preserveEnv ?? AgentUserConfig.defaultPreserveEnv)
+            saveCaptainConfig(out, path: cfgPath, account: account)
+            report.note("config   \(cfgPath): agentUser = \(name)")
+        } catch { report.lines.forEach { print("  " + $0) }; fail("\(error)") }
+        print("AI Barrier agent user for \(account.name)")
+        report.lines.forEach { print("  " + $0) }
+        print("""
+
+        Next: `ai-barrier grant <project-dir>` for each directory \(name) may work in, `ai-barrier shim install` if the
+        shims are not installed yet, then `claude` (etc.) from a granted directory runs as \(name). Authentication, git and
+        SSH as \(name): see README "The AI user". `ai-barrier user status` lists what exists; `sudo ai-barrier user remove` undoes it.
+        """)
+    case "remove":
+        guard Paths.isRoot else { fail("user remove needs root: sudo ai-barrier user remove") }
+        let name = agentName(o, raw)
+        let keepHome = o.flags.contains("keep-home")
+        let grants = Grants.load(path: grantsPath)
+        let dirs = (grants?.user == name ? grants?.dirs : nil) ?? []
+        let exists = AgentUser.lookup(name)
+        print("""
+        This will:
+          1. revoke the ACL entries of \(dirs.count) granted director\(dirs.count == 1 ? "y" : "ies")\(dirs.isEmpty ? "" : ": " + dirs.joined(separator: ", "))
+          2. delete \(Sudoers.path(agent: name))
+          3. \(exists == nil ? "(user \(name) does not exist)" : "delete user \(name) (uid \(exists!.uid))\(keepHome ? ", keeping" : " and securely erase") its home \(exists!.home)")
+          4. drop agentUser from \(cfgPath) and delete \(grantsPath); the shims go back to the Seatbelt sandbox
+        """)
+        confirm("Continue?", o)
+        var report = SystemInstall.Report()
+        var failed = false
+        for d in dirs where Paths.isDirectory(d) {
+            do { try ACL.revoke(dir: d, agent: name, captain: account.name); report.note("revoked  \(d)") }
+            catch { report.note("revoke   \(d) FAILED: \(error)"); failed = true }
+        }
+        do { if try Sudoers.remove(agent: name) { report.note("removed  \(Sudoers.path(agent: name))") } } catch { report.note("sudoers  FAILED: \(error)"); failed = true }
+        do { try AgentUser.remove(name: name, keepHome: keepHome, force: o.flags.contains("force"), report: &report) } catch { report.note("user     FAILED: \(error)"); failed = true }
+        var out = raw; out.agentUser = nil
+        saveCaptainConfig(out, path: cfgPath, account: account)
+        report.note("config   \(cfgPath): agentUser removed")
+        if Paths.exists(grantsPath) { try? FileManager.default.removeItem(atPath: grantsPath); report.note("removed  \(grantsPath)") }
+        report.lines.forEach { print("  " + $0) }
+        if failed { fail("some steps failed; see above") }
+        print("Nothing of the agent user is left on this Mac" + (keepHome ? " except its home directory." : "."))
+    case "sudoers":
+        guard Paths.isRoot else { fail("user sudoers needs root: sudo ai-barrier user sudoers") }
+        let name = agentName(o, raw)
+        guard AgentUser.lookup(name) != nil else { fail("user \(name) does not exist; `sudo ai-barrier user create`") }
+        let cmds = Sudoers.commands(config: cfg, skippingShimDirs: shimDirsToSkip(account), extraDirs: Sudoers.wellKnownBinDirs(home: account.home))
+        do {
+            let p = try Sudoers.install(captain: account.name, agent: name, commands: cmds)
+            print("wrote \(p):"); cmds.forEach { print("  \($0)") }
+        } catch { fail("\(error)") }
+    case "sync":
+        guard Paths.isRoot else { fail("user sync needs root: sudo ai-barrier user sync") }
+        let name = agentName(o, raw)
+        guard let agent = AgentUser.lookup(name) else { fail("user \(name) does not exist; `sudo ai-barrier user create`") }
+        do {
+            let done = try Mirror.sync(config: cfg, captain: account, agent: agent)
+            print(done.isEmpty ? "nothing to mirror" : "mirrored into \(agent.home): " + done.joined(separator: ", "))
+        } catch { fail("\(error)") }
+    case "status":
+        let name = agentName(o, raw)
+        var c = cfg; if c.agentUser == nil { c.agentUser = AgentUserConfig(name: name) }
+        let grants = Grants.load(path: grantsPath)
+        print("AI Barrier agent user \(name)\(cfg.agentUser == nil ? " (not in the config)" : "")")
+        let checks = Doctor.agentUserChecks(config: c, account: account, grants: grants)
+        checks.forEach { print($0.line) }
+        if let agent = AgentUser.lookup(name) {
+            let dirs = grants?.user == name ? (grants?.dirs ?? []) : []
+            print("\n  granted:  " + (dirs.isEmpty ? "nothing yet" : dirs.joined(separator: "\n            ")))
+            print("  sudoers:  \(Sudoers.path(agent: name))")
+            print("  home:     \(agent.home)")
+            let exposed = HomeExposure.homeOpen(home: account.home, agent: agent) ? HomeExposure.scan(home: account.home, agent: agent) : []
+            if !exposed.isEmpty {
+                print("  can see in \(account.home): " + exposed.map { $0.name + ($0.readable ? "" : " (traverse only)") }.joined(separator: ", "))
+                print("            (group-readable entries are visible to every local user; `chmod 700` any of them that are private)")
+            }
+        }
+        exit(checks.contains { $0.verdict == .fail } ? 1 : 0)
+    default:
+        fail("usage: ai-barrier user create|remove|sudoers|sync|status [--name <login>]\n  create   (sudo) hidden standard user, sudoers rule, config mirror, seal the folder, record agentUser\n  remove   (sudo) [--keep-home] [--force] revoke grants, delete the rule and the user, drop agentUser\n  sudoers  (sudo) rewrite the rule from the installed tools\n  sync     (sudo) re-copy your tool config into the agent's home\n  status   what exists, what is granted, what the agent can see in your home")
+    }
+}
+
+func absoluteDir(_ d: String) -> String {
+    let e = Paths.expand(d)
+    return ((e.hasPrefix("/") ? e : FileManager.default.currentDirectoryPath + "/" + d) as NSString).standardizingPath
+}
+
+func cmdGrant(_ o: Options) {
+    guard !Paths.isRoot else { fail("run grant as yourself, not with sudo: the ACLs go on directories you own") }
+    let cfg = loadConfig(o)
+    guard let au = cfg.agentUser else { fail("no agent user in the config; `sudo ai-barrier user create` first") }
+    guard let agent = AgentUser.lookup(au.name) else { fail("agent user \(au.name) does not exist; `sudo ai-barrier user create`") }
+    let dirs = Array(o.positional.dropFirst())
+    guard !dirs.isEmpty else { fail("usage: ai-barrier grant <project-dir> [more dirs…]") }
+    let me = Account.lookup(uid: getuid()) ?? { fail("cannot resolve my own account") }()
+    var grants = Grants.load() ?? Grants(user: au.name)
+    if grants.user != au.name { grants = Grants(user: au.name) }
+    for d in dirs {
+        let abs = absoluteDir(d)
+        do { try GrantPolicy.check(dir: abs, config: cfg, home: Paths.home) } catch { fail("\(error)") }
+        if let owner = Paths.owner(of: abs), owner.uid != Int(getuid()) { fail("\(abs) is owned by uid \(owner.uid), not you; only the owner can grant it") }
+        do { try ACL.grant(dir: abs, agent: au.name, captain: me.name) } catch { fail("\(error)") }
+        grants.add(abs)
+        print("granted  \(abs) to \(au.name) (read/write, inherited by new files; you keep write on what it creates)")
+        let blocked = ACL.blockedAncestors(of: abs, account: agent)
+        if !blocked.isEmpty {
+            print("  ! \(au.name) cannot traverse \(blocked.joined(separator: ", ")) to reach it. Traverse-only, no listing:")
+            blocked.forEach { print("      chmod +a \"\(au.name) allow search\" \"\($0)\"") }
+        }
+    }
+    do { try grants.save() } catch { fail("saving \(Grants.path()): \(error)") }
+    print("`ai-barrier revoke <dir>` undoes it; `ai-barrier user status` lists grants.")
+}
+
+func cmdRevoke(_ o: Options) {
+    guard !Paths.isRoot else { fail("run revoke as yourself, not with sudo") }
+    let cfg = loadConfig(o)
+    var grants = Grants.load()
+    let name = cfg.agentUser?.name ?? grants?.user ?? AgentUserConfig.defaultName
+    let me = Account.lookup(uid: getuid()) ?? { fail("cannot resolve my own account") }()
+    var dirs = o.positional.dropFirst().map(absoluteDir)
+    if o.flags.contains("all") {
+        dirs = grants?.dirs ?? []
+        if dirs.isEmpty { print("nothing granted to \(name)"); return }
+    }
+    guard !dirs.isEmpty else { fail("usage: ai-barrier revoke <dir> [more dirs…] | --all") }
+    var failed = false
+    for d in dirs {
+        if Paths.isDirectory(d) {
+            do { try ACL.revoke(dir: d, agent: name, captain: me.name); print("revoked  \(d)") } catch { print("revoke   \(d) FAILED: \(error)"); failed = true; continue }
+        } else { print("forgot   \(d) (no longer exists)") }
+        grants?.remove(d)
+    }
+    if let g = grants { do { try g.save() } catch { fail("saving \(Grants.path()): \(error)") } }
+    if failed { exit(1) }
 }
 
 
@@ -862,6 +1112,11 @@ func usage() -> Never {
       vault create|migrate|open|close|status
                                        closed-until-human mode: the folder becomes an encrypted sparse bundle,
                                        unmounted by default; `open` asks Touch ID and mounts it for a window
+      user create|remove|sudoers|sync|status
+                                       (sudo, except status) a separate standard macOS user for CLI agents: the
+                                       folder is 700 and yours, so it is denied by construction; shims run tools as it
+      grant <dir> … | revoke <dir> … | revoke --all
+                                       ACL entries giving the agent user exactly the project directories it works in
 
     """)
     exit(2)
@@ -883,6 +1138,9 @@ case "shim": cmdShim(opts)
 case "launcher": cmdLauncher(opts)
 case "tcc": cmdTcc(opts)
 case "vault": cmdVault(opts)
+case "user": cmdUser(opts)
+case "grant": cmdGrant(opts)
+case "revoke": cmdRevoke(opts)
 case "install": cmdInstall(opts)
 case "uninstall": cmdUninstall(opts)
 case "doctor": cmdDoctor(opts)
