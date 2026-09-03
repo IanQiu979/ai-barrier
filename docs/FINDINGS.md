@@ -370,3 +370,181 @@ not been run when this was written. Specifically unproven on this Mac: `launchct
 system` from the harness path, the daemon's `fs_usage` stream shape on macOS 26.2 (the parser is
 tolerant of the documented column variants, and a dead stream is reported once as
 `attribution-lost` while the lock and kernel verdicts keep working), and the (b) numbers.
+
+## M2 (2026-09-03): the vault — closed until a human opens it
+
+Spikes for the closed-until-human folder mode, run as the same non-root user on this Mac
+(macOS 26.2, MacBook Air M3 `Mac15,12`, Secure Enclave and Touch ID hardware present, but **no
+fingerprint enrolled for this user**: `bioutil -c` → `0 biometric template(s)`), against scratch
+images in a scratch directory. Nothing under the real config was touched; one 12-second mount
+under `~/Documents/.aib-spike-mnt` was made for §15.5 and removed. What shipped on the back of
+them: `Sources/AIBarrierKit/{Vault,VaultKey}.swift`, `ai-barrier vault …`, the vault branch of the
+watcher, and `scripts/acceptance-m2.sh`.
+
+### 15. Five things the plan assumed, measured
+
+#### 15.1 A keychain item behind `SecAccessControl` is impossible without the paid program; the Secure Enclave is not
+
+Every keychain variant with a biometric ACL fails from an ad-hoc binary (`swiftc` output, and the
+same for anything `swift build` makes). Legacy login keychain, no ACL, is the only one that works:
+
+| `SecItemAdd` from an ad-hoc binary | Result |
+|---|---|
+| data-protection keychain (`kSecUseDataProtectionKeychain`) + `.biometryCurrentSet` ACL | `-34018 A required entitlement isn't present` |
+| data-protection keychain, no ACL | `-34018` |
+| legacy login keychain + `.biometryCurrentSet` ACL | `-34018` |
+| legacy login keychain, no ACL | `0`, readable back |
+| any of the above with `keychain-access-groups` in an ad-hoc signature | **process killed by AMFI** (`exit 137`) before `main` |
+| with `com.apple.application-identifier` only | runs, still `-34018` |
+
+The missing entitlement needs a provisioning profile, which only the Developer Program issues; a
+free self-signed certificate does not change that (it cannot carry a profile either). A self-signed
+identity would only have fixed the *legacy* keychain's per-app ACL, whose designated requirement
+for an ad-hoc build is the cdhash (`designated => cdhash H"722af0…"`, a different one per build),
+so every rebuild would have re-prompted "ai-barrier wants to use your confidential information".
+
+The Secure Enclave needs none of that. From the same ad-hoc binary, CryptoKit's
+`SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl:)` creates a key whose ACL the SE itself
+enforces, and its `dataRepresentation` (324 bytes with `.privateKeyUsage`, 427 with
+`.userPresence`) is a blob the SE wrapped with its device key: it restores and works from a
+*different build* of the program, and is useless on any other Mac. Measured:
+
+```
+[privateKeyUsage]   build one: unwrapped -> the-image-password…    build two: unwrapped -> …  (no human check)
+[userPresence]      build one: refused: LAError -1004 "User interaction is required." AvailableMechanisms=(2)   build two: same
+[biometryCurrentSet] create: LAError -1000 "Failed to get bio catacomb UUID for user 502."  (= no fingerprint enrolled)
+```
+
+(`SecKeyCreateRandomKey` with `kSecAttrTokenIDSecureEnclave` also works from an ad-hoc binary,
+but the raw Security API does not expose the blob for a non-permanent key — `SecKeyCopyAttributes`
+has no `kSecValueData` — and a permanent one goes into the data-protection keychain, which is
+`-34018` again. CryptoKit is the route.)
+
+**Shipped:** `VaultKey` wraps the image password as ECDH(ephemeral P-256, SE key) → HKDF-SHA256 →
+ChaChaPoly, stored next to the image as `Name.vaultkey` (mode 600). Unwrapping is the SE
+key-agreement, which the SE gates behind the ACL: `.biometryCurrentSet` for `presence: biometry`
+(default), `.userPresence` for `biometry-or-password` (Macs without Touch ID, or until a
+fingerprint is enrolled — `vault create` refuses `biometry` on a Mac where it cannot work, which
+this one is until the captain enrols a finger). This is stronger than the plan's keychain design:
+the human check is enforced by the Secure Enclave, not by our binary; a rebuilt, copied or patched
+binary changes nothing; root, a disk clone and a copied keychain get ciphertext plus a blob only
+this Mac's SE can use. It is what M8 called "Secure Enclave-bound vault keys". The cost is the
+same as Apple's: re-enrolling fingerprints invalidates a `.biometryCurrentSet` key, so `vault
+create`/`migrate` print a **recovery key** (the image password, base64) exactly once and never
+store it; `vault open --recovery` takes it from the terminal.
+
+**Not verified here:** the Touch ID prompt itself, end to end — impossible with no enrolled
+fingerprint, and it needs a human at the sensor regardless. `scripts/acceptance-m2.sh --touch-id`
+is the captain's step; everything else the script proves with `--recovery`.
+
+#### 15.2 TCC: a mounted disk image is *not* a "removable volume", but the Documents fence follows the mount point
+
+The mounted image looks removable to the kernel and to `diskutil` (`statfs` flags carry
+`MNT_REMOVABLE`; `Removable Media: Removable`, `Device Location: External`, `Protocol: Disk
+Image`), yet the kernel oracle says TCC does not gate it. A compiled app with a fresh, never-seen
+bundle id, launched through LaunchServices (`open FakeReader.app`, so it is its own responsible
+process with no decisions on file), asked via `sandbox_check(pid, file-read-data, path)`:
+
+| Folder | Verdict for the fresh app |
+|---|---|
+| image mounted in the scratch dir | CAN READ (no TCC) |
+| the scratch dir itself | CAN READ |
+| `~/Documents` | denied by kernel (TCC) |
+| image mounted at `~/Documents/.aib-spike-mnt` | denied by kernel (TCC) |
+| a sub-folder inside that mount | denied by kernel (TCC) |
+| the same mount point, unmounted (empty dir) | denied by kernel (TCC) |
+
+Control on the same runs: this session's `bash` shows `denied by kernel (TCC)` for `~/Documents`,
+the terminal's `zsh` shows `CAN READ` (the terminal app's grant). Caveat: no physical USB volume
+was available to calibrate the removable-volume service against, so "the oracle reports the
+undecided state as denied for Documents but allowed for the image" is the evidence, not a prompt
+observed. **So:** spike 1's "free second fence" does not come from the image; it comes from
+*where the mount point is*. The default recommendation stays "mount point under `~/Documents`"
+(the fence applies to the mount point by path, mounted or not), and `vault status`/`doctor` say
+which case applies.
+
+#### 15.3 `hdiutil detach -force`: EIO for held files, Cursor survives, 0.1–0.3 s
+
+A process holding a file open across the forced detach (unbuffered `os.pread`, `fstat`, re-`open`,
+`getcwd`, all on the mount):
+
+```
+holder t+0.0s: pread OK 4096B; fstat OK; open OK
+"disk8" ejected.
+holder t+1.6s: pread errno 5 (EIO: Input/output error); fstat errno 9; open errno 2 (ENOENT)
+```
+
+Anything the process had already read stays in its own memory (Python's buffered reader kept
+serving its 4 KB buffer after the detach); the vnode is what gets revoked. Timing of the three ways
+to force it, each with a holder in place: `hdiutil detach -force <mountpoint>` 0.29 s (the very
+first detach of a freshly created volume took 10.8 s once, never again; unexplained), `diskutil
+unmount force` 0.20 s but leaves the image attached (then `hdiutil detach <dev>` 0.02 s), `umount
+-f` as the user 0.07 s, also leaves it attached and then `hdiutil detach <mountpoint>` cannot find
+it. Shipped: `detach -force` by mount point, falling back to unmount + detach by device.
+
+Cursor: opened the mounted folder as its workspace as the first (plain, Dock-style) instance, 7
+processes; `detach -force` took 0.12 s; all 7 processes alive 4 s later, 0 new crash reports in
+`~/Library/Logs/DiagnosticReports`, quit cleanly via AppleScript. (`lsof +D` found no Cursor
+handles on the mount at that moment, so this is "Cursor with a vanished workspace", not "Cursor
+mid-write".) End to end with the watcher (scratch config, one fake block-mode tool): the volume is
+gone **0.24 s** after the tool appears (100 ms poll while a vault is open, plus the detach), the
+mount point is sealed, the session cleared, `node evil.js` reading the path gets `EACCES`, and
+`vault open` refuses while the tool still runs.
+
+#### 15.4 The decrypted container is readable through `/dev/rdiskN` while mounted
+
+While attached, the image's container device is owned by the user (`crw------- Guestyyyyyyyy
+/dev/rdisk9`) and `dd if=/dev/rdisk9` succeeds — APFS superblock and all, i.e. the *decrypted*
+container; the disk-image driver decrypts below it. The volume's own device (`rdisk9s1`) is
+`Permission denied` and the block devices are `Resource busy`; after detach the nodes are gone.
+So a same-user process does not need the mount point at all while the vault is open. Shipped: the
+Seatbelt profile for a vault config also denies `file-read* file-write* (regex #"^/dev/r?disk[0-9]")`
+and the image path (sandboxed `ls -l /dev/disk0` → `Operation not permitted`; `check` asserts
+it). For unsandboxed processes only the eject helps, which is another reason it is the reaction.
+
+#### 15.5 Backups and iCloud
+
+* **Time Machine:** `tmutil addexclusion <bundle>` works without sudo and is sticky (xattr
+  `com.apple.metadata:com_apple_backup_excludeItem`); `vault create` applies it, `doctor` checks
+  it. This Mac has no Time Machine destination, so real backup behaviour of a bundle was not
+  observed. **Implication for the captain, plainly: the vault is not in Time Machine.** Its backup
+  is a copy of the closed `.sparsebundle` made by hand (ciphertext; safe to put anywhere) plus the
+  recovery key kept off this Mac. Dropping the exclusion instead puts ciphertext bands into every
+  backup, which is fine for confidentiality but churns 8 MB bands for every small change.
+* **iCloud Drive:** Desktop & Documents sync is **on** for this account (`~/Library/Mobile
+  Documents/com~apple~CloudDocs/{Desktop,Documents}` are the symlinks). A bundle in `~/Documents`
+  would be uploaded band by band, and Optimize Mac Storage could evict bands and break the mount.
+  A mount *inside* `~/Documents` showed no `bird`/`fileproviderd`/`cloudd` log activity for the
+  probe file in 12 s and the mount root carried none of the parent's file-provider xattrs, which is
+  weak evidence that the sync does not cross into the mounted volume; not proven. Shipped: the
+  image defaults to `~/Library/Application Support/ai-barrier/vaults/<Name>.sparsebundle`, and
+  `vault create`/`status`/`doctor` warn when it is under `~/Documents`, `~/Desktop` or `~/Library/
+  Mobile Documents`.
+
+#### 15.6 Smaller facts that shaped the code
+
+* Sparse bundle creation takes ~1 s; a 64 MB test image occupies 18 MB on disk from the start
+  (APFS container overhead), so the default ceiling is 64 GB and the size only matters as a
+  maximum. `hdiutil create/attach -stdinpass` take the password on stdin, never in argv.
+* `-mountpoint <folder>` mounts the image *at* the protected folder path, so the M0 Seatbelt
+  profile, the shims and the launchers keep denying the same path; `-nobrowse -noautoopen` keeps
+  Finder from treating it as a new disk. `.metadata_never_index` is written at the volume root on
+  creation, so Spotlight never indexes it while mounted; `grep -r`/`strings` on the bundle find no
+  plaintext (asserted by a unit test with the real `hdiutil`).
+* While closed the mount point is an ordinary empty directory; a first end-to-end run showed a
+  file could be saved "into the vault" while it was closed and would then be hidden under the
+  mount. So the closed mount point is sealed `chmod 000` (`cat`/`ls`/writes get `EACCES`;
+  diskarbitrationd mounts over it regardless), `vault open` refuses when it is not empty, and
+  `doctor` reports strays. This is an accident guard, not a boundary: the owner can chmod it back.
+* The open window is enforced twice: the watcher (any mode) closes an expired session, and `vault
+  open` spawns a detached `vault autoclose` helper (reparented to launchd) so the window ends even
+  with no watcher running. The helper exits when the session file changes or the volume is gone,
+  and `vault close` kills it.
+* **Known gap, as the plan states:** during an open window an unsandboxed tool that is *not* in the
+  catalog reads freely (`node evil.js` printed the secret while open). M3 removes it.
+
+### Revised next steps
+
+1. The captain: enrol a fingerprint, run `scripts/acceptance-m2.sh --touch-id` (Touch ID end to
+   end), then `vault migrate` the real folder.
+2. M3 (AI user) closes the open-window gap; M8's SE-key item is done early by 15.1.

@@ -134,9 +134,61 @@ public enum Doctor {
         return missing.isEmpty ? [] : [Check(.info, "GUI tools without a Dock launcher", missing.joined(separator: ", ") + " — `ai-barrier launcher install`")]
     }
 
+    /// A `closed-until-human` folder: image and key present, backups excluded, the human check
+    /// actually passable on this Mac, and the pieces placed where iCloud and TCC do the right thing.
+    public static func vaultChecks(config: Config, home: String = Paths.home,
+                                   secureEnclave: Bool = VaultKey.secureEnclaveAvailable,
+                                   biometry: (usable: Bool, detail: String) = VaultKey.biometryStatus(),
+                                   mounted: (String) -> Bool = Vault.isMounted,
+                                   session: () -> VaultSession? = Vault.session,
+                                   tmExcluded: (String) -> Bool = Vault.isExcludedFromTimeMachine) -> [Check] {
+        guard config.isVault, let v = config.vault else { return [] }
+        var out: [Check] = []
+        let image = v.imagePath
+        out.append(Paths.isDirectory(image) ? Check(.pass, "vault image", image) : Check(.fail, "vault image", "missing: \(image)"))
+        if Paths.isDirectory(image) {
+            out.append(tmExcluded(image) ? Check(.pass, "vault backups", "image excluded from Time Machine (back it up by copying the bundle while closed)")
+                                         : Check(.warn, "vault backups", "image is NOT excluded from Time Machine: `tmutil addexclusion \(image)` (or accept ciphertext bands in backups)"))
+        }
+        let key = try? VaultKey.load(v.keyPath)
+        out.append(key != nil ? Check(.pass, "vault key", "\(v.keyPath) (Secure Enclave-wrapped, presence \(key!.presence))")
+                              : Check(.fail, "vault key", "missing or unreadable: \(v.keyPath); only the recovery key opens the vault"))
+        if !secureEnclave { out.append(Check(.fail, "secure enclave", "not available on this Mac; the vault key cannot be unwrapped here")) }
+        if v.presence == .biometry {
+            out.append(biometry.usable ? Check(.pass, "touch id", biometry.detail)
+                                       : Check(.fail, "touch id", "\(biometry.detail); `vault open` cannot pass the human check. Enroll a fingerprint, or recreate with --presence biometry-or-password"))
+        }
+        let real = Paths.realpath(image); let rhome = Paths.realpath(home)
+        for d in ["/Documents", "/Desktop", "/Library/Mobile Documents"] where Paths.isInside(real, folder: rhome + d) {
+            out.append(Check(.warn, "vault image location", "under ~\(d): iCloud Drive's Desktop & Documents sync would upload the bands; move it under ~/Library/Application Support"))
+        }
+        let folder = config.folder
+        if Paths.isInside(Paths.realpath(folder), folder: rhome + "/Documents") {
+            out.append(Check(.info, "vault mount point", "under ~/Documents: Dock-launched GUI apps also need TCC consent for it (a mounted image alone is not a TCC removable volume)"))
+        }
+        if mounted(folder) {
+            if let s = session(), s.folder == folder {
+                out.append(s.expired() ? Check(.warn, "vault state", "open, but the window ended at \(s.closesAt!); is the watcher/auto-closer running? `ai-barrier vault close`")
+                                       : Check(.info, "vault state", "open" + (s.closesAt.map { " until \($0)" } ?? " until closed")))
+            } else {
+                out.append(Check(.warn, "vault state", "mounted but no open session recorded (mounted by hand?); `ai-barrier vault close` ejects it"))
+            }
+        } else {
+            out.append(Check(.info, "vault state", "closed (unmounted)"))
+            let stray = Vault.strayEntries(in: folder)
+            if !stray.isEmpty {
+                out.append(Check(.fail, "vault mount point", "\(folder) is not empty while the vault is closed: \(stray.count) plaintext entries would be hidden under the mount (move them out or `vault migrate` them)"))
+            } else if let m = Paths.mode(of: folder), m != Vault.sealedMode {
+                out.append(Check(.warn, "vault mount point", String(format: "%@ is mode %03o while closed; `chmod 000` it so nothing is saved there by mistake", folder, m)))
+            }
+        }
+        return out
+    }
+
     public static func run(config: Config?, layout: SystemLayout, account: Account) -> [Check] {
         var out = systemChecks(layout: layout, account: account, config: config)
         if let c = config {
+            out += vaultChecks(config: c)
             out += shimChecks(config: c)
             out += launcherChecks(config: c)
         } else {

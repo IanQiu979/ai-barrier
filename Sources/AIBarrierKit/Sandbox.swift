@@ -9,15 +9,31 @@ public enum Sandbox {
     /// SBPL profile: allow everything, deny every read and write under the protected folder.
     /// Both the given path and its symlink-resolved form are denied, because Seatbelt matches
     /// on whichever path the kernel resolves (`/tmp/x` vs `/private/tmp/x`).
-    public static func profile(protecting folder: String) -> String {
+    ///
+    /// For a vault the image itself is denied too (so a sandboxed tool cannot delete or copy the
+    /// ciphertext), and so are the raw disk devices: while the image is attached, the decrypted
+    /// APFS container is readable by the same user through `/dev/rdiskN` (docs/FINDINGS.md §15),
+    /// a path no AI tool has any business opening.
+    public static func profile(protecting folder: String, vault: VaultConfig? = nil) -> String {
         var paths = [folder]
         let real = Paths.realpath(folder)
         if real != folder { paths.append(real) }
+        if let v = vault {
+            paths.append(v.imagePath)
+            let realImage = Paths.realpath(v.imagePath)
+            if realImage != v.imagePath { paths.append(realImage) }
+        }
         var lines = ["(version 1)", "(allow default)"]
         for p in paths {
             lines.append("(deny file-read* file-write* (subpath \"\(escape(p))\"))")
         }
+        if vault != nil { lines.append("(deny file-read* file-write* (regex #\"^/dev/r?disk[0-9]\"))") }
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// The profile for a config: folder, plus the vault denies for a `closed-until-human` folder.
+    public static func profile(for config: Config) -> String {
+        profile(protecting: config.folder, vault: config.isVault ? config.vault : nil)
     }
 
     static func escape(_ s: String) -> String {

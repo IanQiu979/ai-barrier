@@ -6,6 +6,7 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 
 - `swift build` (debug) or `swift build -c release`; `swift test` runs the XCTest suite. Zero third-party dependencies; a small C shim lives in `Sources/CSandbox` because `sandbox_check()` is variadic and libproc has no Swift module.
 - `scripts/demo.sh [-y]` is the end-to-end check against the real tools. Part 1 needs `claude` on PATH; `-y` launches and quits Cursor/ChatGPT.
+- `scripts/acceptance-m2.sh` proves the vault (M2) against a scratch config: part A needs no human (opens with the recovery key); `--touch-id` needs an enrolled fingerprint and someone at the sensor; `--real-cursor` launches and quits Cursor.
 - The unit test `testKernelDeniesSandboxedChild` actually runs `sandbox-exec`; it only passes on macOS.
 
 ## Sharp edges
@@ -21,6 +22,8 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 - Under launchd, `watch --launchd` exits 0 (parks) on a missing config/folder; a non-zero exit is respawned. Keep that contract when adding startup checks.
 - **Root mode needs sudo and must never be tested against the real system paths.** `install --system`, `watch --system`, `fs_usage` and `ktrace` all refuse non-root. Prove root behaviour only through `scripts/acceptance-m1.sh`, which uses `--system-root` (harness labels `*.harness`, scratch config with a single fake `cursor` tool) and removes its daemon on exit. Never `launchctl bootstrap` a plist with the real `dev.ai-barrier.watch` label from a test.
 - `fs_usage -w` prints `Name.<thread id>`, not a pid, and a 16-byte comm name; `AccessAttributor` maps it back via `PROC_PIDTHREADID64INFO` (`PROC_PIDLISTTHREADS` returns handles, not those ids). `FolderLock` as root also `chown`s the folder to root; anything that touches the lock must restore owner *and* mode.
+- **Vault (`closed-until-human`) facts, evidence in `docs/FINDINGS.md` §15.** The image password is wrapped by a Secure Enclave key (CryptoKit, `VaultKey.swift`), not the keychain: any `SecAccessControl` keychain item is `-34018` from an ad-hoc binary and the entitlement that fixes it needs the paid program. `vault open` needs a human at the prompt, so scripted tests open with `--recovery` and the key `vault create` prints; unit tests use `VaultKey.Presence.none`, which config cannot express. `presence: biometry` cannot even be created on a Mac with no enrolled fingerprint (this one, as of 2026-09-03) — use `--presence biometry-or-password` in scratch. A closed mount point is sealed mode 000, so `rm -rf` a scratch tree needs `chmod` first. Check `hdiutil info` before finishing: never leave a scratch image attached, and `pgrep -f 'vault autoclose'` for leftover helpers.
+- The vault's watcher reaction is `hdiutil detach -force`; it is exercised with a scratch config whose catalog is a compiled sleeper (a copied `/bin/sleep` run from some directories is SIGKILLed as a relocated platform binary).
 
 ## Maintaining this file
 

@@ -1,0 +1,271 @@
+import XCTest
+import LocalAuthentication
+@testable import AIBarrierKit
+
+final class VaultConfigTests: XCTestCase {
+    func testDefaultModeIsOpenUntilAIAndRoundTrips() throws {
+        let cfg = try Config.decode(#"{"protectedFolder":"/tmp/x"}"#.data(using: .utf8)!)
+        XCTAssertEqual(cfg.mode, .openUntilAI); XCTAssertNil(cfg.vault); XCTAssertFalse(cfg.isVault)
+        let again = try Config.decode(try cfg.encoded())
+        XCTAssertEqual(again, cfg)
+        XCTAssertTrue(String(decoding: try cfg.encoded(), as: UTF8.self).contains("\"mode\" : \"open-until-ai\""))
+    }
+
+    func testVaultConfigRoundTripsAndFillsDefaults() throws {
+        let json = #"{"protectedFolder":"~/Documents/Private","mode":"closed-until-human","vault":{"image":"~/Library/Application Support/ai-barrier/vaults/Private.sparsebundle"}}"#
+        let cfg = try Config.decode(json.data(using: .utf8)!)
+        XCTAssertTrue(cfg.isVault)
+        XCTAssertEqual(cfg.vault?.windowMinutes, 15)
+        XCTAssertEqual(cfg.vault?.presence, .biometry)
+        XCTAssertEqual(cfg.vault?.imagePath, Paths.home + "/Library/Application Support/ai-barrier/vaults/Private.sparsebundle")
+        XCTAssertEqual(cfg.vault?.keyPath, Paths.home + "/Library/Application Support/ai-barrier/vaults/Private.vaultkey")
+        XCTAssertEqual(try Config.decode(try cfg.encoded()), cfg)
+        let r = cfg.resolvingHome("/Users/other")
+        XCTAssertEqual(r.vault?.image, "/Users/other/Library/Application Support/ai-barrier/vaults/Private.sparsebundle")
+        XCTAssertEqual(r.folder, "/Users/other/Documents/Private")
+    }
+
+    func testVaultModeNeedsAVaultSectionOutsideTheFolder() {
+        XCTAssertThrowsError(try Config.decode(#"{"protectedFolder":"/tmp/x","mode":"closed-until-human"}"#.data(using: .utf8)!))
+        XCTAssertThrowsError(try Config.decode(#"{"protectedFolder":"/tmp/x","mode":"closed-until-human","vault":{"image":"/tmp/x/img.sparsebundle"}}"#.data(using: .utf8)!))
+        XCTAssertThrowsError(try Config.decode(#"{"protectedFolder":"/tmp/x","mode":"closed-until-human","vault":{"image":"/tmp/i.sparsebundle","windowMinutes":-1}}"#.data(using: .utf8)!))
+        XCTAssertThrowsError(try Config.decode(#"{"protectedFolder":"/tmp/x","mode":"closed-until-human","vault":{"image":"/tmp/i.sparsebundle","presence":"none"}}"#.data(using: .utf8)!), "presence none is test-only, never config")
+        XCTAssertNoThrow(try Config.decode(#"{"protectedFolder":"/tmp/x","mode":"closed-until-human","vault":{"image":"/tmp/i.sparsebundle","windowMinutes":0,"presence":"biometry-or-password"}}"#.data(using: .utf8)!))
+    }
+
+    func testDefaultImagePathAvoidsICloudFolders() {
+        let p = VaultConfig.defaultImagePath(forFolder: "/Users/me/Documents/Private", home: "/Users/me")
+        XCTAssertEqual(p, "/Users/me/Library/Application Support/ai-barrier/vaults/Private.sparsebundle")
+    }
+
+    func testProfileForVaultDeniesImageAndRawDisks() {
+        let cfg = Config(protectedFolder: "/tmp/v", mode: .closedUntilHuman, vault: VaultConfig(image: "/tmp/img.sparsebundle"), tools: [])
+        let p = Sandbox.profile(for: cfg)
+        XCTAssertTrue(p.contains("(subpath \"/tmp/v\")"))
+        XCTAssertTrue(p.contains("(subpath \"/private/tmp/v\")"), "realpath form too")
+        XCTAssertTrue(p.contains("(subpath \"/tmp/img.sparsebundle\")"))
+        XCTAssertTrue(p.contains("(regex #\"^/dev/r?disk[0-9]\")"))
+        // A plain folder's profile is unchanged.
+        let plain = Sandbox.profile(for: Config(protectedFolder: "/tmp/v", tools: []))
+        XCTAssertFalse(plain.contains("/dev/"))
+        XCTAssertEqual(plain, Sandbox.profile(protecting: "/tmp/v"))
+    }
+
+    func testKernelDeniesRawDisksUnderVaultProfile() throws {
+        let p = Sandbox.profile(for: Config(protectedFolder: "/tmp/v", mode: .closedUntilHuman, vault: VaultConfig(image: "/tmp/img.sparsebundle"), tools: []))
+        let (st, out) = try Sandbox.runCaptured(profile: p, argv: ["/bin/ls", "-l", "/dev/disk0"])
+        XCTAssertNotEqual(st, 0); XCTAssertTrue(out.contains("not permitted"), out)
+        let (ok, out2) = try Sandbox.runCaptured(profile: p, argv: ["/bin/ls", "/dev/null"])
+        XCTAssertEqual(ok, 0, out2)
+    }
+}
+
+final class VaultSessionTests: XCTestCase {
+    func testExpiryAndRoundTrip() throws {
+        let home = NSTemporaryDirectory() + "aib-vs-\(getpid())"
+        setenv("AI_BARRIER_HOME", home, 1)
+        defer { unsetenv("AI_BARRIER_HOME"); try? FileManager.default.removeItem(atPath: home) }
+        let t = Date(timeIntervalSince1970: 1_000_000)
+        let s = VaultSession(folder: "/tmp/v", image: "/tmp/i", openedAt: t, closesAt: t.addingTimeInterval(900))
+        XCTAssertFalse(s.expired(at: t.addingTimeInterval(899)))
+        XCTAssertTrue(s.expired(at: t.addingTimeInterval(900)))
+        XCTAssertFalse(VaultSession(folder: "/tmp/v", image: "/tmp/i", closesAt: nil).expired(at: .distantFuture), "until closed never expires")
+        XCTAssertNil(Vault.session())
+        try Vault.saveSession(s)
+        XCTAssertEqual(Vault.session()?.id, s.id)
+        XCTAssertEqual(Vault.session()?.closesAt?.timeIntervalSince1970, 1_000_900)
+        XCTAssertEqual(Paths.mode(of: Vault.sessionPath), 0o600)
+        Vault.clearSession()
+        XCTAssertNil(Vault.session())
+    }
+}
+
+final class VaultKeyTests: XCTestCase {
+    /// Wrap/unwrap through the Secure Enclave with no human check (`Presence.none`, test-only):
+    /// proves the mechanics from an ad-hoc-signed test binary. The biometric flags need an
+    /// enrolled fingerprint and a human at the prompt, so they are exercised by
+    /// scripts/acceptance-m2.sh instead.
+    func testWrapUnwrapRoundTripWithoutPresence() throws {
+        try XCTSkipUnless(VaultKey.secureEnclaveAvailable, "no Secure Enclave")
+        let secret = "correct horse battery".data(using: .utf8)!
+        let w = try VaultKey.wrap(secret: secret, presence: .none)
+        XCTAssertEqual(w.presence, "none"); XCTAssertEqual(w.version, 1)
+        XCTAssertFalse(w.box.contains(secret.first!) && String(decoding: w.box, as: UTF8.self).contains("horse"))
+        let dir = NSTemporaryDirectory() + "aib-vk-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = dir + "/Private.vaultkey"
+        try VaultKey.save(w, to: path)
+        XCTAssertEqual(Paths.mode(of: path), 0o600)
+        let loaded = try VaultKey.load(path)
+        XCTAssertEqual(loaded, w)
+        let ctx = LAContext(); ctx.interactionNotAllowed = true
+        XCTAssertEqual(try VaultKey.unwrap(loaded, context: ctx, reason: "test"), secret)
+        // A tampered box fails closed.
+        var bad = loaded; bad.box[bad.box.count - 1] ^= 0xff
+        XCTAssertThrowsError(try VaultKey.unwrap(bad, context: ctx, reason: "test"))
+    }
+
+    func testUserPresenceKeyRefusesWithoutInteraction() throws {
+        try XCTSkipUnless(VaultKey.secureEnclaveAvailable, "no Secure Enclave")
+        let w = try VaultKey.wrap(secret: Data([1, 2, 3]), presence: .biometryOrPassword)
+        let ctx = LAContext(); ctx.interactionNotAllowed = true
+        XCTAssertThrowsError(try VaultKey.unwrap(w, context: ctx, reason: "test")) { e in
+            XCTAssertTrue("\(e)".contains("human check") || "\(e)".contains("interaction"), "\(e)")
+        }
+    }
+
+    func testPresenceMapping() {
+        XCTAssertEqual(VaultKey.Presence(.biometry), .biometry)
+        XCTAssertEqual(VaultKey.Presence(.biometryOrPassword), .biometryOrPassword)
+        XCTAssertEqual(VaultKey.Presence.biometry.flags, [.privateKeyUsage, .biometryCurrentSet])
+        XCTAssertEqual(VaultKey.Presence.biometryOrPassword.flags, [.privateKeyUsage, .userPresence])
+    }
+}
+
+final class VaultImageTests: XCTestCase {
+    /// Real hdiutil: create, attach at a folder path, the never-index marker, no plaintext in the
+    /// bands, forced detach, and the mount facts the watcher relies on.
+    func testCreateAttachDetachRoundTrip() throws {
+        let dir = NSTemporaryDirectory() + "aib-img-\(getpid())"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let image = dir + "/Test.sparsebundle", mnt = dir + "/Private"
+        defer { try? Vault.detach(mountpoint: mnt, force: true); try? FileManager.default.removeItem(atPath: dir) }
+        let pw = Vault.generatePassword()
+        XCTAssertEqual(pw.count, 44)
+        try Vault.create(image: image, volumeName: "Private", sizeMB: 32, password: pw)
+        XCTAssertTrue(Paths.isDirectory(image + "/bands"))
+        XCTAssertEqual(Paths.mode(of: image), 0o700)
+        XCTAssertTrue(Vault.isExcludedFromTimeMachine(image))
+        XCTAssertFalse(Vault.isMounted(mnt))
+        XCTAssertThrowsError(try Vault.attach(image: image, mountpoint: mnt, password: "wrong")) { XCTAssertTrue("\($0)".contains("wrong password"), "\($0)") }
+        try Vault.attach(image: image, mountpoint: mnt, password: pw)
+        XCTAssertTrue(Vault.isMounted(mnt))
+        XCTAssertTrue(Vault.isRemovable(mnt), "disk images carry MNT_REMOVABLE (TCC still ignores them)")
+        XCTAssertTrue(Vault.device(of: mnt)?.hasPrefix("/dev/disk") ?? false)
+        XCTAssertTrue(Paths.exists(mnt + "/" + Vault.neverIndexMarker))
+        XCTAssertThrowsError(try Vault.attach(image: image, mountpoint: mnt, password: pw), "double attach refused")
+        try "TOP SECRET 42".write(toFile: mnt + "/notes.txt", atomically: true, encoding: .utf8)
+        // A process holding the file open: after the forced detach its reads fail, the path is gone.
+        let fd = open(mnt + "/notes.txt", O_RDONLY); XCTAssertGreaterThan(fd, 0)
+        try Vault.detach(mountpoint: mnt, force: true)
+        XCTAssertFalse(Vault.isMounted(mnt))
+        var buf = [UInt8](repeating: 0, count: 8)
+        XCTAssertEqual(pread(fd, &buf, 8, 0), -1); XCTAssertTrue([EIO, EBADF, ENXIO, ENOENT].contains(errno), "\(errno)")
+        close(fd)
+        XCTAssertEqual(Paths.mode(of: mnt), Vault.sealedMode, "closed mount point is sealed (mode 000)")
+        XCTAssertEqual(Vault.strayEntries(in: mnt), [])
+        XCTAssertEqual(Paths.mode(of: mnt), Vault.sealedMode, "peeking restores the seal")
+        // A stray plaintext file in the closed mount point blocks the next open instead of being hidden.
+        chmod(mnt, 0o700); try "oops".write(toFile: mnt + "/stray.txt", atomically: true, encoding: .utf8); chmod(mnt, Vault.sealedMode)
+        XCTAssertEqual(Vault.strayEntries(in: mnt), ["stray.txt"])
+        XCTAssertThrowsError(try Vault.attach(image: image, mountpoint: mnt, password: pw)) { XCTAssertTrue("\($0)".contains("not empty"), "\($0)") }
+        chmod(mnt, 0o700); try FileManager.default.removeItem(atPath: mnt + "/stray.txt"); chmod(mnt, Vault.sealedMode)
+        // Attaching over the sealed directory works (diskarbitrationd mounts as root).
+        try Vault.attach(image: image, mountpoint: mnt, password: pw)
+        XCTAssertTrue(Vault.isMounted(mnt)); XCTAssertEqual(try String(contentsOfFile: mnt + "/notes.txt", encoding: .utf8), "TOP SECRET 42")
+        try Vault.detach(mountpoint: mnt, force: false)
+        XCTAssertFalse(Vault.isMounted(mnt)); XCTAssertEqual(Paths.mode(of: mnt), Vault.sealedMode)
+        // Ciphertext at rest: the secret is nowhere in the bundle.
+        let (st, out) = try Vault.run(["/usr/bin/grep", "-rl", "TOP SECRET", image])
+        XCTAssertEqual(st, 1, "grep found plaintext: \(out)")
+        try Vault.detach(mountpoint: mnt, force: false)   // not mounted: a no-op
+    }
+}
+
+final class VaultWatcherTests: XCTestCase {
+    /// Vault mode reactions with the mount and eject stubbed: an unsandboxed block-mode tool
+    /// ejects while mounted (and only logs while closed), an expired window closes, and the
+    /// folder is never chmod-locked.
+    func testOffenderEjectsOnlyWhileMountedAndWindowExpiryCloses() throws {
+        let home = NSTemporaryDirectory() + "aib-vw-home-\(getpid())"
+        setenv("AI_BARRIER_HOME", home, 1)
+        defer { unsetenv("AI_BARRIER_HOME"); try? FileManager.default.removeItem(atPath: home) }
+        let folder = NSTemporaryDirectory() + "aib-vw-\(getpid())"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        defer { chmod(folder, 0o755); try? FileManager.default.removeItem(atPath: folder) }
+        let binName = "aibvlt\(getpid())"
+        let binPath = NSTemporaryDirectory() + binName
+        try? FileManager.default.removeItem(atPath: binPath)
+        try FileManager.default.copyItem(atPath: "/bin/sleep", toPath: binPath)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binPath)
+        defer { try? FileManager.default.removeItem(atPath: binPath) }
+        var cfg = Config(protectedFolder: folder, mode: .closedUntilHuman, vault: VaultConfig(image: NSTemporaryDirectory() + "aib-vw.sparsebundle"),
+                         tools: [ToolSpec(id: "sleepy", name: "Sleepy", mode: .block, executables: [binName])])
+        cfg.watcher.notify = false
+        let sink = EventSink(notify: true); sink.quiet = true; sink.postsBanners = false
+        var events: [Event] = []
+        sink.onEmit = { events.append($0) }
+        let w = Watcher(config: cfg, sink: sink)
+        var mounted = false, ejects = 0, session: VaultSession? = nil
+        var clock = Date(timeIntervalSince1970: 1_000)
+        w.now = { clock }
+        w.vaultIsMounted = { _ in mounted }
+        w.vaultEject = { _ in ejects += 1; mounted = false }
+        w.vaultSession = { session }
+        w.vaultClearSession = { session = nil }
+
+        // Closed, no tools: nothing.
+        var r = w.tick()
+        XCTAssertFalse(r.vaultOpen); XCTAssertFalse(r.ejected); XCTAssertTrue(events.isEmpty)
+
+        // Closed, tool appears: logged without a banner, no eject, no lock.
+        let child = Process(); child.executableURL = URL(fileURLWithPath: binPath); child.arguments = ["30"]
+        try child.run(); defer { child.terminate() }
+        r = w.tick()
+        XCTAssertEqual(r.offenders.count, 1, events.map { $0.line }.joined(separator: "\n"))
+        XCTAssertEqual(ejects, 0); XCTAssertFalse(r.locked); XCTAssertFalse(FolderLock.isLocked(folder)); XCTAssertEqual(Paths.mode(of: folder), 0o755)
+        let seen = events.filter { $0.kind == "unsandboxed-tool" }
+        XCTAssertEqual(seen.count, 1); XCTAssertNil(seen[0].banner); XCTAssertTrue(seen[0].detail.contains("vault is closed"), seen[0].detail)
+
+        // Tool still running when the vault is opened by hand: ejected within one tick, banner, session cleared.
+        mounted = true; session = VaultSession(folder: folder, image: cfg.vault!.imagePath, openedAt: clock, closesAt: clock.addingTimeInterval(900))
+        r = w.tick()
+        XCTAssertTrue(r.ejected); XCTAssertEqual(ejects, 1); XCTAssertFalse(r.vaultOpen); XCTAssertNil(session)
+        let ej = events.filter { $0.kind == "ejected" }
+        XCTAssertEqual(ej.count, 1); XCTAssertEqual(ej[0].tool, "sleepy"); XCTAssertNotNil(ej[0].banner); XCTAssertTrue(ej[0].detail.contains("Sleepy"), ej[0].detail)
+        XCTAssertEqual(events.filter { $0.kind == "locked" }.count, 0)
+
+        // Tool gone, vault opened again: stays open while inside the window, closes when it ends.
+        child.terminate(); child.waitUntilExit()
+        mounted = true; session = VaultSession(folder: folder, image: cfg.vault!.imagePath, openedAt: clock, closesAt: clock.addingTimeInterval(900))
+        r = w.tick()
+        XCTAssertTrue(r.vaultOpen); XCTAssertFalse(r.ejected); XCTAssertEqual(ejects, 1)
+        XCTAssertEqual(events.filter { $0.kind == "tool-stopped" }.count, 1)
+        clock = clock.addingTimeInterval(901)
+        r = w.tick()
+        XCTAssertTrue(r.ejected); XCTAssertEqual(ejects, 2); XCTAssertFalse(r.vaultOpen); XCTAssertNil(session)
+        XCTAssertEqual(events.filter { $0.kind == "vault-closed" }.count, 1)
+        // Until-closed sessions never expire on their own.
+        mounted = true; session = VaultSession(folder: folder, image: cfg.vault!.imagePath, openedAt: clock, closesAt: nil)
+        clock = clock.addingTimeInterval(100_000)
+        r = w.tick()
+        XCTAssertTrue(r.vaultOpen); XCTAssertEqual(ejects, 2)
+    }
+}
+
+final class VaultDoctorTests: XCTestCase {
+    func testVaultChecksReportMissingPiecesAndPlacement() throws {
+        let dir = NSTemporaryDirectory() + "aib-vd-\(getpid())"
+        try FileManager.default.createDirectory(atPath: dir + "/Private", withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let cfg = Config(protectedFolder: dir + "/Private", mode: .closedUntilHuman,
+                         vault: VaultConfig(image: dir + "/Documents/Private.sparsebundle"), tools: [])
+        let checks = Doctor.vaultChecks(config: cfg, home: dir, secureEnclave: true, biometry: (false, "Biometry is not enrolled."),
+                                        mounted: { _ in false }, session: { nil }, tmExcluded: { _ in false })
+        func verdict(_ name: String) -> Doctor.Verdict? { checks.first { $0.name == name }?.verdict }
+        XCTAssertEqual(verdict("vault image"), .fail)
+        XCTAssertEqual(verdict("vault key"), .fail)
+        XCTAssertEqual(verdict("touch id"), .fail)
+        XCTAssertEqual(verdict("vault image location"), .warn, checks.map { $0.line }.joined(separator: "\n"))
+        XCTAssertEqual(verdict("vault state"), .info)
+        XCTAssertTrue(Doctor.vaultChecks(config: Config(protectedFolder: "/tmp/x", tools: [])).isEmpty, "plain folders have no vault checks")
+        // Mounted past its window, with the image present and excluded: warn about the stale window.
+        try FileManager.default.createDirectory(atPath: cfg.vault!.imagePath, withIntermediateDirectories: true)
+        let stale = VaultSession(folder: cfg.folder, image: cfg.vault!.imagePath, openedAt: .distantPast, closesAt: Date(timeIntervalSince1970: 1))
+        let c2 = Doctor.vaultChecks(config: cfg, home: dir, secureEnclave: true, biometry: (true, "ok"), mounted: { _ in true }, session: { stale }, tmExcluded: { _ in true })
+        XCTAssertEqual(c2.first { $0.name == "vault image" }?.verdict, .pass)
+        XCTAssertEqual(c2.first { $0.name == "vault backups" }?.verdict, .pass)
+        XCTAssertEqual(c2.first { $0.name == "vault state" }?.verdict, .warn)
+        XCTAssertEqual(c2.first { $0.name == "touch id" }?.verdict, .pass)
+    }
+}

@@ -14,6 +14,62 @@ public enum BlockAction: String, Codable, CaseIterable {
     case kill
 }
 
+/// How a protected folder is defended. See docs/FINDINGS.md §15 for the vault's mechanism.
+public enum FolderMode: String, Codable, CaseIterable {
+    /// M0/M1 behaviour: the folder is a plain directory that stays readable until an unsandboxed
+    /// block-mode AI tool appears, when the watcher locks it (or kills the tool).
+    case openUntilAI = "open-until-ai"
+    /// M2 vault: the folder is the mount point of an encrypted sparse bundle that is unmounted by
+    /// default. Only `ai-barrier vault open` (Touch ID) mounts it, for a window; the watcher
+    /// ejects it when an unsandboxed block-mode tool appears.
+    case closedUntilHuman = "closed-until-human"
+}
+
+/// Which human-presence check the Secure Enclave demands before it releases the vault password.
+public enum VaultPresence: String, Codable, CaseIterable {
+    /// Touch ID with the fingerprints enrolled at creation time (`.biometryCurrentSet`); re-enrolling
+    /// invalidates the key, which is what makes the recovery passphrase necessary.
+    case biometry
+    /// Touch ID or the login password (`.userPresence`): for Macs without Touch ID, or before a
+    /// fingerprint is enrolled.
+    case biometryOrPassword = "biometry-or-password"
+}
+
+/// Settings of a `closed-until-human` folder.
+public struct VaultConfig: Codable, Equatable {
+    /// The encrypted sparse bundle (`~` expanded on use). Keep it outside iCloud-synced folders.
+    public var image: String
+    /// Minutes an `open` lasts before the watcher/auto-closer ejects it; 0 = until `vault close`.
+    public var windowMinutes: Int
+    public var presence: VaultPresence
+
+    public static let defaultWindowMinutes = 15
+
+    public init(image: String, windowMinutes: Int = defaultWindowMinutes, presence: VaultPresence = .biometry) {
+        self.image = image; self.windowMinutes = windowMinutes; self.presence = presence
+    }
+    enum CodingKeys: String, CodingKey { case image, windowMinutes, presence }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        image = try c.decode(String.self, forKey: .image)
+        windowMinutes = try c.decodeIfPresent(Int.self, forKey: .windowMinutes) ?? VaultConfig.defaultWindowMinutes
+        presence = try c.decodeIfPresent(VaultPresence.self, forKey: .presence) ?? .biometry
+    }
+
+    /// Absolute, tilde-expanded image path.
+    public var imagePath: String { Paths.expand(image) }
+    /// The Secure Enclave-wrapped password lives next to the image (`Name.sparsebundle` → `Name.vaultkey`).
+    public var keyPath: String { VaultConfig.keyPath(forImage: imagePath) }
+    public static func keyPath(forImage image: String) -> String {
+        ((image as NSString).deletingPathExtension as NSString).appendingPathExtension("vaultkey") ?? image + ".vaultkey"
+    }
+    /// Default image location for a folder: under ~/Library/Application Support, which iCloud Drive's
+    /// Desktop & Documents sync never touches (docs/FINDINGS.md §15).
+    public static func defaultImagePath(forFolder folder: String, home: String = Paths.home) -> String {
+        home + "/Library/Application Support/ai-barrier/vaults/" + (folder as NSString).lastPathComponent + ".sparsebundle"
+    }
+}
+
 public struct ToolSpec: Codable, Equatable {
     public var id: String
     public var name: String
@@ -114,19 +170,36 @@ public struct WatcherConfig: Codable, Equatable {
 public struct Config: Codable, Equatable {
     /// The one protected folder. `~` is expanded on load.
     public var protectedFolder: String
+    /// `open-until-ai` (default, plain folder) or `closed-until-human` (vault; needs `vault`).
+    public var mode: FolderMode
+    public var vault: VaultConfig?
     public var watcher: WatcherConfig
     public var tools: [ToolSpec]
 
-    public init(protectedFolder: String, watcher: WatcherConfig = WatcherConfig(), tools: [ToolSpec]) {
-        self.protectedFolder = protectedFolder; self.watcher = watcher; self.tools = tools
+    public init(protectedFolder: String, mode: FolderMode = .openUntilAI, vault: VaultConfig? = nil, watcher: WatcherConfig = WatcherConfig(), tools: [ToolSpec]) {
+        self.protectedFolder = protectedFolder; self.mode = mode; self.vault = vault; self.watcher = watcher; self.tools = tools
     }
-    enum CodingKeys: String, CodingKey { case protectedFolder, watcher, tools }
+    enum CodingKeys: String, CodingKey { case protectedFolder, mode, vault, watcher, tools }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         protectedFolder = try c.decode(String.self, forKey: .protectedFolder)
+        mode = try c.decodeIfPresent(FolderMode.self, forKey: .mode) ?? .openUntilAI
+        vault = try c.decodeIfPresent(VaultConfig.self, forKey: .vault)
         watcher = try c.decodeIfPresent(WatcherConfig.self, forKey: .watcher) ?? WatcherConfig()
         tools = try c.decodeIfPresent([ToolSpec].self, forKey: .tools) ?? []
     }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(protectedFolder, forKey: .protectedFolder)
+        try c.encode(mode, forKey: .mode)
+        try c.encodeIfPresent(vault, forKey: .vault)
+        try c.encode(watcher, forKey: .watcher)
+        try c.encode(tools, forKey: .tools)
+    }
+
+    /// True for a `closed-until-human` folder: the folder is a mount point and the watcher ejects
+    /// instead of locking.
+    public var isVault: Bool { mode == .closedUntilHuman }
 
     /// Absolute, tilde-expanded protected folder.
     public var folder: String { Paths.expand(protectedFolder) }
@@ -136,6 +209,7 @@ public struct Config: Codable, Equatable {
     public func resolvingHome(_ home: String) -> Config {
         var c = self
         c.protectedFolder = Paths.expand(protectedFolder, home: home)
+        if let v = vault { c.vault?.image = Paths.expand(v.image, home: home) }
         return c
     }
 
@@ -242,6 +316,14 @@ public struct Config: Codable, Equatable {
         if watcher.pollIntervalMs < 50 { throw BarrierError.message("watcher.pollIntervalMs must be >= 50") }
         if watcher.lockedPollIntervalMs < 20 { throw BarrierError.message("watcher.lockedPollIntervalMs must be >= 20") }
         if watcher.accessCooldownSec < 0 { throw BarrierError.message("watcher.accessCooldownSec must be >= 0") }
+        if isVault {
+            guard let v = vault else { throw BarrierError.message("mode closed-until-human needs a `vault` section (run `ai-barrier vault create`)") }
+            if !v.imagePath.hasPrefix("/") { throw BarrierError.message("vault.image must be absolute (or start with ~): \(v.image)") }
+            if v.windowMinutes < 0 { throw BarrierError.message("vault.windowMinutes must be >= 0 (0 = until closed)") }
+            if Paths.isInside(v.imagePath, folder: folder) || Paths.isInside(folder, folder: v.imagePath) {
+                throw BarrierError.message("vault.image must not be inside the protected folder (or vice versa)")
+            }
+        }
     }
 
     public func encoded() throws -> Data {
