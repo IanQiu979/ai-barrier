@@ -227,28 +227,37 @@ public enum Installers {
         }
         _ = try installLauncher(tool: tool, barrier: barrier, dir: dir, configPath: configPath,
                                 homeOverride: homeOverride, takeover: true)
+        let record = TakeoverRecord(toolId: tool.id, name: tool.name, originalPath: original, wrapperPath: wrapper)
+        // Did *this* call unregister the original? Only then is there anything to recover, and only
+        // then may a record be written: `restore` treats a record as proof that a live app's
+        // registration is ours to touch, so inventing one would let it mutate an untouched app.
+        var originalUnregistered = false
+        let hadEarlierTakeover = takeoverRecord(toolId: tool.id, stateDir: stateDir) != nil
         do {
             try LaunchServices.require(["-u", original], runner: runner)
+            originalUnregistered = true
             try LaunchServices.require(["-f", wrapper], runner: runner)
-            try writeTakeoverRecord(TakeoverRecord(toolId: tool.id, name: tool.name, originalPath: original, wrapperPath: wrapper),
-                                    stateDir: stateDir)
+            try writeTakeoverRecord(record, stateDir: stateDir)
         } catch {
             // Same ordering restore relies on: unregister and remove the same-name wrapper *before*
             // re-registering the original, so the deletion cannot race LaunchServices' filesystem
             // observation and invalidate the name lookup we just handed back.
             _ = runner(["-u", wrapper])
             try? FileManager.default.removeItem(atPath: wrapper)
+            guard originalUnregistered || hadEarlierTakeover else { throw error }
             let rollback = runner(["-f", original])
             guard rollback.status == 0 else {
                 // The name is now unresolvable. A record is the only thing `restore` can recover
                 // from, so leave one behind and say what has to happen next.
-                try? writeTakeoverRecord(TakeoverRecord(toolId: tool.id, name: tool.name,
-                                                        originalPath: original, wrapperPath: wrapper),
-                                         stateDir: stateDir)
+                var recorded = true
+                do { try writeTakeoverRecord(record, stateDir: stateDir) } catch { recorded = false }
                 let detail = rollback.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                let next = recorded
+                    ? "\(tool.name) will not open by name until `ai-barrier launcher restore \(tool.id)` succeeds"
+                    : "no recovery record could be written under \(stateDir) either, so re-register it by hand: "
+                        + "lsregister -f '\(original)'"
                 throw BarrierError.message("\(error); rolling back also failed: \(original) is still unregistered "
-                    + "(lsregister -f exited \(rollback.status)\(detail.isEmpty ? "" : ": \(detail)")). "
-                    + "\(tool.name) will not open by name until `ai-barrier launcher restore \(tool.id)` succeeds")
+                    + "(lsregister -f exited \(rollback.status)\(detail.isEmpty ? "" : ": \(detail)")). " + next)
             }
             removeTakeoverRecord(toolId: tool.id, stateDir: stateDir)
             throw error

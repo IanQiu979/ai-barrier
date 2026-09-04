@@ -40,6 +40,30 @@ scheme_owners() {
 ok() { printf 'ok: %s\n' "$*"; }
 bad() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
+PROBES='ProbeMain ProbeHelper ProbePlugin ProbeRenderer'
+
+# ProbeMain writes its own output *before* spawning the helpers, so waiting on any single file can
+# return while helpers are still starting; their later writes would then be read as this phase's
+# result by the next one. Wait for complete output from all four before stopping or deleting.
+wait_for_probe_output() {
+    i=0
+    while test "$i" -lt 400; do
+        missing=''
+        for process in $PROBES; do
+            test -e "$ROOT/verdict-$process" || missing="$missing verdict-$process"
+            test -e "$ROOT/argv-$process" || missing="$missing argv-$process"
+        done
+        test -z "$missing" && return 0
+        sleep 0.02
+        i=$((i + 1))
+    done
+    bad "$1 (never saw:$missing)"
+}
+
+clear_probe_output() {
+    rm -f "$ROOT"/verdict-* "$ROOT"/argv-*
+}
+
 stop_probes() {
     pgrep -f "$APP/Contents/MacOS/Probe" 2>/dev/null | while read -r pid; do
         kill "$pid" 2>/dev/null || true
@@ -128,12 +152,11 @@ plutil -convert json "$CFG"
 
 say 'Prove the scratch original is name-resolvable before takeover'
 open -g -a "$NAME"
-i=0
-while test ! -e "$ROOT/verdict-ProbeMain" && test "$i" -lt 200; do sleep 0.02; i=$((i + 1)); done
+wait_for_probe_output 'baseline name launch did not reach the unsandboxed scratch original'
 grep -q '^READ M4-SECRET' "$ROOT/verdict-ProbeMain" || bad 'baseline name launch did not reach the unsandboxed scratch original'
 ok 'scratch original is name-resolvable from the user application domain'
 stop_probes
-find "$ROOT" -maxdepth 1 -type f -name 'verdict-*' -delete
+clear_probe_output
 
 say 'Install takeover and launch by display name'
 AI_BARRIER_HOME="$STATE" "$BIN" launcher install --takeover "$TOOL" --config "$CFG"
@@ -148,10 +171,8 @@ test "$(scheme_owners 'cursor:')" = "$CURSOR_SCHEME_BEFORE" || bad 'the takeover
 claims_of "$WRAPPER" | grep -q '^claimed schemes:' && bad 'takeover wrapper claims a URL scheme'
 ok 'takeover preserved the original document associations used by Open With and claims no URL scheme'
 open -g -a "$NAME"
-i=0
-while test ! -e "$ROOT/verdict-ProbeRenderer" && test "$i" -lt 200; do sleep 0.02; i=$((i + 1)); done
-test -e "$ROOT/verdict-ProbeRenderer" || bad "name launch did not start the takeover wrapper"
-for process in ProbeMain ProbeHelper ProbePlugin ProbeRenderer; do
+wait_for_probe_output 'name launch did not start the takeover wrapper and all of its helpers'
+for process in $PROBES; do
     grep -q '^DENIED errno=' "$ROOT/verdict-$process" || bad "$process read the protected file through takeover"
 done
 
@@ -170,13 +191,11 @@ ok 'open -a name path entered the barrier; main and every helper were kernel-den
 stop_probes
 
 say 'Open With: a document opened by display name reaches the app through the takeover'
-rm -f "$ROOT"/verdict-* "$ROOT"/argv-*
+clear_probe_output
 DOC="$ROOT/M4 Open With.txt"
 printf '%s\n' 'document body' > "$DOC"
 open -g -a "$NAME" "$DOC"
-i=0
-while test ! -e "$ROOT/argv-ProbeMain" && test "$i" -lt 200; do sleep 0.02; i=$((i + 1)); done
-test -e "$ROOT/argv-ProbeMain" || bad 'document open by name did not start the takeover wrapper'
+wait_for_probe_output 'document open by name did not start the takeover wrapper'
 printf '%s\n' "$DOC" > "$ROOT/expected-argv"
 cmp -s "$ROOT/expected-argv" "$ROOT/argv-ProbeMain" || {
     printf 'expected: %s\ngot: %s\n' "$DOC" "$(cat "$ROOT/argv-ProbeMain")" >&2
@@ -186,13 +205,12 @@ ok 'Open With document path arrived at the barriered app unchanged'
 stop_probes
 
 say 'Undo takeover and prove the original registration is active'
-rm -f "$ROOT"/verdict-* "$ROOT"/argv-*
+clear_probe_output
 AI_BARRIER_HOME="$STATE" "$BIN" launcher restore "$TOOL" --config "$CFG"
 test ! -e "$WRAPPER" || bad "restore left the takeover wrapper installed"
 "$LSR" -dump | grep -qF "$APP" || bad "restore did not register the scratch original"
 open -g -a "$NAME"
-i=0
-while test ! -e "$ROOT/verdict-ProbeMain" && test "$i" -lt 200; do sleep 0.02; i=$((i + 1)); done
+wait_for_probe_output 'restored original did not launch by name'
 grep -q '^READ M4-SECRET' "$ROOT/verdict-ProbeMain" || bad "restored original did not launch unsandboxed by name"
 ok 'restore removed the wrapper and immediate name launch reached the original scratch bundle'
 stop_probes

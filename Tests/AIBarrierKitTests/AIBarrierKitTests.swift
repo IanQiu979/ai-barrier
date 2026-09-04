@@ -603,6 +603,74 @@ final class InstallerTests: XCTestCase {
         XCTAssertNil(Installers.takeoverRecord(toolId: "fake", stateDir: state))
     }
 
+    /// A broken or missing lsregister fails every call, including the first `-u original`. The
+    /// original's registration was then never touched, so nothing may be recorded as taken over —
+    /// a record here would later let `restore` force-register a live, untouched app.
+    func testAFailureBeforeTheOriginalIsUnregisteredRecordsNoTakeover() throws {
+        let dir = NSTemporaryDirectory() + "aib-rollback-untouched-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let state = dir + "/state"
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+                                                            stateDir: state,
+                                                            runner: { _ in .init(status: 127, output: "no lsregister") })) { error in
+            let message = "\(error)"
+            XCTAssertTrue(message.contains("no lsregister"), message)
+            XCTAssertFalse(message.contains("still unregistered"),
+                           "an app we never unregistered must not be reported as needing recovery: \(message)")
+        }
+        XCTAssertNil(Installers.takeoverRecord(toolId: "fake", stateDir: state),
+                     "no takeover happened, so there is no evidence to record")
+        XCTAssertFalse(Paths.exists(dir + "/Fake.app"))
+
+        var calls: [[String]] = []
+        XCTAssertEqual(try Installers.restoreTakeover(tool: tool, dir: dir, stateDir: state, runner: { args in
+            calls.append(args)
+            return .init(status: 0, output: "")
+        }), Installers.RestoreOutcome.none)
+        XCTAssertTrue(calls.isEmpty, "restore must not touch the registration of an app that was never taken over")
+    }
+
+    /// Reinstalling over an existing takeover: the original is already unregistered from the first
+    /// install, so a failure here still has to put the display name back, and the earlier evidence
+    /// must outlive the failure whenever it could not.
+    func testFailedReinstallRestoresTheNameAndKeepsEvidenceOnlyWhileItIsNeeded() throws {
+        let dir = NSTemporaryDirectory() + "aib-rollback-reinstall-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let state = dir + "/state"
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: state,
+                                           runner: { _ in .init(status: 0, output: "") })
+        XCTAssertNotNil(Installers.takeoverRecord(toolId: "fake", stateDir: state))
+
+        // The reinstall fails and rolling the original's registration back fails too: the name is
+        // dead and only the record can recover it.
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+                                                            stateDir: state,
+                                                            runner: { _ in .init(status: 127, output: "no lsregister") }))
+        XCTAssertEqual(Installers.takeoverRecord(toolId: "fake", stateDir: state)?.originalPath, original,
+                       "the original is still unregistered from the first install; restore must still work")
+
+        // Same failure, but the rollback re-registers the original: nothing is left to recover.
+        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: state,
+                                           runner: { _ in .init(status: 0, output: "") })
+        var calls: [[String]] = []
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+                                                            stateDir: state,
+                                                            runner: { args in
+            calls.append(args)
+            return .init(status: args == ["-u", original] ? 127 : 0, output: "")
+        }))
+        XCTAssertEqual(calls.last, ["-f", original], "the display name has to point back at the original")
+        XCTAssertNil(Installers.takeoverRecord(toolId: "fake", stateDir: state),
+                     "a rollback that re-registered the original leaves nothing for restore to do")
+    }
+
     func testSuccessfulRollbackLeavesNoTakeoverRecordBehind() throws {
         let dir = NSTemporaryDirectory() + "aib-rollback-clean-\(getpid())"
         defer { try? FileManager.default.removeItem(atPath: dir) }
