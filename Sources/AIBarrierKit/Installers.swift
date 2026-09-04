@@ -70,10 +70,17 @@ public enum Installers {
 
     // MARK: wrapper .app bundles
 
-    public static func launchersDir() -> String { Paths.home + "/Applications" }
+    public static func launchersDir(home: String = Paths.home) -> String { home + "/Applications" }
     public static func launcherPath(for tool: ToolSpec, dir: String = launchersDir()) -> String {
         dir + "/\(tool.name) (AI Barrier).app"
     }
+    public static func takeoverLauncherPath(for tool: ToolSpec, dir: String = launchersDir()) -> String {
+        dir + "/\(tool.name).app"
+    }
+
+    public static let takeoverMarkerKey = "AIBarrierTakeover"
+    public static let takeoverOriginalPathKey = "AIBarrierOriginalAppPath"
+    public static let takeoverOriginalVersionKey = "AIBarrierOriginalBundleVersion"
 
     /// The wrapper's executable. A Dock launch carries no shell environment, so a non-default
     /// config path / state dir must be baked in here (mirrors the LaunchAgent).
@@ -94,9 +101,20 @@ public enum Installers {
     /// the wrapper copies the icon so the pinned tile looks the same before that.
     @discardableResult
     public static func installLauncher(tool: ToolSpec, barrier: String = selfPath(), dir: String = launchersDir(),
-                                       configPath: String? = nil, homeOverride: String? = nil) throws -> String {
+                                       configPath: String? = nil, homeOverride: String? = nil,
+                                       takeover: Bool = false) throws -> String {
         guard let app = tool.appPath else { throw BarrierError.message("\(tool.id) has no appPath; nothing to wrap") }
-        let bundle = launcherPath(for: tool, dir: dir)
+        let bundle = takeover ? takeoverLauncherPath(for: tool, dir: dir) : launcherPath(for: tool, dir: dir)
+        let originalInfo = appInfo(app)
+        let takeoverVersion: String?
+        if takeover {
+            guard let version = originalInfo?["CFBundleVersion"] as? String else {
+                throw BarrierError.message("cannot read CFBundleVersion from \(app)")
+            }
+            takeoverVersion = version
+        } else {
+            takeoverVersion = nil
+        }
         let macos = bundle + "/Contents/MacOS"
         let res = bundle + "/Contents/Resources"
         try FileManager.default.createDirectory(atPath: macos, withIntermediateDirectories: true)
@@ -105,35 +123,157 @@ public enum Installers {
         let script = launcherScript(tool: tool, barrier: barrier, configPath: configPath, homeOverride: homeOverride)
         try script.write(toFile: exe, atomically: true, encoding: .utf8)
         chmod(exe, 0o755)
-        var icon = ""
-        if let data = FileManager.default.contents(atPath: app + "/Contents/Info.plist"),
-           let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-           let iconFile = dict["CFBundleIconFile"] as? String {
+        var iconName: String?
+        if let iconFile = originalInfo?["CFBundleIconFile"] as? String {
             let name = iconFile.hasSuffix(".icns") ? iconFile : iconFile + ".icns"
             let src = app + "/Contents/Resources/" + name
             if Paths.exists(src) {
                 try? FileManager.default.removeItem(atPath: res + "/" + name)
                 try? FileManager.default.copyItem(atPath: src, toPath: res + "/" + name)
-                icon = "<key>CFBundleIconFile</key><string>\(name)</string>"
+                iconName = name
             }
         }
-        let plist = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0"><dict>
-        <key>CFBundleName</key><string>\(tool.name) (AI Barrier)</string>
-        <key>CFBundleDisplayName</key><string>\(tool.name) (AI Barrier)</string>
-        <key>CFBundleIdentifier</key><string>dev.ai-barrier.launcher.\(tool.id)</string>
-        <key>CFBundleExecutable</key><string>launch</string>
-        <key>CFBundlePackageType</key><string>APPL</string>
-        <key>CFBundleShortVersionString</key><string>0.1</string>
-        <key>LSMinimumSystemVersion</key><string>13.0</string>
-        \(icon)
-        </dict></plist>
-
-        """
-        try plist.write(toFile: bundle + "/Contents/Info.plist", atomically: true, encoding: .utf8)
+        let displayName = takeover ? tool.name : "\(tool.name) (AI Barrier)"
+        var info: [String: Any] = [
+            "CFBundleName": displayName,
+            "CFBundleDisplayName": displayName,
+            "CFBundleIdentifier": "dev.ai-barrier.launcher.\(tool.id)",
+            "CFBundleExecutable": "launch",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "0.1",
+            "LSMinimumSystemVersion": "13.0",
+        ]
+        if let iconName { info["CFBundleIconFile"] = iconName }
+        if let takeoverVersion {
+            info[takeoverMarkerKey] = true
+            info[takeoverOriginalPathKey] = app
+            info[takeoverOriginalVersionKey] = takeoverVersion
+            // Open With and URL launches are LaunchServices registrations too. Keeping only the
+            // display name would capture Spotlight/open -a but remove the original's document and
+            // URL roles from Finder. The ordinary "(AI Barrier)" Dock launcher intentionally does
+            // not copy these declarations, so it does not create duplicate Open With entries.
+            for key in ["CFBundleDocumentTypes", "CFBundleURLTypes", "UTExportedTypeDeclarations", "UTImportedTypeDeclarations"] {
+                if let value = originalInfo?[key] { info[key] = value }
+            }
+        }
+        let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        try plist.write(to: URL(fileURLWithPath: bundle + "/Contents/Info.plist"), options: .atomic)
         return bundle
+    }
+
+    /// Replace name-based LaunchServices resolution with an AI Barrier wrapper while leaving the
+    /// original bundle at `tool.appPath`, which is what the wrapper eventually launches.
+    @discardableResult
+    public static func installTakeover(tool: ToolSpec, barrier: String = selfPath(), dir: String = launchersDir(),
+                                       configPath: String? = nil, homeOverride: String? = nil,
+                                       runner: LaunchServices.Runner = LaunchServices.run) throws -> String {
+        guard let original = tool.appPath, Paths.isDirectory(original) else {
+            throw BarrierError.message("\(tool.name) has no app at \(tool.appPath ?? "?")")
+        }
+        let wrapper = takeoverLauncherPath(for: tool, dir: dir)
+        guard Paths.realpath(wrapper) != Paths.realpath(original) else {
+            throw BarrierError.message("refusing takeover: wrapper path would overwrite the original app at \(original)")
+        }
+        if Paths.exists(wrapper), !isTakeover(tool: tool, dir: dir) {
+            throw BarrierError.message("refusing to overwrite unrelated app at \(wrapper)")
+        }
+        _ = try installLauncher(tool: tool, barrier: barrier, dir: dir, configPath: configPath,
+                                homeOverride: homeOverride, takeover: true)
+        do {
+            try LaunchServices.require(["-u", original], runner: runner)
+            try LaunchServices.require(["-f", wrapper], runner: runner)
+        } catch {
+            _ = runner(["-f", original])
+            try? FileManager.default.removeItem(atPath: wrapper)
+            throw error
+        }
+        return wrapper
+    }
+
+    /// Undo a takeover. The wrapper remains installed and is re-registered if restoring the
+    /// original fails, so a transient LaunchServices error never leaves the display name dead.
+    @discardableResult
+    public static func restoreTakeover(tool: ToolSpec, dir: String = launchersDir(),
+                                       runner: LaunchServices.Runner = LaunchServices.run) throws -> Bool {
+        guard let original = tool.appPath else { throw BarrierError.message("\(tool.id) has no appPath") }
+        let wrapper = takeoverLauncherPath(for: tool, dir: dir)
+        guard Paths.exists(wrapper) else { return false }
+        guard isTakeover(tool: tool, dir: dir) else { throw BarrierError.message("refusing to remove unrelated app at \(wrapper)") }
+        try LaunchServices.require(["-u", wrapper], runner: runner)
+        let backup = dir + "/.\(tool.id)-ai-barrier-restore-\(UUID().uuidString).app"
+        do {
+            // Remove the same-name path before registering the original. Deleting it afterwards
+            // can race LaunchServices' filesystem observation and invalidate the new name lookup.
+            try FileManager.default.moveItem(atPath: wrapper, toPath: backup)
+            try LaunchServices.require(["-f", original], runner: runner)
+        } catch {
+            if Paths.exists(backup) { try? FileManager.default.moveItem(atPath: backup, toPath: wrapper) }
+            _ = runner(["-f", wrapper])
+            throw error
+        }
+        try FileManager.default.removeItem(atPath: backup)
+        return true
+    }
+
+    public static func isTakeover(tool: ToolSpec, dir: String = launchersDir()) -> Bool {
+        let wrapper = takeoverLauncherPath(for: tool, dir: dir)
+        guard let info = appInfo(wrapper), info[takeoverMarkerKey] as? Bool == true,
+              let original = info[takeoverOriginalPathKey] as? String,
+              let expected = tool.appPath else { return false }
+        return Paths.realpath(original) == Paths.realpath(expected)
+    }
+
+    public static func appBundleVersion(_ app: String) -> String? {
+        appInfo(app)?["CFBundleVersion"] as? String
+    }
+
+    public struct TakeoverRepair: Equatable {
+        public var toolId: String
+        public var name: String
+        public var oldVersion: String
+        public var newVersion: String
+
+        public init(toolId: String, name: String, oldVersion: String, newVersion: String) {
+            self.toolId = toolId
+            self.name = name
+            self.oldVersion = oldVersion
+            self.newVersion = newVersion
+        }
+    }
+
+    /// Reassert installed takeovers after the original app bundle changes version. App updaters
+    /// and later LaunchServices discovery can make the original a candidate again; the recorded
+    /// version makes this repair event-driven without churning the registration database per tick.
+    public static func reconcileTakeovers(config: Config, dir: String = launchersDir(),
+                                          runner: LaunchServices.Runner = LaunchServices.run) throws -> [TakeoverRepair] {
+        var repairs: [TakeoverRepair] = []
+        for tool in config.tools where tool.appPath != nil && isTakeover(tool: tool, dir: dir) {
+            let wrapper = takeoverLauncherPath(for: tool, dir: dir)
+            guard let original = tool.appPath,
+                  let current = appBundleVersion(original),
+                  var info = appInfo(wrapper),
+                  let recorded = info[takeoverOriginalVersionKey] as? String,
+                  current != recorded else { continue }
+            do {
+                try LaunchServices.require(["-u", original], runner: runner)
+                try LaunchServices.require(["-f", wrapper], runner: runner)
+            } catch {
+                _ = runner(["-f", original])
+                throw error
+            }
+            // Persist only after the wrapper is registered. If this write fails, the next watcher
+            // tick safely repeats the idempotent repair rather than forgetting unfinished work.
+            info[takeoverOriginalVersionKey] = current
+            let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            try data.write(to: URL(fileURLWithPath: wrapper + "/Contents/Info.plist"), options: .atomic)
+            repairs.append(TakeoverRepair(toolId: tool.id, name: tool.name, oldVersion: recorded, newVersion: current))
+        }
+        return repairs
+    }
+
+    static func appInfo(_ app: String) -> [String: Any]? {
+        guard let data = FileManager.default.contents(atPath: app + "/Contents/Info.plist") else { return nil }
+        return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
     }
 
     public static func removeLauncher(tool: ToolSpec, dir: String = launchersDir()) throws -> Bool {

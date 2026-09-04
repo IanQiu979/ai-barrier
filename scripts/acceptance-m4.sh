@@ -1,0 +1,164 @@
+#!/bin/sh
+# M4 acceptance: exercise name-based LaunchServices takeover, kernel-denied app helpers, and undo.
+# The real /Applications/Cursor.app is copied clone-on-write and is never registered/unregistered,
+# launched, updated, or modified. The scratch copy is renamed and made headless before registration.
+set -eu
+
+ROOT=/private/tmp/ai-barrier-m4-acceptance-982b1a
+NAME='Cursor M4 Scratch 982b1a'
+TOOL=cursor-m4-scratch
+LSR=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+ORIGINALS="$HOME/Applications/AI Barrier M4 Acceptance 982b1a Originals"
+APP="$ORIGINALS/$NAME.app"
+CFG="$ROOT/config.json"
+STATE="$ROOT/state"
+BIN="$ROOT/bin/ai-barrier"
+WRAPPER="$HOME/Applications/$NAME.app"
+PROTECTED="$ROOT/protected"
+
+say() { printf '\n== %s ==\n' "$*"; }
+ok() { printf 'ok: %s\n' "$*"; }
+bad() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+stop_probes() {
+    pgrep -f "$APP/Contents/MacOS/Probe" 2>/dev/null | while read -r pid; do
+        kill "$pid" 2>/dev/null || true
+    done
+    i=0
+    while pgrep -f "$APP/Contents/MacOS/Probe" >/dev/null 2>&1 && test "$i" -lt 50; do
+        sleep 0.02
+        i=$((i + 1))
+    done
+}
+
+cleanup() {
+    stop_probes
+    "$LSR" -u "$WRAPPER" >/dev/null 2>&1 || true
+    "$LSR" -u "$APP" >/dev/null 2>&1 || true
+    if test -e "$WRAPPER"; then
+        case "$WRAPPER" in
+            */Applications/Cursor\ M4\ Scratch\ 982b1a.app) find "$WRAPPER" -depth -delete ;;
+        esac
+    fi
+    if test -e "$ORIGINALS"; then
+        case "$ORIGINALS" in
+            */Applications/AI\ Barrier\ M4\ Acceptance\ 982b1a\ Originals) find "$ORIGINALS" -depth -delete ;;
+        esac
+    fi
+    if test -e "$ROOT"; then
+        case "$ROOT" in
+            /private/tmp/ai-barrier-m4-acceptance-982b1a) find "$ROOT" -depth -delete ;;
+        esac
+    fi
+}
+trap cleanup EXIT HUP INT TERM
+
+test ! -e "$ROOT" || bad "scratch root already exists: $ROOT"
+test ! -e "$WRAPPER" || bad "refusing to overwrite existing app: $WRAPPER"
+test ! -e "$ORIGINALS" || bad "scratch originals directory already exists: $ORIGINALS"
+test -d /Applications/Cursor.app || bad "Cursor is not installed at /Applications/Cursor.app"
+mkdir -p "$ORIGINALS" "$ROOT/bin" "$STATE" "$PROTECTED"
+printf '%s\n' 'M4-SECRET' > "$PROTECTED/secret.txt"
+
+say 'Build and prepare the headless scratch Cursor copy'
+swift build -c release
+cp .build/release/ai-barrier "$BIN"
+cp -cR /Applications/Cursor.app "$APP"
+available_kb=$(df -k . | awk 'NR == 2 { print $4 }')
+test "$available_kb" -ge 15728640 || bad "disk floor crossed: ${available_kb}KB available"
+clang scripts/fixtures/m4-probe.c -o "$APP/Contents/MacOS/ProbeMain"
+for helper in ProbeHelper ProbePlugin ProbeRenderer; do cp "$APP/Contents/MacOS/ProbeMain" "$APP/Contents/MacOS/$helper"; done
+/usr/libexec/PlistBuddy -c "Set :CFBundleName $NAME" "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $NAME" "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier dev.ai-barrier.m4.acceptance.original' "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Set :CFBundleExecutable ProbeMain' "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c 'Delete :LSBackgroundOnly' "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c 'Add :LSBackgroundOnly bool true' "$APP/Contents/Info.plist"
+"$LSR" -f "$APP"
+ok "scratch copy registered as $NAME; real Cursor registration was not changed"
+
+plutil -create xml1 "$CFG"
+plutil -insert protectedFolder -string "$PROTECTED" "$CFG"
+plutil -insert watcher -json '{"notify":false,"blockAction":"lock"}' "$CFG"
+plutil -insert tools -json '[]' "$CFG"
+plutil -insert tools.0 -json '{}' "$CFG"
+plutil -insert tools.0.id -string "$TOOL" "$CFG"
+plutil -insert tools.0.name -string "$NAME" "$CFG"
+plutil -insert tools.0.mode -string block "$CFG"
+plutil -insert tools.0.bundleIds -json '["dev.ai-barrier.m4.acceptance.original"]' "$CFG"
+plutil -insert tools.0.appPath -string "$APP" "$CFG"
+plutil -insert tools.0.executables -json '["ProbeMain","ProbeHelper","ProbePlugin","ProbeRenderer"]' "$CFG"
+plutil -insert tools.0.pathPatterns -json "[\"/$NAME.app/\"]" "$CFG"
+plutil -insert tools.0.launchArgs -json '[]' "$CFG"
+plutil -insert tools.0.shims -json '[]' "$CFG"
+plutil -convert json "$CFG"
+
+say 'Prove the scratch original is name-resolvable before takeover'
+open -g -a "$NAME"
+i=0
+while test ! -e "$ROOT/verdict-ProbeMain" && test "$i" -lt 200; do sleep 0.02; i=$((i + 1)); done
+rg -q '^READ M4-SECRET' "$ROOT/verdict-ProbeMain" || bad 'baseline name launch did not reach the unsandboxed scratch original'
+ok 'scratch original is name-resolvable from the user application domain'
+stop_probes
+find "$ROOT" -maxdepth 1 -type f -name 'verdict-*' -delete
+
+say 'Install takeover and launch by display name'
+AI_BARRIER_HOME="$STATE" "$BIN" launcher install --takeover "$TOOL" --config "$CFG"
+"$LSR" -dump | rg -F "$WRAPPER" >/dev/null || bad "wrapper is not registered"
+for key in CFBundleDocumentTypes CFBundleURLTypes; do
+    plutil -extract "$key" xml1 -o "$ROOT/original-$key.plist" "$APP/Contents/Info.plist"
+    plutil -extract "$key" xml1 -o "$ROOT/wrapper-$key.plist" "$WRAPPER/Contents/Info.plist"
+    cmp -s "$ROOT/original-$key.plist" "$ROOT/wrapper-$key.plist" || bad "takeover did not preserve $key"
+done
+ok 'takeover preserved the original document and URL associations used by Open With'
+open -g -a "$NAME"
+i=0
+while test ! -e "$ROOT/verdict-ProbeRenderer" && test "$i" -lt 200; do sleep 0.02; i=$((i + 1)); done
+test -e "$ROOT/verdict-ProbeRenderer" || bad "name launch did not start the takeover wrapper"
+for process in ProbeMain ProbeHelper ProbePlugin ProbeRenderer; do
+    rg -q '^DENIED errno=' "$ROOT/verdict-$process" || bad "$process read the protected file through takeover"
+done
+
+i=0
+while test "$i" -lt 100; do
+    STATUS=$(AI_BARRIER_HOME="$STATE" "$BIN" status --config "$CFG")
+    echo "$STATUS" | rg -q 'ProbeRenderer: denied by kernel \(sandboxed\)' && break
+    sleep 0.02
+    i=$((i + 1))
+done
+printf '%s\n' "$STATUS"
+for process in ProbeMain ProbeHelper ProbePlugin ProbeRenderer; do
+    echo "$STATUS" | rg -q "$process: denied by kernel \(sandboxed\)" || bad "status did not show sandbox denial for $process"
+done
+ok 'open -a name path entered the barrier; main and every helper were kernel-denied'
+stop_probes
+
+say 'Undo takeover and prove the original registration is active'
+find "$ROOT" -maxdepth 1 -type f -name 'verdict-*' -delete
+AI_BARRIER_HOME="$STATE" "$BIN" launcher restore "$TOOL" --config "$CFG"
+test ! -e "$WRAPPER" || bad "restore left the takeover wrapper installed"
+"$LSR" -dump | rg -F "$APP" >/dev/null || bad "restore did not register the scratch original"
+open -g -a "$NAME"
+i=0
+while test ! -e "$ROOT/verdict-ProbeMain" && test "$i" -lt 200; do sleep 0.02; i=$((i + 1)); done
+rg -q '^READ M4-SECRET' "$ROOT/verdict-ProbeMain" || bad "restored original did not launch unsandboxed by name"
+ok 'restore removed the wrapper and immediate name launch reached the original scratch bundle'
+stop_probes
+
+say 'Clean every scratch registration, process, and app copy'
+cleanup
+trap - EXIT HUP INT TERM
+test ! -e "$ROOT" || bad 'scratch root remains after cleanup'
+test ! -e "$APP" || bad 'scratch original remains after cleanup'
+test ! -e "$WRAPPER" || bad 'takeover wrapper remains after cleanup'
+"$LSR" -dump | rg -F "$APP" >/dev/null && bad 'scratch original remains registered'
+"$LSR" -dump | rg -F "$WRAPPER" >/dev/null && bad 'takeover wrapper remains registered'
+pgrep -f "$APP/Contents/MacOS/Probe" >/dev/null 2>&1 && bad 'scratch helper processes remain'
+ok 'no scratch registration, helper process, wrapper, or Cursor copy remains'
+
+say 'Real Cursor safety check'
+open -Ra Cursor
+"$LSR" -dump | rg -q '^path: +/Applications/Cursor\.app' || bad 'real Cursor registration missing'
+version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Cursor.app/Contents/Info.plist)
+ok "real /Applications/Cursor.app remains registered and untouched at version $version"
+df -h .

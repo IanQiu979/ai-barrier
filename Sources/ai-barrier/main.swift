@@ -165,7 +165,11 @@ func cmdStatus(_ o: Options) {
         let asAgent = agentHits.filter { $0.tool.id == t.id }
         var line = "  \(t.id.padding(toLength: 12, withPad: " ", startingAt: 0)) \(t.name.padding(toLength: 16, withPad: " ", startingAt: 0)) mode=\(t.mode.rawValue.padding(toLength: 5, withPad: " ", startingAt: 0)) installed=\(t.isInstalled ? "yes" : "no ")"
         if t.mode == .block, let a = t.blockAction { line += " action=\(a.rawValue)" }
-        if let app = t.appPath, Paths.exists(Installers.launcherPath(for: ToolSpec(id: t.id, name: t.name, mode: t.mode, appPath: app))) { line += " launcher=yes" }
+        if let app = t.appPath {
+            let launcherTool = ToolSpec(id: t.id, name: t.name, mode: t.mode, appPath: app)
+            if Installers.isTakeover(tool: launcherTool) { line += " launcher=takeover" }
+            else if Paths.exists(Installers.launcherPath(for: launcherTool)) { line += " launcher=yes" }
+        }
         print(line)
         if !asAgent.isEmpty {
             let names = Set(asAgent.map { $0.process.basename }).sorted().joined(separator: ", ")
@@ -346,6 +350,17 @@ func cmdWatch(_ o: Options) {
     }
     let w = Watcher(config: cfg, sink: sink, ignoredPids: ignore)
     w.oneShot = o.flags.contains("once")
+    let takeoverHome: String? = {
+        if !system { return Paths.home }
+        let ownerUid = FolderLock.state()?.originalUid ?? Paths.owner(of: cfg.folder)?.uid
+        return ownerUid.flatMap { Account.lookup(uid: uid_t($0))?.home }
+    }()
+    if let home = takeoverHome {
+        let launcherDir = Installers.launchersDir(home: home)
+        w.takeoverReconciler = { try Installers.reconcileTakeovers(config: cfg, dir: launcherDir) }
+    } else {
+        sink.emit(Event(kind: "error", detail: "cannot determine the captain's home; GUI takeover update repair is disabled until the watcher restarts with the protected folder owned by the captain"))
+    }
     if let au = cfg.agentUser {
         if let a = AgentUser.lookup(au.name) { w.agentUid = Int(a.uid) }
         else { sink.emit(Event(kind: "error", detail: "agent user \(au.name) does not exist; tools that should run as it will be seen as offenders")) }
@@ -476,7 +491,9 @@ func cmdLauncher(_ o: Options) {
     let cfg = loadConfig(o)
     let sub = o.positional.dropFirst().first ?? ""
     let ids = Array(o.positional.dropFirst(2))
-    let tools = ids.isEmpty ? cfg.tools.filter { $0.appPath != nil && $0.isInstalled } : ids.map { id in cfg.tool(id: id) ?? { fail("unknown tool \(id)") }() }
+    let tools = ids.isEmpty
+        ? cfg.tools.filter { $0.appPath != nil && ($0.isInstalled || Installers.isTakeover(tool: $0)) }
+        : ids.map { id in cfg.tool(id: id) ?? { fail("unknown tool \(id)") }() }
     switch sub {
     case "install":
         warnIfEphemeralBinary()
@@ -487,19 +504,40 @@ func cmdLauncher(_ o: Options) {
         let configPath = (o.configPath ?? env["AI_BARRIER_CONFIG"].map { Paths.expand($0) }).flatMap { $0 == stockConfig ? nil : $0 }
         let home = env["AI_BARRIER_HOME"]
         for t in tools where t.appPath != nil {
-            do { let b = try Installers.installLauncher(tool: t, configPath: configPath, homeOverride: home); made.append(b); print("wrote \(b)") } catch { fail("\(error)") }
+            do {
+                let b = o.flags.contains("takeover")
+                    ? try Installers.installTakeover(tool: t, configPath: configPath, homeOverride: home)
+                    : try Installers.installLauncher(tool: t, configPath: configPath, homeOverride: home)
+                made.append(b)
+                print("wrote \(b)")
+                if o.flags.contains("takeover") { print("takeover \(t.name): original unregistered; wrapper registered") }
+            } catch { fail("\(error)") }
         }
         if made.isEmpty { print("nothing to wrap: no configured tool with an appPath is installed") ; return }
-        print("""
+        if o.flags.contains("takeover") {
+            print("""
+
+            Spotlight, `open -a <name>`, and Open With now resolve these names through AI Barrier.
+            Undo with `ai-barrier launcher restore [tool-id...]`.
+            """)
+        } else { print("""
 
         Pin them: open ~/Applications in Finder and drag each "(AI Barrier)" app onto the Dock, then remove the
         original app's Dock icon so the barrier'd one is the habit. Opening one starts the app inside the barrier;
         if the plain app is already running it refuses (banner) instead of silently handing off to it.
-        """)
+        """) }
     case "remove":
         for t in tools { do { print((try Installers.removeLauncher(tool: t)) ? "removed \(Installers.launcherPath(for: t))" : "no launcher for \(t.id)") } catch { fail("\(error)") } }
+    case "restore":
+        for t in tools {
+            do {
+                print((try Installers.restoreTakeover(tool: t))
+                      ? "restored \(t.name): wrapper removed; original registered at \(t.appPath ?? "?")"
+                      : "no takeover for \(t.id)")
+            } catch { fail("\(error)") }
+        }
     default:
-        fail("usage: ai-barrier launcher install|remove [tool-id...]")
+        fail("usage: ai-barrier launcher install [--takeover] [tool-id...] | remove [tool-id...] | restore [tool-id...]")
     }
 }
 
@@ -1183,7 +1221,9 @@ func usage(exitCode: Int32 = 2) -> Never {
       run [--tool <id>] -- <cmd> ...   run a CLI tool (e.g. claude) inside the barrier
       launch <tool-id> [args]          start a GUI tool (cursor, chatgpt, claude-code) inside the barrier
       shim install|remove|path         PATH shims so `claude`/`cursor`/`codex`/`qwen`/… always enter the barrier
-      launcher install|remove [id..]   ~/Applications wrappers to pin in the Dock; opening one enters the barrier
+      launcher install [--takeover] [id..]
+                                       ~/Applications wrappers; takeover also captures Spotlight/open/Open With
+      launcher remove|restore [id..]   remove Dock wrappers, or undo takeover and restore original registration
       watch [--once] [--action lock|kill] [--ignore-pid N] [--no-notify]
                                        fallback: detect tools started outside the barrier and react
       autostart install|start|stop|remove|status

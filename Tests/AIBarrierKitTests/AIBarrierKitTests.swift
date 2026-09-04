@@ -59,7 +59,7 @@ final class ConfigTests: XCTestCase {
         let data = try cfg.encoded()
         let back = try Config.decode(data)
         XCTAssertEqual(cfg, back)
-        XCTAssertEqual(back.tools.map { $0.id }, ["claude-code", "cursor", "chatgpt", "codex", "opencode", "qwen", "kimi", "pi", "gemini"])
+        XCTAssertEqual(back.tools.map { $0.id }, ["claude-code", "cursor", "chatgpt", "codex", "opencode", "qwen", "kimi", "pi", "gemini", "github-copilot", "windsurf", "zed", "vscode-copilot", "warp-agent"])
         XCTAssertTrue(back.tools.allSatisfy { $0.blockAction == nil }, "no per-tool override by default")
     }
 
@@ -75,7 +75,7 @@ final class ConfigTests: XCTestCase {
     }
 
     func testElectronAppsLaunchWithoutTheirOwnSandbox() {
-        for id in ["claude-code", "cursor", "chatgpt"] {
+        for id in ["claude-code", "cursor", "chatgpt", "windsurf"] {
             XCTAssertEqual(Config.makeDefault(folder: "/tmp/p").tool(id: id)?.launchArgs, ["--no-sandbox"], id)
         }
     }
@@ -258,6 +258,29 @@ final class MatcherTests: XCTestCase {
         XCTAssertNil(ToolMatcher.match(ProcessRecord(pid: 6, ppid: 0, uid: 501, name: "node", path: node, args: [node, "qwen"]), tools: tools))
     }
 
+    func testMatchesM4CatalogEntries() {
+        let node = "/opt/homebrew/bin/node"
+        let cases: [(ProcessRecord, String)] = [
+            (ProcessRecord(pid: 10, ppid: 0, uid: 501, name: "node", path: node,
+                           args: [node, "/Users/me/.npm-global/lib/node_modules/@github/copilot/index.js"]), "github-copilot"),
+            (rec("/Applications/Windsurf.app/Contents/Frameworks/Windsurf Helper (Plugin).app/Contents/MacOS/Windsurf Helper (Plugin)"), "windsurf"),
+            (rec("/Applications/Zed.app/Contents/MacOS/zed"), "zed"),
+            (rec("/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)"), "vscode-copilot"),
+            (rec("/opt/homebrew/bin/oz"), "warp-agent"),
+        ]
+        for (process, expected) in cases {
+            XCTAssertEqual(ToolMatcher.match(process, tools: tools)?.id, expected, process.path)
+        }
+    }
+
+    func testM4CatalogStillNeverMatchesNonInterpreterArgv() {
+        let vim = ProcessRecord(pid: 20, ppid: 0, uid: 501, name: "vim", path: "/usr/bin/vim",
+                                args: ["vim", "/Users/me/.npm-global/lib/node_modules/@github/copilot/index.js"])
+        XCTAssertNil(ToolMatcher.match(vim, tools: tools))
+        XCTAssertNil(ToolMatcher.match(rec("/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Renderer).app/Contents/MacOS/Code Helper (Renderer)"), tools: tools),
+                     "only VS Code's plugin/extension host contains the in-process Copilot agent")
+    }
+
     func testIgnoresUnrelatedAndOffTools() {
         XCTAssertNil(ToolMatcher.match(rec("/usr/bin/vim"), tools: tools))
         XCTAssertNil(ToolMatcher.match(rec("/System/Library/CursorUIViewService.xpc/Contents/MacOS/CursorUIViewService"), tools: tools))
@@ -376,6 +399,33 @@ final class FolderLockTests: XCTestCase {
 }
 
 final class InstallerTests: XCTestCase {
+    private func makeFakeApp(_ path: String, version: String = "1") throws {
+        try FileManager.default.createDirectory(atPath: path + "/Contents/Resources", withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "test.fake.original",
+            "CFBundleName": "Fake",
+            "CFBundleVersion": version,
+            "CFBundleIconFile": "Fake.icns",
+            "CFBundleDocumentTypes": [[
+                "CFBundleTypeName": "Plain text",
+                "CFBundleTypeExtensions": ["txt"],
+                "CFBundleTypeRole": "Editor",
+            ]],
+            "CFBundleURLTypes": [[
+                "CFBundleURLName": "Fake",
+                "CFBundleURLSchemes": ["fake"],
+            ]],
+        ]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: URL(fileURLWithPath: path + "/Contents/Info.plist"))
+        try "icns".write(toFile: path + "/Contents/Resources/Fake.icns", atomically: true, encoding: .utf8)
+    }
+
+    private func plist(_ path: String) throws -> [String: Any] {
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        return try PropertyListSerialization.propertyList(from: data, format: nil) as! [String: Any]
+    }
+
     func testShimScriptShape() {
         let t = Config.defaultTools()[0]
         let s = Installers.shimScript(tool: t, command: "claude", barrier: "/opt/ai-barrier")
@@ -387,7 +437,7 @@ final class InstallerTests: XCTestCase {
         let cfg = Config.makeDefault(folder: "/tmp/p")
         let r = Installers.shimTargets(config: cfg, installed: { ["claude-code", "cursor"].contains($0.id) })
         XCTAssertEqual(r.make.map { $0.1 }, ["claude", "cursor", "cursor-agent"])
-        XCTAssertEqual(r.skipped, ["codex", "opencode", "qwen", "kimi", "pi", "gemini"])
+        XCTAssertEqual(r.skipped, ["codex", "opencode", "qwen", "kimi", "pi", "gemini", "github-copilot", "windsurf", "zed", "warp-agent"])
     }
 
     func testEphemeralBinaryDetection() {
@@ -408,9 +458,9 @@ final class InstallerTests: XCTestCase {
         let exe = try String(contentsOfFile: bundle + "/Contents/MacOS/launch")
         XCTAssertTrue(exe.contains("exec '/opt/ai-barrier' launch fake"), exe)
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: bundle + "/Contents/MacOS/launch"))
-        let plist = try String(contentsOfFile: bundle + "/Contents/Info.plist")
-        XCTAssertTrue(plist.contains("<key>CFBundleIdentifier</key><string>dev.ai-barrier.launcher.fake</string>"))
-        XCTAssertTrue(plist.contains("<key>CFBundleIconFile</key><string>Fake.icns</string>"))
+        let info = try plist(bundle + "/Contents/Info.plist")
+        XCTAssertEqual(info["CFBundleIdentifier"] as? String, "dev.ai-barrier.launcher.fake")
+        XCTAssertEqual(info["CFBundleIconFile"] as? String, "Fake.icns")
         XCTAssertTrue(Paths.exists(bundle + "/Contents/Resources/Fake.icns"), "the real app's icon is copied so the Dock tile looks the same")
         XCTAssertTrue(try Installers.removeLauncher(tool: tool, dir: dir))
         XCTAssertFalse(try Installers.removeLauncher(tool: tool, dir: dir))
@@ -423,6 +473,153 @@ final class InstallerTests: XCTestCase {
         let custom = Installers.launcherScript(tool: tool, barrier: "/opt/ai barrier", configPath: "/tmp/it's/cfg.json", homeOverride: "/tmp/home")
         XCTAssertTrue(custom.contains("export AI_BARRIER_HOME='/tmp/home'"))
         XCTAssertTrue(custom.contains("exec '/opt/ai barrier' launch cursor --config '/tmp/it'\\''s/cfg.json'"), custom)
+    }
+
+    func testTakeoverInstallAndRestoreRoundTrip() throws {
+        let dir = NSTemporaryDirectory() + "aib-takeover-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original, version: "17")
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        var calls: [[String]] = []
+        let wrapper = dir + "/Fake.app"
+        var wrapperExistedWhenOriginalWasRegistered = false
+        let runner: LaunchServices.Runner = { args in
+            calls.append(args)
+            if args == ["-f", original] { wrapperExistedWhenOriginalWasRegistered = Paths.exists(wrapper) }
+            return .init(status: 0, output: "")
+        }
+
+        XCTAssertEqual(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, runner: runner), wrapper)
+        XCTAssertEqual(wrapper, dir + "/Fake.app")
+        XCTAssertEqual(calls, [["-u", original], ["-f", wrapper]])
+        let info = try plist(wrapper + "/Contents/Info.plist")
+        XCTAssertEqual(info["CFBundleName"] as? String, "Fake")
+        XCTAssertEqual(info["CFBundleDisplayName"] as? String, "Fake")
+        XCTAssertEqual(info[Installers.takeoverMarkerKey] as? Bool, true)
+        XCTAssertEqual(info[Installers.takeoverOriginalPathKey] as? String, original)
+        XCTAssertEqual(info[Installers.takeoverOriginalVersionKey] as? String, "17")
+        XCTAssertEqual((info["CFBundleDocumentTypes"] as? [[String: Any]])?.first?["CFBundleTypeExtensions"] as? [String], ["txt"])
+        XCTAssertEqual((info["CFBundleURLTypes"] as? [[String: Any]])?.first?["CFBundleURLSchemes"] as? [String], ["fake"])
+        XCTAssertTrue(try String(contentsOfFile: wrapper + "/Contents/MacOS/launch").contains("launch fake"))
+
+        XCTAssertTrue(try Installers.restoreTakeover(tool: tool, dir: dir, runner: runner))
+        XCTAssertEqual(Array(calls.suffix(2)), [["-u", wrapper], ["-f", original]])
+        XCTAssertFalse(wrapperExistedWhenOriginalWasRegistered, "deleting the same-name wrapper after original registration invalidates name lookup")
+        XCTAssertFalse(Paths.exists(wrapper))
+        XCTAssertTrue(Paths.exists(original))
+        XCTAssertFalse(try Installers.restoreTakeover(tool: tool, dir: dir, runner: runner))
+    }
+
+    func testTakeoverInstallRollsBackWhenWrapperRegistrationFails() throws {
+        let dir = NSTemporaryDirectory() + "aib-takeover-fail-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        var calls: [[String]] = []
+        let wrapper = dir + "/Fake.app"
+        let runner: LaunchServices.Runner = { args in
+            calls.append(args)
+            return .init(status: args == ["-f", wrapper] ? 9 : 0, output: args == ["-f", wrapper] ? "registration refused" : "")
+        }
+
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, runner: runner))
+        XCTAssertEqual(calls, [["-u", original], ["-f", wrapper], ["-f", original]])
+        XCTAssertFalse(Paths.exists(wrapper), "failed takeover must not strand an unregistered original behind a wrapper")
+        XCTAssertTrue(Paths.exists(original))
+    }
+
+    func testTakeoverRestoreRollsBackFileAndRegistrationWhenOriginalRegistrationFails() throws {
+        let dir = NSTemporaryDirectory() + "aib-restore-fail-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+                                                     runner: { _ in .init(status: 0, output: "") })
+        var calls: [[String]] = []
+        let runner: LaunchServices.Runner = { args in
+            calls.append(args)
+            return .init(status: args == ["-f", original] ? 7 : 0, output: "probe failure")
+        }
+        XCTAssertThrowsError(try Installers.restoreTakeover(tool: tool, dir: dir, runner: runner))
+        XCTAssertEqual(calls, [["-u", wrapper], ["-f", original], ["-f", wrapper]])
+        XCTAssertTrue(Paths.exists(wrapper))
+        XCTAssertTrue(Installers.isTakeover(tool: tool, dir: dir))
+    }
+
+    func testTakeoverRefusesToOverwriteAnUnrelatedSameNameApp() throws {
+        let dir = NSTemporaryDirectory() + "aib-takeover-collision-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        try makeFakeApp(dir + "/Fake.app")
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        var called = false
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, runner: { _ in
+            called = true
+            return .init(status: 0, output: "")
+        }))
+        XCTAssertFalse(called, "collision must be rejected before changing LaunchServices")
+    }
+
+    func testTakeoverWithUnreadableOriginalVersionLeavesNoPartialWrapper() throws {
+        let dir = NSTemporaryDirectory() + "aib-takeover-version-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        var info = try plist(original + "/Contents/Info.plist")
+        info.removeValue(forKey: "CFBundleVersion")
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: URL(fileURLWithPath: original + "/Contents/Info.plist"))
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        var called = false
+
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, runner: { _ in
+            called = true
+            return .init(status: 0, output: "")
+        }))
+        XCTAssertFalse(called)
+        XCTAssertFalse(Paths.exists(dir + "/Fake.app"))
+    }
+
+    func testDoctorTreatsTakeoverAsAnInstalledLauncher() throws {
+        let dir = NSTemporaryDirectory() + "aib-takeover-doctor-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        let cfg = Config(protectedFolder: "/tmp/protected", tools: [tool])
+        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+                                           runner: { _ in .init(status: 0, output: "") })
+        XCTAssertTrue(Doctor.launcherChecks(config: cfg, dir: dir).isEmpty)
+    }
+
+    func testReconcileTakeoverAfterOriginalBundleVersionChanges() throws {
+        let dir = NSTemporaryDirectory() + "aib-takeover-update-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original, version: "1")
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        let cfg = Config(protectedFolder: "/tmp/protected", tools: [tool])
+        var calls: [[String]] = []
+        let runner: LaunchServices.Runner = { args in
+            calls.append(args)
+            return .init(status: 0, output: "")
+        }
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, runner: runner)
+        calls.removeAll()
+
+        try makeFakeApp(original, version: "2")
+        let repairs = try Installers.reconcileTakeovers(config: cfg, dir: dir, runner: runner)
+        XCTAssertEqual(repairs, [.init(toolId: "fake", name: "Fake", oldVersion: "1", newVersion: "2")])
+        XCTAssertEqual(calls, [["-u", original], ["-f", wrapper]])
+        XCTAssertEqual(try plist(wrapper + "/Contents/Info.plist")[Installers.takeoverOriginalVersionKey] as? String, "2")
+
+        calls.removeAll()
+        XCTAssertTrue(try Installers.reconcileTakeovers(config: cfg, dir: dir, runner: runner).isEmpty)
+        XCTAssertTrue(calls.isEmpty, "unchanged versions must not churn LaunchServices")
     }
 
     func testParseLaunchctlPrint() {
@@ -474,5 +671,37 @@ final class InstallerTests: XCTestCase {
         XCTAssertTrue(try Installers.removeWatchAgent(dir: dir))
         XCTAssertFalse(Paths.exists(path))
         XCTAssertFalse(try Installers.removeWatchAgent(dir: dir), "second remove has nothing to do")
+    }
+}
+
+final class TakeoverWatcherTests: XCTestCase {
+    func testWatcherReportsTakeoverRepairAndKeepsRunningAfterRepairError() throws {
+        let home = NSTemporaryDirectory() + "aib-takeover-watch-home-\(getpid())"
+        let folder = NSTemporaryDirectory() + "aib-takeover-watch-folder-\(getpid())"
+        setenv("AI_BARRIER_HOME", home, 1)
+        defer {
+            unsetenv("AI_BARRIER_HOME")
+            try? FileManager.default.removeItem(atPath: home)
+            try? FileManager.default.removeItem(atPath: folder)
+        }
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let cfg = Config(protectedFolder: folder, tools: [])
+        let sink = EventSink(notify: false)
+        sink.quiet = true
+        var events: [Event] = []
+        sink.onEmit = { events.append($0) }
+        let watcher = Watcher(config: cfg, sink: sink)
+        watcher.snapshot = { _ in [] }
+        watcher.takeoverReconciler = {
+            [.init(toolId: "cursor", name: "Cursor", oldVersion: "1", newVersion: "2")]
+        }
+        watcher.tick()
+        XCTAssertEqual(events.first { $0.kind == "takeover-restored" }?.tool, "cursor")
+        XCTAssertTrue(events.first { $0.kind == "takeover-restored" }?.detail.contains("1 → 2") ?? false)
+
+        watcher.takeoverReconciler = { throw BarrierError.message("LaunchServices unavailable") }
+        watcher.tick()
+        XCTAssertTrue(events.contains { $0.kind == "error" && $0.detail.contains("takeover repair failed") })
+        XCTAssertEqual(watcher.ticks, 2, "repair failure must not stop normal enforcement ticks")
     }
 }

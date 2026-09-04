@@ -705,3 +705,137 @@ point while open).
 2. If the home exposure (§16.1) is unwanted: an `ai` user in its own primary group instead of
    `staff` closes the 750 home entirely; `grant` would then also add traverse entries to `~` and
    `~/Developer`. Not built; one flag and a `dseditgroup` away.
+
+## M4 (2026-09-05): every GUI launch path
+
+The two mechanism spikes were run before implementation. Both stayed inside the captain's hard
+boundary: LaunchServices registration was changed only for throwaway dummy bundles, and Cursor's
+updater was exercised only against APFS-cloned scratch copies of `Cursor.app`. The real
+`/Applications/Cursor.app` was never unregistered, launched, updated or modified.
+
+### 18.1 LaunchServices does prefer the wrapper after takeover, and undo restores the original
+
+Two bundles named `AI Barrier M4 Probe 982b1a.app` were created in a scratch directory. Each had a
+different bundle identifier and an `LSBackgroundOnly` Mach-O executable that wrote either `real`
+or `wrapper` to a marker and exited. This kept the probe headless. The exact registration and
+launch sequence was:
+
+```sh
+LSR=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+"$LSR" -f "$REAL"
+open -g -a 'AI Barrier M4 Probe 982b1a'
+
+"$LSR" -u "$REAL"
+"$LSR" -f "$WRAPPER"
+open -g -a 'AI Barrier M4 Probe 982b1a'
+
+"$LSR" -u "$WRAPPER"
+"$LSR" -f "$REAL"
+open -g -a 'AI Barrier M4 Probe 982b1a'
+```
+
+Real output (the marker names which bundle LaunchServices executed):
+
+```text
+CONTROL LAUNCHED: real
+TAKEOVER LAUNCHED: wrapper
+UNDO LAUNCHED: real
+POST-CLEANUP MATCHES:
+```
+
+Before the first launch, `lsregister -dump` showed the control at its exact scratch path with
+`name` and `displayName` both `AI Barrier M4 Probe 982b1a`; after final unregister, the dump had no
+matching path or identifier. **Answer: yes.** Explicitly unregistering the original and
+force-registering a distinct bundle under the original display name makes `open -a <name>` choose
+the wrapper. Reversing those operations restores the original. Spotlight and Open With use the
+same LaunchServices registration database; the headless `open -a` probe exercises that selection
+without taking focus.
+
+The shipping takeover wrapper also copies the original's `CFBundleDocumentTypes`,
+`CFBundleURLTypes`, and imported/exported UTI declarations. The display-name swap is sufficient
+for Spotlight and `open -a`, but those declarations are what keep the wrapper registered for the
+original's Open With document roles and URL launches. The ordinary suffixed Dock wrapper does not
+copy them, avoiding duplicate Open With entries when takeover is not requested.
+
+One fixture fact mattered: LaunchServices registered a shell-script app bundle but did not execute
+its script. Replacing the bundle executable with a tiny Mach-O made the control launch. Acceptance
+fixtures for LaunchServices therefore need a real Mach-O executable.
+
+### 18.2 Cursor's own updater did not re-register the replaced scratch bundle
+
+Cursor 3.18.25 ships Squirrel's real `ShipIt` executable at
+`Cursor.app/Contents/Frameworks/Squirrel.framework/Resources/ShipIt`. Two clone-on-write copies of
+the 847 MB app were made with `cp -cR`: an unregistered target and a same-signed update source.
+`ShipItState.plist` is JSON despite its suffix; it named only the scratch URLs and set
+`launchAfterInstallation` false. The probe then ran:
+
+```sh
+"$LSR" -u "$SCRATCH_TARGET"
+"$LSR" -u "$SCRATCH_UPDATE"
+"$LSR" -dump | rg -F "$SCRATCH_TARGET"       # no output
+"$SHIPIT" dev.ai-barrier.m4.shipit.probe "$STATE"
+"$LSR" -dump | rg -F "$SCRATCH_TARGET"       # no output
+```
+
+Real updater output, abbreviated only to the relevant operations:
+
+```text
+Detected this as an install request
+Beginning installation
+Moving bundle from .../target/Cursor.app/ to .../T/dev.ai-barrier.m4.shipit.probe.../Cursor.app
+Moving bundle from .../T/dev.ai-barrier.m4.shipit.probe.../Cursor.app to .../target/Cursor.app/
+Installation completed successfully
+AFTER SHIPIT (scratch target registration):
+TARGET VERSION: 3.18.25
+UPDATE SOURCE EXISTS: no
+```
+
+The exact scratch target path was absent from `lsregister -dump` both before and after the
+successful installation. **Answer: no, not on this measured Squirrel replacement path.** ShipIt
+does not itself register the replacement. M4 still records the installed bundle version and has
+the watcher reassert takeover when that version changes, because filesystem discovery or a future
+updater revision can add the real app back later.
+
+After both spikes, `open -Ra Cursor` succeeded and `lsregister -dump` still showed
+`/Applications/Cursor.app`, identifier `com.todesktop.230313mzl4w4u92`, version `3.18.25`. No
+scratch registration or updater directory remained, and free disk space stayed at 16 GiB.
+
+### 18.3 Name lookup only covers LaunchServices application domains
+
+The first undo acceptance fixture put its scratch original below `/private/tmp`. Restore correctly
+put that exact path back in `lsregister -dump`, but `open -a` could not resolve its display name.
+The location-vs-cache counterfactual was:
+
+```sh
+open -g "$APP"                       # restored /private/tmp bundle, by path
+open -g -a "$NAME"                  # immediately, after 2s, and after 5s
+"$LSR" -f "$APP"
+open -g -a "$NAME"                  # after forced re-registration
+"$LSR" -u "$APP"
+mv "$APP" "$HOME/Applications/$NAME.app"
+"$LSR" -f "$HOME/Applications/$NAME.app"
+open -g -a "$NAME"
+```
+
+Real output:
+
+```text
+ok: restored original launches by path
+Unable to find application named 'Cursor M4 Scratch 982b1a'
+ok: name lookup still fails from /private/tmp after 0s
+Unable to find application named 'Cursor M4 Scratch 982b1a'
+ok: name lookup still fails from /private/tmp after 2s
+Unable to find application named 'Cursor M4 Scratch 982b1a'
+ok: name lookup still fails from /private/tmp after 5s
+Unable to find application named 'Cursor M4 Scratch 982b1a'
+ok: name lookup still fails from /private/tmp after lsregister -f
+ok: same restored original becomes name-resolvable from ~/Applications
+```
+
+This is a location-domain constraint, not asynchronous cache lag and not an undo defect:
+`lsregister -dump` can contain an explicitly registered bundle outside the application domains
+without making it resolvable by `open -a <name>`. Name-based acceptance fixtures must live below
+an application domain such as `~/Applications`; merely force-registering a `/private/tmp` app is
+not sufficient. `scripts/acceptance-m4.sh` therefore keeps both its scratch original (in a
+dedicated subdirectory) and takeover wrapper in the user application domain, while all config,
+state, verdict, and protected-folder data remain under its exact `/private/tmp` scratch root.

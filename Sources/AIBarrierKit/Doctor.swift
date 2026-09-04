@@ -191,8 +191,12 @@ public enum Doctor {
         return out
     }
 
-    public static func launcherChecks(config: Config) -> [Check] {
-        let missing = config.tools.filter { $0.mode != .off && $0.appPath != nil && $0.isInstalled && !Paths.exists(Installers.launcherPath(for: $0)) }.map { $0.id }
+    public static func launcherChecks(config: Config, dir: String = Installers.launchersDir()) -> [Check] {
+        let missing = config.tools.filter {
+            $0.mode != .off && $0.appPath != nil && $0.isInstalled
+                && !Paths.exists(Installers.launcherPath(for: $0, dir: dir))
+                && !Installers.isTakeover(tool: $0, dir: dir)
+        }.map { $0.id }
         return missing.isEmpty ? [] : [Check(.info, "GUI tools without a Dock launcher", missing.joined(separator: ", ") + " — `ai-barrier launcher install`")]
     }
 

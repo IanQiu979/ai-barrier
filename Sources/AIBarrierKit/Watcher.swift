@@ -36,6 +36,9 @@ public final class Watcher {
     public var folderExists: (String) -> Bool = { Paths.isDirectory($0) }
     /// Open-handle evidence source; replaceable so tests can count fd enumerations.
     public var openPaths: (pid_t) -> (cwd: String, open: [String]) = { ProcessScanner.openPaths(pid: $0) }
+    /// M4: production injects version-based LaunchServices takeover reconciliation. It is a no-op
+    /// by default so unit users of Watcher never touch the live registration database.
+    public var takeoverReconciler: () throws -> [Installers.TakeoverRepair] = { [] }
 
     // Vault mode; overridable so tests can simulate a mounted vault without hdiutil.
     public var vaultIsMounted: (String) -> Bool = Vault.isMounted
@@ -46,6 +49,7 @@ public final class Watcher {
     private var fdPaths: [String: String] = [:]          // "name.tid:fd" -> path, from open lines
     private var lastAccess: [String: Date] = [:]         // cooldown per (tool, path, verb, denied)
     private var reportedSourceFailure = false
+    private var reportedTakeoverFailure = false
     private var unattributed = 0
 
     private var knownPids: Set<pid_t> = []
@@ -101,6 +105,20 @@ public final class Watcher {
     public func tick() -> TickResult {
         ticks += 1
         openPathsCache.removeAll(keepingCapacity: true)
+        do {
+            let repairs = try takeoverReconciler()
+            reportedTakeoverFailure = false
+            for repair in repairs {
+                sink.emit(Event(kind: "takeover-restored", tool: repair.toolId,
+                                detail: "re-registered \(repair.name) takeover after app update \(repair.oldVersion) → \(repair.newVersion)"))
+            }
+        } catch where !reportedTakeoverFailure {
+            reportedTakeoverFailure = true
+            sink.emit(Event(kind: "error", detail: "takeover repair failed: \(error)"))
+        } catch {
+            // Keep enforcing and avoid repeating the same error every poll. A later success clears
+            // the latch, so a new failure is still reported.
+        }
         var r = TickResult()
         let procs = snapshot(allUsers ? nil : Int(getuid()))
         r.hits = ToolMatcher.hits(in: procs, tools: config.tools, ignoring: ignoredPids)

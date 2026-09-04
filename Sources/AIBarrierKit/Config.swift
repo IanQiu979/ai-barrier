@@ -395,6 +395,39 @@ public struct Config: Codable, Equatable {
                      executables: ["gemini"],
                      pathPatterns: ["/@google/gemini-cli/"],
                      shims: ["gemini"]),
+            // GitHub's current CLI is available both as a native `copilot` executable and as the
+            // Node package @github/copilot. The package form is matched through scriptPath only.
+            ToolSpec(id: "github-copilot", name: "GitHub Copilot CLI", mode: .block,
+                     executables: ["copilot"],
+                     pathPatterns: ["/@github/copilot/"],
+                     shims: ["copilot"]),
+            // Windsurf is an Electron editor, so every helper lives below the app bundle and the
+            // barrier launch must suppress its nested Chromium sandbox like Cursor.
+            ToolSpec(id: "windsurf", name: "Windsurf", mode: .block,
+                     bundleIds: ["com.exafunction.windsurf", "com.exafunction.windsurfNext"],
+                     appPath: "/Applications/Windsurf.app",
+                     executables: ["Windsurf", "windsurf"],
+                     pathPatterns: ["/Windsurf.app/"],
+                     launchArgs: ["--no-sandbox"],
+                     shims: ["windsurf"]),
+            // Zed's native agent runs in Zed itself rather than a separately identifiable helper.
+            ToolSpec(id: "zed", name: "Zed", mode: .block,
+                     bundleIds: ["dev.zed.Zed"],
+                     appPath: "/Applications/Zed.app",
+                     executables: ["zed"],
+                     pathPatterns: ["/Zed.app/"],
+                     shims: ["zed"]),
+            // VS Code's Copilot agent host is a Code Helper (Plugin) utility process. Match its
+            // bundle path, not the generic helper basename (Cursor and other Electron apps use it
+            // too), and do not classify the whole editor as an agent.
+            ToolSpec(id: "vscode-copilot", name: "VS Code Copilot", mode: .block,
+                     pathPatterns: ["/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/"],
+                     shims: []),
+            // Warp's agent CLI is `oz` (`warp-cli` was its deprecated predecessor). Deliberately
+            // do not match Warp.app: that would classify every ordinary terminal as an agent.
+            ToolSpec(id: "warp-agent", name: "Warp Agent", mode: .block,
+                     executables: ["oz"],
+                     shims: ["oz"]),
         ]
     }
 
