@@ -147,11 +147,23 @@ public struct ToolSpec: Codable, Equatable {
         return app + "/Contents/MacOS/" + exe
     }
 
+    /// Where a bundle-path pattern is looked for when a tool has no other evidence of presence.
+    public static var applicationDomains: [String] { ["/Applications", Paths.home + "/Applications", "/System/Applications"] }
+
     /// Whether the real tool is present: its app bundle, or one of its commands on PATH. Our own
     /// shim dir is skipped so an installed shim never counts as the tool being installed.
-    public var isInstalled: Bool {
+    public var isInstalled: Bool { isInstalled(applicationDomains: ToolSpec.applicationDomains) }
+
+    /// A plugin host inside somebody else's editor (VS Code Copilot) has no `appPath` of its own —
+    /// giving it one would make `ToolMatcher` classify every renderer of that editor — and no
+    /// command on PATH. Its bundle-path pattern resolving inside an application domain is then the
+    /// only honest evidence that it is installed.
+    public func isInstalled(applicationDomains: [String]) -> Bool {
         if let app = appPath, FileManager.default.fileExists(atPath: app) { return true }
-        return (executables + shims).contains { Paths.which($0, skipping: [Paths.shimDir]) != nil }
+        if (executables + shims).contains(where: { Paths.which($0, skipping: [Paths.shimDir]) != nil }) { return true }
+        return pathPatterns.contains { pattern in
+            pattern.hasPrefix("/") && applicationDomains.contains { Paths.isDirectory($0 + pattern) }
+        }
     }
 }
 

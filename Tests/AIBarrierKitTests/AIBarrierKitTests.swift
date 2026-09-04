@@ -702,6 +702,23 @@ final class InstallerTests: XCTestCase {
 
     /// A bare `ai-barrier launcher restore` selects every installed GUI tool. On a Mac that never
     /// ran `--takeover` that must not put a single app through lsregister.
+    func testPluginHostToolIsInstalledWhenItsBundlePatternResolvesInAnApplicationDomain() throws {
+        let domain = NSTemporaryDirectory() + "aib-domain-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: domain) }
+        let host = "/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/"
+        let plugin = ToolSpec(id: "vscode-copilot", name: "VS Code Copilot", mode: .block, pathPatterns: [host])
+        let npm = ToolSpec(id: "qwen", name: "Qwen", mode: .block, pathPatterns: ["/@qwen-code/qwen-code/"])
+
+        XCTAssertFalse(plugin.isInstalled(applicationDomains: [domain]), "nothing is installed yet")
+        try FileManager.default.createDirectory(atPath: domain + host, withIntermediateDirectories: true)
+        XCTAssertTrue(plugin.isInstalled(applicationDomains: [domain]),
+                      "a plugin host with no appPath and no command on PATH is present when its bundle is")
+        XCTAssertFalse(npm.isInstalled(applicationDomains: [domain]),
+                       "a node package pattern must not be looked up as an app bundle")
+        XCTAssertNil(Config.defaultTools().first { $0.id == "vscode-copilot" }?.appPath,
+                     "presence must not be bought by claiming the whole editor")
+    }
+
     func testRestoreOnANeverTakenOverConfigMutatesNoRegistration() throws {
         let dir = NSTemporaryDirectory() + "aib-restore-untouched-\(getpid())"
         defer { try? FileManager.default.removeItem(atPath: dir) }
@@ -723,6 +740,69 @@ final class InstallerTests: XCTestCase {
         }
         XCTAssertTrue(calls.isEmpty, "without takeover evidence restore must never run lsregister against a real app")
         for tool in tools { XCTAssertTrue(Paths.isDirectory(tool.appPath!)) }
+    }
+
+    func testRestoreBatchKeepsGoingAfterAToolRefusesAndReportsEveryFailure() throws {
+        let dir = NSTemporaryDirectory() + "aib-restore-batch-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let state = dir + "/state"
+        // "Cursor" is the captain's own app parked at the wrapper path, so restoring it must refuse.
+        let blockedOriginal = dir + "/Original/Cursor.app"
+        try makeFakeApp(blockedOriginal)
+        try makeFakeApp(dir + "/Cursor.app")
+        let blocked = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: blockedOriginal)
+        var takenOver: [ToolSpec] = []
+        for name in ["Windsurf", "Zed"] {
+            let app = dir + "/Original/\(name).app"
+            try makeFakeApp(app)
+            let tool = ToolSpec(id: name.lowercased(), name: name, mode: .block, appPath: app)
+            _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: state,
+                                               runner: { _ in .init(status: 0, output: "") })
+            takenOver.append(tool)
+        }
+        var calls: [[String]] = []
+        let runner: LaunchServices.Runner = { args in
+            calls.append(args)
+            return .init(status: 0, output: "")
+        }
+
+        let result = Installers.restoreTakeovers(tools: [blocked] + takenOver, dir: dir, stateDir: state, runner: runner)
+
+        XCTAssertEqual(result.failures.map { $0.toolId }, ["cursor"])
+        XCTAssertTrue(result.failures[0].message.contains("refusing to remove unrelated app"), result.failures[0].message)
+        XCTAssertEqual(result.outcomes.map { $0.tool.id }, ["windsurf", "zed"],
+                       "a refusal on the first tool must not leave later tools taken over")
+        XCTAssertTrue(result.outcomes.allSatisfy { $0.outcome == .restored })
+        XCTAssertFalse(Paths.exists(dir + "/Windsurf.app"))
+        XCTAssertFalse(Paths.exists(dir + "/Zed.app"))
+        XCTAssertTrue(Paths.isDirectory(dir + "/Cursor.app"), "the captain's own app is left alone")
+        XCTAssertEqual(calls, [["-u", dir + "/Windsurf.app"], ["-f", dir + "/Original/Windsurf.app"],
+                               ["-u", dir + "/Zed.app"], ["-f", dir + "/Original/Zed.app"]])
+    }
+
+    func testRestoreBatchReportsALaunchServicesFailureWithoutStarvingLaterTools() throws {
+        let dir = NSTemporaryDirectory() + "aib-restore-batch-fail-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let state = dir + "/state"
+        var tools: [ToolSpec] = []
+        for name in ["Windsurf", "Zed"] {
+            let app = dir + "/Original/\(name).app"
+            try makeFakeApp(app)
+            let tool = ToolSpec(id: name.lowercased(), name: name, mode: .block, appPath: app)
+            _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: state,
+                                               runner: { _ in .init(status: 0, output: "") })
+            tools.append(tool)
+        }
+        let runner: LaunchServices.Runner = { args in
+            .init(status: args == ["-f", dir + "/Original/Windsurf.app"] ? 4 : 0, output: "registration refused")
+        }
+
+        let result = Installers.restoreTakeovers(tools: tools, dir: dir, stateDir: state, runner: runner)
+
+        XCTAssertEqual(result.failures.map { $0.toolId }, ["windsurf"])
+        XCTAssertEqual(result.outcomes.map { $0.tool.id }, ["zed"])
+        XCTAssertTrue(Installers.isTakeover(tool: tools[0], dir: dir), "the failed tool rolled back to its takeover")
+        XCTAssertFalse(Paths.exists(dir + "/Zed.app"), "the later tool was still restored")
     }
 
     func testRestoreIgnoresARecordThatNamesADifferentOriginal() throws {
@@ -808,8 +888,10 @@ final class InstallerTests: XCTestCase {
     }
 
     /// The wrapper's executable is a generated shell contract between LaunchServices and
-    /// `ai-barrier launch`: run it and assert what the barrier binary actually receives.
-    func testLauncherScriptForwardsDocumentArgumentsToTheBarrier() throws {
+    /// `ai-barrier launch`: run it and assert what the barrier binary actually receives. This covers
+    /// document launches only — a `scheme://` launch reaches an app as a GetURL Apple Event that a
+    /// shell wrapper never sees (docs/FINDINGS.md §18.1), so no URL is asserted here.
+    func testLauncherScriptForwardsDocumentPathsToTheBarrier() throws {
         let dir = NSTemporaryDirectory() + "aib-launcher-argv-\(getpid())"
         defer { try? FileManager.default.removeItem(atPath: dir) }
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -827,14 +909,14 @@ final class InstallerTests: XCTestCase {
         let document = dir + "/My Report.txt"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: script)
-        process.arguments = [document, "fake://open/x", "-not-a-flag"]
+        process.arguments = [document, "-not-a-flag"]
         try process.run()
         process.waitUntilExit()
 
         XCTAssertEqual(process.terminationStatus, 0)
         XCTAssertEqual(try String(contentsOfFile: recorded).split(separator: "\n").map(String.init),
-                       ["launch", "fake", "--config", "/tmp/cfg.json", "--", document, "fake://open/x", "-not-a-flag"],
-                       "Open With document paths and URLs must reach the launched app verbatim, after the -- boundary")
+                       ["launch", "fake", "--config", "/tmp/cfg.json", "--", document, "-not-a-flag"],
+                       "Open With document paths must reach the launched app verbatim, after the -- boundary")
     }
 
     func testParseLaunchctlPrint() {

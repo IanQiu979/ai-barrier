@@ -353,16 +353,13 @@ func cmdWatch(_ o: Options) {
     }
     let w = Watcher(config: cfg, sink: sink, ignoredPids: ignore)
     w.oneShot = o.flags.contains("once")
-    let takeoverHome: String? = {
-        if !system { return Paths.home }
-        let ownerUid = FolderLock.state()?.originalUid ?? Paths.owner(of: cfg.folder)?.uid
-        return ownerUid.flatMap { Account.lookup(uid: uid_t($0))?.home }
-    }()
-    if let home = takeoverHome {
-        let launcherDir = Installers.launchersDir(home: home)
-        w.takeoverReconciler = { Installers.reconcileTakeovers(config: cfg, dir: launcherDir) }
+    if system {
+        // Not a resolvable-home problem: see docs/FINDINGS.md §18.4. Nothing this daemon could do
+        // to the captain's registrations would take effect, so it says so instead of pretending.
+        sink.emit(Event(kind: "takeover-repair-unavailable", detail: Installers.systemModeReconcileLimitation))
     } else {
-        sink.emit(Event(kind: "error", detail: "cannot determine the captain's home; GUI takeover update repair is disabled until the watcher restarts with the protected folder owned by the captain"))
+        let launcherDir = Installers.launchersDir(home: Paths.home)
+        w.takeoverReconciler = { Installers.reconcileTakeovers(config: cfg, dir: launcherDir) }
     }
     if let au = cfg.agentUser {
         if let a = AgentUser.lookup(au.name) { w.agentUid = Int(a.uid) }
@@ -497,6 +494,18 @@ func cmdLauncher(_ o: Options) {
     let tools = ids.isEmpty
         ? cfg.tools.filter { $0.appPath != nil && ($0.isInstalled || Installers.isTakeover(tool: $0)) }
         : ids.map { id in cfg.tool(id: id) ?? { fail("unknown tool \(id)") }() }
+    // Every subcommand runs over every selected tool: one tool that refuses (an unrelated app
+    // sitting at the wrapper path) or fails must never leave the tools after it untouched and
+    // unreported, least of all in `restore`, which is the documented undo.
+    var failures: [String] = []
+    func record(_ tool: ToolSpec, _ error: Error) {
+        failures.append(tool.id)
+        FileHandle.standardError.write("ai-barrier: \(sub) \(tool.id) failed: \(error)\n".data(using: .utf8)!)
+    }
+    func finish() {
+        guard !failures.isEmpty else { return }
+        fail("\(sub) failed for \(failures.count) tool\(failures.count == 1 ? "" : "s"): \(failures.joined(separator: ", "))")
+    }
     switch sub {
     case "install":
         warnIfEphemeralBinary()
@@ -514,9 +523,13 @@ func cmdLauncher(_ o: Options) {
                 made.append(b)
                 print("wrote \(b)")
                 if o.flags.contains("takeover") { print("takeover \(t.name): original unregistered; wrapper registered") }
-            } catch { fail("\(error)") }
+            } catch { record(t, error) }
         }
-        if made.isEmpty { print("nothing to wrap: no configured tool with an appPath is installed") ; return }
+        if made.isEmpty {
+            print("nothing to wrap: no configured tool with an appPath is installed")
+            finish()
+            return
+        }
         if o.flags.contains("takeover") {
             print("""
 
@@ -529,21 +542,30 @@ func cmdLauncher(_ o: Options) {
         original app's Dock icon so the barrier'd one is the habit. Opening one starts the app inside the barrier;
         if the plain app is already running it refuses (banner) instead of silently handing off to it.
         """) }
+        finish()
     case "remove":
-        for t in tools { do { print((try Installers.removeLauncher(tool: t)) ? "removed \(Installers.launcherPath(for: t))" : "no launcher for \(t.id)") } catch { fail("\(error)") } }
-    case "restore":
         for t in tools {
-            do {
-                switch try Installers.restoreTakeover(tool: t) {
-                case .restored:
-                    print("restored \(t.name): wrapper removed; original registered at \(t.appPath ?? "?")")
-                case .recovered:
-                    print("takeover wrapper for \(t.id) was already gone; re-registered the original at \(t.appPath ?? "?") so the name resolves again")
-                case .none:
-                    print("no takeover for \(t.id); registration untouched")
-                }
-            } catch { fail("\(error)") }
+            do { print((try Installers.removeLauncher(tool: t)) ? "removed \(Installers.launcherPath(for: t))" : "no launcher for \(t.id)") }
+            catch { record(t, error) }
         }
+        finish()
+    case "restore":
+        let restored = Installers.restoreTakeovers(tools: tools)
+        for (t, outcome) in restored.outcomes {
+            switch outcome {
+            case .restored:
+                print("restored \(t.name): wrapper removed; original registered at \(t.appPath ?? "?")")
+            case .recovered:
+                print("takeover wrapper for \(t.id) was already gone; re-registered the original at \(t.appPath ?? "?") so the name resolves again")
+            case .none:
+                print("no takeover for \(t.id); registration untouched")
+            }
+        }
+        for f in restored.failures {
+            failures.append(f.toolId)
+            FileHandle.standardError.write("ai-barrier: restore \(f.toolId) failed: \(f.message)\n".data(using: .utf8)!)
+        }
+        finish()
     default:
         fail("usage: ai-barrier launcher install [--takeover] [tool-id...] | remove [tool-id...] | restore [tool-id...]")
     }

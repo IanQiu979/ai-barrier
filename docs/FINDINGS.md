@@ -757,6 +757,15 @@ for Spotlight and `open -a`, but those declarations are what keep the wrapper re
 original's Open With document roles and URL launches. The ordinary suffixed Dock wrapper does not
 copy them, avoiding duplicate Open With entries when takeover is not requested.
 
+Registration is where the URL story stops. A document launch (`open -a <name> <file>`, Open With)
+is delivered to a non-Apple-Event executable as argv, which is why the wrapper's `exec … -- "$@"`
+can hand the exact path on to the real app — `scripts/acceptance-m4.sh` proves that end to end by
+comparing the path the probe received against the path opened. A `scheme://` launch is not argv: it
+arrives as a GetURL Apple Event (`kInternetEventClass`/`kAEGetURL`), and a `/bin/sh` wrapper
+executable has no event loop to receive one. So takeover keeps the original's URL roles
+*registered* — which is what the milestone requires — and AI Barrier deliberately implements no URL
+forwarding. Do not read the wrapper's `"$@"` as URL coverage.
+
 One fixture fact mattered: LaunchServices registered a shell-script app bundle but did not execute
 its script. Replacing the bundle executable with a tiny Mach-O made the control launch. Acceptance
 fixtures for LaunchServices therefore need a real Mach-O executable.

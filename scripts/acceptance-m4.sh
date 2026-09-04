@@ -17,6 +17,20 @@ WRAPPER="$HOME/Applications/$NAME.app"
 PROTECTED="$ROOT/protected"
 
 say() { printf '\n== %s ==\n' "$*"; }
+# `lsregister -dump` is the only read-only view of who claims a scheme or a document type.
+# Each bundle record starts with `path: <bundle> (0x…)`; its claims follow inside that record.
+claims_of() {
+    "$LSR" -dump | awk -v want="$1" '
+        /^path:[[:space:]]/ { line = $0; sub(/^path:[[:space:]]*/, "", line); sub(/ \(0x[0-9a-f]+\)$/, "", line); cur = line }
+        cur == want && /^claimed (UTIs|schemes):/ { print }
+    '
+}
+scheme_owners() {
+    "$LSR" -dump | awk -v scheme="$1" '
+        /^path:[[:space:]]/ { line = $0; sub(/^path:[[:space:]]*/, "", line); sub(/ \(0x[0-9a-f]+\)$/, "", line); cur = line }
+        /^claimed schemes:/ && index($0, scheme) { print cur }
+    ' | sort -u
+}
 ok() { printf 'ok: %s\n' "$*"; }
 bad() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
@@ -74,8 +88,18 @@ for helper in ProbeHelper ProbePlugin ProbeRenderer; do cp "$APP/Contents/MacOS/
 /usr/libexec/PlistBuddy -c 'Set :CFBundleExecutable ProbeMain' "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Delete :LSBackgroundOnly' "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c 'Add :LSBackgroundOnly bool true' "$APP/Contents/Info.plist"
+# The clone must never compete with the real Cursor for cursor:// or for any UTI it exports.
+# Document types stay: preserving those through takeover is what this run has to prove.
+for key in CFBundleURLTypes UTExportedTypeDeclarations UTImportedTypeDeclarations; do
+    /usr/libexec/PlistBuddy -c "Delete :$key" "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Print :$key" "$APP/Contents/Info.plist" >/dev/null 2>&1 && bad "scratch clone still declares $key"
+done
+CURSOR_CLAIMS_BEFORE=$(claims_of /Applications/Cursor.app)
+test -n "$CURSOR_CLAIMS_BEFORE" || bad 'could not read the real Cursor claims baseline'
 "$LSR" -f "$APP"
-ok "scratch copy registered as $NAME; real Cursor registration was not changed"
+test "$(scheme_owners 'cursor:')" = /Applications/Cursor.app || bad 'a scratch bundle is competing for the cursor: scheme'
+claims_of "$APP" | grep -q '^claimed schemes:' && bad 'scratch clone claims a URL scheme'
+ok "scratch copy registered as $NAME; it claims no URL scheme and real Cursor still owns cursor:"
 
 plutil -create xml1 "$CFG"
 plutil -insert protectedFolder -string "$PROTECTED" "$CFG"
@@ -105,12 +129,15 @@ find "$ROOT" -maxdepth 1 -type f -name 'verdict-*' -delete
 say 'Install takeover and launch by display name'
 AI_BARRIER_HOME="$STATE" "$BIN" launcher install --takeover "$TOOL" --config "$CFG"
 "$LSR" -dump | grep -qF "$WRAPPER" || bad "wrapper is not registered"
-for key in CFBundleDocumentTypes CFBundleURLTypes; do
-    plutil -extract "$key" xml1 -o "$ROOT/original-$key.plist" "$APP/Contents/Info.plist"
-    plutil -extract "$key" xml1 -o "$ROOT/wrapper-$key.plist" "$WRAPPER/Contents/Info.plist"
-    cmp -s "$ROOT/original-$key.plist" "$ROOT/wrapper-$key.plist" || bad "takeover did not preserve $key"
+plutil -extract CFBundleDocumentTypes xml1 -o "$ROOT/original-doctypes.plist" "$APP/Contents/Info.plist"
+plutil -extract CFBundleDocumentTypes xml1 -o "$ROOT/wrapper-doctypes.plist" "$WRAPPER/Contents/Info.plist"
+cmp -s "$ROOT/original-doctypes.plist" "$ROOT/wrapper-doctypes.plist" || bad 'takeover did not preserve CFBundleDocumentTypes'
+for key in CFBundleURLTypes UTExportedTypeDeclarations UTImportedTypeDeclarations; do
+    /usr/libexec/PlistBuddy -c "Print :$key" "$WRAPPER/Contents/Info.plist" >/dev/null 2>&1 && bad "takeover wrapper declares $key"
 done
-ok 'takeover preserved the original document and URL associations used by Open With'
+test "$(scheme_owners 'cursor:')" = /Applications/Cursor.app || bad 'the takeover wrapper is competing for the cursor: scheme'
+claims_of "$WRAPPER" | grep -q '^claimed schemes:' && bad 'takeover wrapper claims a URL scheme'
+ok 'takeover preserved the original document associations used by Open With and claims no URL scheme'
 open -g -a "$NAME"
 i=0
 while test ! -e "$ROOT/verdict-ProbeRenderer" && test "$i" -lt 200; do sleep 0.02; i=$((i + 1)); done
@@ -175,6 +202,9 @@ ok 'no scratch registration, helper process, wrapper, or Cursor copy remains'
 say 'Real Cursor safety check'
 open -Rga Cursor
 "$LSR" -dump | grep -qE '^path: +/Applications/Cursor\.app' || bad 'real Cursor registration missing'
+test "$(claims_of /Applications/Cursor.app)" = "$CURSOR_CLAIMS_BEFORE" \
+    || bad 'the real Cursor claimed UTIs or schemes changed during this run'
+test "$(scheme_owners 'cursor:')" = /Applications/Cursor.app || bad 'real Cursor no longer owns the cursor: scheme'
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Cursor.app/Contents/Info.plist)
 ok "real /Applications/Cursor.app remains registered and untouched at version $version"
 df -h .

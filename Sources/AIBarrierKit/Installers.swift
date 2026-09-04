@@ -86,9 +86,11 @@ public enum Installers {
     /// config path / state dir must be baked in here (mirrors the LaunchAgent).
     ///
     /// Everything LaunchServices hands the wrapper is forwarded to the app after `--`: an Open With
-    /// or URL launch arrives as argv on the wrapper's executable, and dropping it would start the
-    /// tool with no document. `--` keeps a document path that begins with a dash out of the
-    /// barrier's own option parsing.
+    /// or document launch arrives as argv on the wrapper's executable, and dropping it would start
+    /// the tool with no document. `--` keeps a document path that begins with a dash out of the
+    /// barrier's own option parsing. A `scheme://` launch is delivered as a GetURL Apple Event
+    /// instead, which a `/bin/sh` executable cannot receive; takeover preserves the original's URL
+    /// *registration* (see docs/FINDINGS.md §18.1), it does not forward URLs.
     public static func launcherScript(tool: ToolSpec, barrier: String, configPath: String? = nil, homeOverride: String? = nil) -> String {
         let q = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         var lines = ["#!/bin/sh", "# AI Barrier launcher: starts \(tool.name) inside the barrier."]
@@ -158,6 +160,7 @@ public enum Installers {
             // display name would capture Spotlight/open -a but remove the original's document and
             // URL roles from Finder. The ordinary "(AI Barrier)" Dock launcher intentionally does
             // not copy these declarations, so it does not create duplicate Open With entries.
+            // These keep the roles registered; only document launches are forwarded to the app.
             for key in ["CFBundleDocumentTypes", "CFBundleURLTypes", "UTExportedTypeDeclarations", "UTImportedTypeDeclarations"] {
                 if let value = originalInfo?[key] { info[key] = value }
             }
@@ -282,6 +285,26 @@ public enum Installers {
         try FileManager.default.removeItem(atPath: backup)
         removeTakeoverRecord(toolId: tool.id, stateDir: stateDir)
         return .restored
+    }
+
+    /// Restore a batch of tools. One tool that refuses (an unrelated app parked at its wrapper
+    /// path) or whose registration call fails must not stop the tools after it: `restore` is the
+    /// documented undo, and a half-applied undo leaves the rest of the catalog still hijacking
+    /// Spotlight. Every tool is attempted and every failure comes back to the caller.
+    public static func restoreTakeovers(tools: [ToolSpec], dir: String = launchersDir(),
+                                        stateDir: String = Paths.stateDir,
+                                        runner: LaunchServices.Runner = LaunchServices.run)
+        -> (outcomes: [(tool: ToolSpec, outcome: RestoreOutcome)], failures: [TakeoverFailure]) {
+        var outcomes: [(tool: ToolSpec, outcome: RestoreOutcome)] = []
+        var failures: [TakeoverFailure] = []
+        for tool in tools {
+            do {
+                outcomes.append((tool, try restoreTakeover(tool: tool, dir: dir, stateDir: stateDir, runner: runner)))
+            } catch {
+                failures.append(TakeoverFailure(toolId: tool.id, name: tool.name, message: "\(error)"))
+            }
+        }
+        return (outcomes, failures)
     }
 
     public static func isTakeover(tool: ToolSpec, dir: String = launchersDir()) -> Bool {
