@@ -13,6 +13,20 @@ func loadConfig(_ opts: Options) -> Config {
     do { return try Config.load(path: opts.configPath) } catch { fail("\(error)") }
 }
 
+func selectedFolder(_ config: Config, _ options: Options) -> ProtectedFolder {
+    do { return try config.folder(matching: options.values["folder"]) }
+    catch { fail("\(error)") }
+}
+
+/// Single-folder view used by commands that target one vault. Global watcher/tool policy is kept.
+func scopedConfig(_ config: Config, folder: ProtectedFolder) -> Config {
+    Config(folders: [folder], watcher: config.watcher, tools: config.tools, agentUser: config.agentUser)
+}
+
+func protectedFolderNames(_ config: Config) -> String {
+    config.folders.map { $0.name }.joined(separator: ", ")
+}
+
 struct Options {
     var configPath: String?
     var flags: Set<String> = []
@@ -115,15 +129,16 @@ func cmdProfile(_ o: Options) {
 
 func cmdStatus(_ o: Options) {
     let cfg = loadConfig(o)
-    let folder = cfg.folder
     print("AI Barrier")
     print("  config    \(o.configPath ?? Config.defaultPath)")
-    var fdesc = Paths.exists(folder) ? "exists" : "MISSING"
-    if let m = Paths.mode(of: folder) { fdesc += String(format: ", mode %03o", m) }
-    if FolderLock.isLocked(folder) { fdesc += FolderLock.tampered(folder) ? ", LOCKED (tampered!)" : ", LOCKED by watcher" }
-    print("  folder    \(folder)  (\(fdesc))")
-    print("  mode      \(cfg.mode.rawValue)\(cfg.isVault ? "" : " (plain folder; `ai-barrier vault create|migrate` turns it into a vault)")")
-    if let v = cfg.vault, cfg.isVault { print("  vault     \(vaultSummary(cfg, v))") }
+    for item in cfg.folders {
+        let folder = item.folder
+        var fdesc = Paths.exists(folder) ? "exists" : "MISSING"
+        if let m = Paths.mode(of: folder) { fdesc += String(format: ", mode %03o", m) }
+        if FolderLock.isLocked(folder) { fdesc += FolderLock.tampered(folder) ? ", LOCKED (tampered!)" : ", LOCKED by watcher" }
+        print("  folder    \(folder)  [\(item.isVault ? "Vault" : "Watch")] (\(fdesc))")
+        if let vault = item.vault, item.isVault { print("  vault     \(vaultSummary(scopedConfig(cfg, folder: item), vault))") }
+    }
     var agent: Account?
     if let au = cfg.agentUser {
         agent = AgentUser.lookup(au.name)
@@ -160,20 +175,22 @@ func cmdStatus(_ o: Options) {
         // Collapse to one line per distinct executable so Chromium helper swarms stay readable.
         var seen: [String: (pid_t, Int, Bool, Bool)] = [:]
         for h in running {
-            let can = Sandbox.mayRead(pid: h.process.pid, path: folder)
+            let can = cfg.folders.contains { Sandbox.mayRead(pid: h.process.pid, path: $0.folder) }
             let sb = Sandbox.isSandboxed(pid: h.process.pid)
             if var e = seen[h.process.basename] { e.1 += 1; e.2 = e.2 || can; seen[h.process.basename] = e }
             else { seen[h.process.basename] = (h.process.pid, 1, can, sb) }
         }
         for (name, e) in seen.sorted(by: { $0.key < $1.key }) {
             let verdict: String
-            if e.2 { verdict = t.mode == .block ? "CAN READ FOLDER — outside the barrier" : "can read folder (alert mode)" }
-            else { verdict = "denied by kernel (\(e.3 ? "sandboxed" : "TCC"))" }
+            if e.2 { verdict = t.mode == .block ? "CAN READ A PROTECTED FOLDER — outside the barrier" : "can read a protected folder (alert mode)" }
+            else { verdict = "denied from every protected folder by kernel (\(e.3 ? "sandboxed" : "TCC"))" }
             print("               pid \(e.0)\(e.1 > 1 ? " (+\(e.1 - 1) helpers)" : "")  \(name): \(verdict)")
         }
     }
-    if !hits.isEmpty && hits.contains(where: { $0.tool.mode == .block && Sandbox.mayRead(pid: $0.process.pid, path: folder) }) && !FolderLock.isLocked(folder) {
-        print("\n  ! a block-mode tool is running outside the barrier and the folder is not locked. Is `ai-barrier watch` running?")
+    let uncontained = hits.contains { hit in hit.tool.mode == .block && cfg.folders.contains { Sandbox.mayRead(pid: hit.process.pid, path: $0.folder) } }
+    let exposed = cfg.folders.contains { item in item.isVault ? Vault.isMounted(item.folder) : !FolderLock.isLocked(item.folder) }
+    if uncontained && exposed {
+        print("\n  ! a block-mode tool is running outside the barrier and at least one protected folder is exposed. Is `ai-barrier watch` running?")
     }
 }
 
@@ -188,59 +205,58 @@ func autostartSummary() -> String {
 
 func cmdCheck(_ o: Options) {
     let cfg = loadConfig(o)
-    let folder = cfg.folder
     var ok = true
     func report(_ name: String, _ pass: Bool, _ detail: String) {
         print("  [\(pass ? "PASS" : "FAIL")] \(name): \(detail)")
         if !pass { ok = false }
     }
-    print("Self-test for \(folder)")
+    print("Self-test for \(cfg.folders.count) protected folder\(cfg.folders.count == 1 ? "" : "s")")
     report("sandbox-exec present", Paths.exists(Sandbox.sandboxExec), Sandbox.sandboxExec)
-    report("folder exists", Paths.isDirectory(folder), folder)
-    guard Paths.isDirectory(folder) else { exit(1) }
-    let probe = folder + "/.ai-barrier-probe"
-    let wrote = FileManager.default.createFile(atPath: probe, contents: "probe\n".data(using: .utf8))
-    defer { try? FileManager.default.removeItem(atPath: probe) }
     let profile = Sandbox.profile(for: cfg)
-    if cfg.isVault, let v = cfg.vault, !Vault.isMounted(folder) {
-        // Closed: the mount point is sealed, so the read/write probes cannot run. The profile-only
-        // checks still can; the rest needs `ai-barrier vault open` first.
-        print("  [info] vault is closed (unmounted, mount point sealed); open it to run the read/write probes")
+    for item in cfg.folders {
+        let folder = item.folder
+        print("\n\(item.name) [\(item.isVault ? "Vault" : "Watch")] — \(folder)")
+        report("folder exists", Paths.isDirectory(folder), folder)
+        guard Paths.isDirectory(folder) else { continue }
+        if item.isVault, let vault = item.vault, !Vault.isMounted(folder) {
+            print("  [info] vault is closed; open it for live folder probes")
+            do {
+                let (status, output) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/ls", vault.imagePath])
+                report("sandboxed vault image is denied", status != 0 && output.contains("not permitted"), output.trimmingCharacters(in: .whitespacesAndNewlines))
+            } catch { fail("\(error)") }
+            continue
+        }
+        let probe = folder + "/.ai-barrier-probe-\(getpid())"
+        let wrote = FileManager.default.createFile(atPath: probe, contents: Data("probe\n".utf8))
         do {
-            let (s6, out6) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/ls", v.imagePath])
-            report("sandboxed access to the vault image is denied", s6 != 0 && out6.contains("not permitted"), out6.trimmingCharacters(in: .whitespacesAndNewlines))
-            let (s7, out7) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/ls", "-l", "/dev/disk0"])
-            report("sandboxed access to raw disk devices is denied", s7 != 0 && out7.contains("not permitted"), out7.trimmingCharacters(in: .whitespacesAndNewlines))
-            let (s5, out5) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/cat", "/etc/hosts"])
-            report("sandboxed read outside folder still works", s5 == 0 && !out5.isEmpty, "exit \(s5)")
-        } catch { fail("\(error)") }
-        print(ok ? "Checks passed for the closed vault; `ai-barrier vault open` then `ai-barrier check` again for the folder probes." : "Some checks FAILED.")
-        exit(ok ? 0 : 1)
+            let (plainStatus, plainOut) = try Sandbox.runCaptured(profile: "(version 1)(allow default)", argv: ["/bin/cat", probe])
+            report("control: unsandboxed cat can read", wrote && plainStatus == 0 && plainOut.contains("probe"), "exit \(plainStatus)")
+            let (readStatus, readOut) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/cat", probe])
+            report("sandboxed cat is denied", readStatus != 0 && readOut.contains("not permitted"), readOut.trimmingCharacters(in: .whitespacesAndNewlines))
+            let (listStatus, listOut) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/ls", folder])
+            report("sandboxed ls is denied", listStatus != 0 && listOut.contains("not permitted"), listOut.trimmingCharacters(in: .whitespacesAndNewlines))
+            let (childStatus, childOut) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/sh", "-c", "/bin/sh -c 'cat \"\(probe)\"'"])
+            report("nested child inherits denial", childStatus != 0 && childOut.contains("not permitted"), "exit \(childStatus)")
+            let writeProbe = folder + "/.ai-barrier-write-probe"
+            let (writeStatus, _) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/sh", "-c", "echo x > \"\(writeProbe)\""])
+            let leaked = Paths.exists(writeProbe)
+            if leaked { try? FileManager.default.removeItem(atPath: writeProbe) }
+            report("sandboxed write is denied", writeStatus != 0 && !leaked, "exit \(writeStatus)")
+        } catch {
+            try? FileManager.default.removeItem(atPath: probe)
+            fail("\(error)")
+        }
+        try? FileManager.default.removeItem(atPath: probe)
     }
-    if cfg.isVault { print("  [info] vault: open (mounted)") }
     do {
-        let (plainStatus, plainOut) = try Sandbox.runCaptured(profile: "(version 1)(allow default)", argv: ["/bin/cat", probe])
-        report("control: unsandboxed cat can read", wrote && plainStatus == 0 && plainOut.contains("probe"), "exit \(plainStatus)")
-        let (s1, out1) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/cat", probe])
-        report("sandboxed cat is denied", s1 != 0 && out1.contains("not permitted"), out1.trimmingCharacters(in: .whitespacesAndNewlines))
-        let (s2, out2) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/ls", folder])
-        report("sandboxed ls is denied", s2 != 0 && out2.contains("not permitted"), out2.trimmingCharacters(in: .whitespacesAndNewlines))
-        let (s3, out3) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/sh", "-c", "/bin/sh -c 'cat \"\(probe)\"'"])
-        report("nested child inherits denial", s3 != 0 && out3.contains("not permitted"), "exit \(s3)")
-        let (s4, _) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/sh", "-c", "echo x > \"\(folder)/.ai-barrier-write-probe\""])
-        let leaked = Paths.exists(folder + "/.ai-barrier-write-probe")
-        if leaked { try? FileManager.default.removeItem(atPath: folder + "/.ai-barrier-write-probe") }
-        report("sandboxed write is denied", s4 != 0 && !leaked, "exit \(s4)")
-        let (s5, out5) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/cat", "/etc/hosts"])
-        report("sandboxed read outside folder still works", s5 == 0 && !out5.isEmpty, "exit \(s5)")
-        if let v = cfg.vault, cfg.isVault {
-            let (s6, out6) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/ls", v.imagePath])
-            report("sandboxed access to the vault image is denied", s6 != 0 && out6.contains("not permitted"), out6.trimmingCharacters(in: .whitespacesAndNewlines))
-            let (s7, out7) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/ls", "-l", "/dev/disk0"])
-            report("sandboxed access to raw disk devices is denied", s7 != 0 && out7.contains("not permitted"), out7.trimmingCharacters(in: .whitespacesAndNewlines))
+        let (status, output) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/cat", "/etc/hosts"])
+        report("sandboxed read outside folders still works", status == 0 && !output.isEmpty, "exit \(status)")
+        if cfg.folders.contains(where: \.isVault) {
+            let (diskStatus, diskOut) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/ls", "-l", "/dev/disk0"])
+            report("sandboxed raw disk access is denied", diskStatus != 0 && diskOut.contains("not permitted"), diskOut.trimmingCharacters(in: .whitespacesAndNewlines))
         }
     } catch { fail("\(error)") }
-    print(ok ? "All checks passed: the kernel blocks sandboxed processes from \(folder)." : "Some checks FAILED.")
+    print(ok ? "\nAll checks passed: the kernel blocks sandboxed processes from every configured folder." : "\nSome checks FAILED.")
     exit(ok ? 0 : 1)
 }
 
@@ -256,13 +272,13 @@ func cmdRun(_ o: Options) {
     switch mode {
     case .block:
         if let au = cfg.agentUser { runAsAgent(cfg: cfg, au: au, tool: tool, real: real, args: Array(o.passthrough.dropFirst()), sink: sink) }
-        sink.emit(Event(kind: "run-sandboxed", tool: tool?.id, detail: "\(real) inside barrier for \(cfg.folder)"))
+        sink.emit(Event(kind: "run-sandboxed", tool: tool?.id, detail: "\(real) inside barrier for \(cfg.folders.map(\.folder).joined(separator: ", "))"))
         // Chromium-based apps launched as plain commands also need --no-sandbox.
         let err = Sandbox.exec(profile: Sandbox.profile(for: cfg), argv: argv, env: ["AI_BARRIER": "1"])
         fail("\(err)")
     case .alert:
         sink.emit(Event(kind: "run-alert", tool: tool?.id, detail: "\(real) started unsandboxed (alert mode)"),
-                  banner: "\(tool?.name ?? cmd) started; it can read \((cfg.folder as NSString).lastPathComponent)")
+                  banner: "\(tool?.name ?? cmd) started; it can read \(protectedFolderNames(cfg))")
         fallthrough
     case .off:
         var cargs = argv.map { strdup($0) } + [nil]
@@ -276,40 +292,25 @@ func cmdLaunch(_ o: Options) {
     guard let id = o.positional.dropFirst().first, let tool = cfg.tool(id: id) else {
         fail("usage: ai-barrier launch <tool-id> [args...]   (tools: \(cfg.tools.map { $0.id }.joined(separator: ", ")))")
     }
-    guard let exe = tool.appExecutable(), Paths.exists(exe) else {
-        fail("\(tool.name) has no launchable app at \(tool.appPath ?? "?"). For CLI tools use `ai-barrier run --tool \(id) -- <cmd>`.")
-    }
     let extra = Array(o.positional.dropFirst(2)) + o.passthrough
     let sink = EventSink(notify: cfg.watcher.notify); sink.quiet = true
-    // Single-instance apps (Cursor, ChatGPT, Claude) hand a second launch to the running one and
-    // exit 0, so a Dock click on the wrapper while an unsandboxed copy is running would silently
-    // do nothing and leave the folder locked. Refuse instead, loudly enough to be seen from the Dock.
-    if tool.mode == .block {
-        var ignore: Set<pid_t> = [getpid()]
-        for a in ProcessScanner.ancestors(of: getpid()) { ignore.insert(a) }
-        let outside = processHits(config: cfg, ignoring: ignore).filter { $0.tool.id == tool.id && Sandbox.mayRead(pid: $0.process.pid, path: cfg.folder) }
-        if let h = outside.first(where: { $0.process.path == exe }) ?? outside.first {
-            let msg = "\(tool.name) is already running outside the barrier (pid \(h.process.pid), \(h.process.basename)). Quit it, then open \(tool.name) (AI Barrier) again."
-            sink.emit(Event(kind: "launch-refused", tool: tool.id, pid: h.process.pid, detail: msg),
-                      banner: "\(tool.name) is already running outside the barrier — quit it and reopen it from the AI Barrier launcher")
-            fail(msg)
-        }
+    let plan: BarrierLaunchPlan
+    do { plan = try BarrierLaunchPlanner.plan(toolID: id, config: cfg, extraArguments: extra) }
+    catch {
+        let message = "\(error)"
+        sink.emit(Event(kind: "launch-refused", tool: tool.id, detail: message),
+                  banner: "\(tool.name) could not open inside AI Barrier — \(message)")
+        fail(message)
     }
-    switch tool.mode {
-    case .block:
-        let argv = [exe] + tool.launchArgs + extra
-        sink.emit(Event(kind: "launch-sandboxed", tool: tool.id, detail: argv.joined(separator: " ")))
-        let err = Sandbox.exec(profile: Sandbox.profile(for: cfg), argv: argv, env: ["AI_BARRIER": "1"])
-        fail("\(err)")
-    case .alert:
-        sink.emit(Event(kind: "launch-alert", tool: tool.id, detail: "\(exe) started unsandboxed (alert mode)"),
-                  banner: "\(tool.name) started; it can read \((cfg.folder as NSString).lastPathComponent)")
-        fallthrough
-    case .off:
-        var cargs = ([exe] + extra).map { strdup($0) } + [nil]
-        execv(exe, &cargs)
-        fail("execv failed: \(String(cString: strerror(errno)))")
+    if let eventKind = BarrierLaunchPlanner.eventKind(for: tool.mode) {
+        sink.emit(Event(kind: eventKind, tool: tool.id,
+                        detail: ([plan.executable] + plan.arguments).joined(separator: " ")),
+                  banner: tool.mode == .alert ? "\(tool.name) started; it can read \(protectedFolderNames(cfg))" : nil)
     }
+    var cargs = ([plan.executable] + plan.arguments).map { strdup($0) } + [nil]
+    setenv("AI_BARRIER", tool.mode == .block ? "1" : "0", 1)
+    execv(plan.executable, &cargs)
+    fail("execv failed: \(String(cString: strerror(errno)))")
 }
 
 func cmdWatch(_ o: Options) {
@@ -329,7 +330,8 @@ func cmdWatch(_ o: Options) {
         guard let act = BlockAction(rawValue: a) else { fail("--action must be lock or kill") }
         cfg.watcher.blockAction = act
     }
-    guard Paths.isDirectory(cfg.folder) else { park("protected folder missing: \(cfg.folder)") }
+    let missing = cfg.folders.filter { !Paths.isDirectory($0.folder) }
+    guard missing.count != cfg.folders.count else { park("all protected folders are missing: \(missing.map(\.folder).joined(separator: ", "))") }
     var ignore: Set<pid_t> = []
     for s in (o.values["ignore-pid"] ?? "").split(separator: ",") { if let p = Int32(s) { ignore.insert(p) } }
     let sink = EventSink(notify: cfg.watcher.notify && !o.flags.contains("no-notify"))
@@ -371,7 +373,7 @@ func cmdInstall(_ o: Options) {
     var cfg: Config
     do { cfg = try Config.load(path: userConfigPath(o, account)).resolvingHome(account.home) } catch { fail("\(error)") }
     do { try cfg.validate() } catch { fail("\(error)") }
-    guard cfg.folder != account.home else { fail("refusing to protect the whole home directory") }
+    guard !cfg.folders.contains(where: { $0.folder == account.home }) else { fail("refusing to protect the whole home directory") }
     let source = Installers.selfPath()
     if Installers.isEphemeralBinary(source) { warnIfEphemeralBinary() }
     var report: SystemInstall.Report
@@ -382,12 +384,12 @@ func cmdInstall(_ o: Options) {
         report.note("notify   \(np) (\(account.name), LaunchAgent \(layout.notifyLabel))")
         try SystemInstall.activate(layout: layout, account: account, report: &report)
     } catch { fail("\(error)") }
-    print("AI Barrier system install for \(account.name) (uid \(account.uid)), protecting \(cfg.folder)")
+    print("AI Barrier system install for \(account.name) (uid \(account.uid)), protecting \(cfg.folders.map(\.folder).joined(separator: ", "))")
     report.lines.forEach { print("  " + $0) }
     print("""
 
     The daemon runs as root: `launchctl bootout`, `kill`, editing \(layout.configPath) and chmod-ing a locked
-    folder all fail for \(account.name). Reads inside the folder are attributed per tool in \(layout.eventLogPath).
+    folder all fail for \(account.name). Reads inside protected folders are attributed per tool in \(layout.eventLogPath).
     Re-run `sudo ai-barrier install --system` after changing your config; `sudo ai-barrier uninstall --system` reverts.
     Shims/launchers should point at the root-owned binary: `\(layout.binaryPath) shim install` (as \(account.name)).
     """)
@@ -403,6 +405,7 @@ func cmdUninstall(_ o: Options) {
         let r = try SystemInstall.uninstall(layout: layout, account: account)
         r.lines.forEach { print("  " + $0) }
         if account == nil { print("  (no login user known; pass --user <login> to also remove the notify agent)") }
+        if !r.problems.isEmpty { fail("\(r.problems.count) folder\(r.problems.count == 1 ? "" : "s") could not be restored; see above") }
     } catch { fail("\(error)") }
 }
 
@@ -428,20 +431,22 @@ func cmdNotifyAgent(_ o: Options) {
 
 func cmdLock(_ o: Options) {
     let cfg = loadConfig(o)
-    if cfg.isVault { fail("\(cfg.folder) is a vault; it is never chmod-locked. `ai-barrier vault close` ejects it.") }
-    do { let st = try FolderLock.lock(cfg.folder); print("locked \(cfg.folder) (was mode \(String(format: "%03o", st.originalMode)))") } catch { fail("\(error)") }
+    let item = selectedFolder(cfg, o)
+    if item.isVault { fail("\(item.folder) is a vault; it is never chmod-locked. `ai-barrier vault close --folder \(item.folder)` ejects it.") }
+    do { let st = try FolderLock.lock(item.folder); print("locked \(item.folder) (was mode \(String(format: "%03o", st.originalMode)))") } catch { fail("\(error)") }
 }
 
 func cmdUnlock(_ o: Options) {
     let cfg = loadConfig(o)
-    if cfg.isVault { fail("\(cfg.folder) is a vault; it is never chmod-locked. `ai-barrier vault open` mounts it.") }
+    let item = selectedFolder(cfg, o)
+    if item.isVault { fail("\(item.folder) is a vault; it is never chmod-locked. `ai-barrier vault open --folder \(item.folder)` mounts it.") }
     let layout = systemLayout
-    if !Paths.isRoot, FolderLock.state() == nil, Paths.exists(layout.lockStatePath) {
-        fail("\(cfg.folder) is locked by the root daemon (state in \(layout.lockStatePath)); it unlocks when the tool exits, or: sudo \(layout.binaryPath) unlock --config \(layout.configPath)")
+    if !Paths.isRoot, FolderLock.state(for: item.folder) == nil, Paths.exists(layout.lockStatePath) {
+        fail("\(item.folder) is locked by the root daemon (state in \(layout.lockStatePath)); it unlocks when the tool exits, or: sudo \(layout.binaryPath) unlock --folder \(item.folder) --config \(layout.configPath)")
     }
-    if Paths.isRoot, FolderLock.state() == nil, Paths.exists(layout.lockStatePath) { setenv("AI_BARRIER_HOME", layout.stateDir, 1) }
+    if Paths.isRoot, FolderLock.state(for: item.folder) == nil, Paths.exists(layout.lockStatePath) { setenv("AI_BARRIER_HOME", layout.stateDir, 1) }
     do {
-        if try FolderLock.unlock(cfg.folder) { print("unlocked \(cfg.folder)") } else { print("not locked") }
+        if try FolderLock.unlock(item.folder) { print("unlocked \(item.folder)") } else { print("not locked") }
     } catch { fail("\(error)") }
 }
 
@@ -504,7 +509,8 @@ func cmdAutostart(_ o: Options) {
     let path = Installers.launchAgentPath()
     switch o.positional.dropFirst().first ?? "" {
     case "install":
-        guard Paths.isDirectory(cfg.folder) else { fail("protected folder missing: \(cfg.folder); run `ai-barrier init` first") }
+        let missing = cfg.folders.filter { !Paths.isDirectory($0.folder) }
+        guard missing.isEmpty else { fail("protected folder missing: \(missing.map(\.folder).joined(separator: ", ")); add or reconnect it first") }
         warnIfEphemeralBinary()
         do {
             let written = try Installers.installWatchAgent(configPath: configPath)
@@ -556,26 +562,31 @@ func cmdAutostart(_ o: Options) {
 func cmdTcc(_ o: Options) {
     let cfg = loadConfig(o)
     guard o.positional.dropFirst().first == "reset" else { fail("usage: ai-barrier tcc reset [tool-id]") }
-    let folder = Paths.realpath(cfg.folder)
     let home = Paths.realpath(Paths.home)
     let services: [(String, String)] = [("/Documents", "SystemPolicyDocumentsFolder"), ("/Desktop", "SystemPolicyDesktopFolder"), ("/Downloads", "SystemPolicyDownloadsFolder")]
-    guard let svc = services.first(where: { Paths.isInside(folder, folder: home + $0.0) })?.1 else {
-        fail("\(cfg.folder) is not under ~/Documents, ~/Desktop or ~/Downloads, so macOS TCC does not gate it. Move it there to use this lever.")
+    let matchedServices = Set(cfg.folders.flatMap { item in
+        services.filter { Paths.isInside(Paths.realpath(item.folder), folder: home + $0.0) }.map(\.1)
+    })
+    guard !matchedServices.isEmpty else {
+        fail("no protected folder is under ~/Documents, ~/Desktop or ~/Downloads, so macOS TCC does not gate them. Move one there to use this lever.")
     }
     let ids = o.positional.dropFirst(2)
     let tools = ids.isEmpty ? cfg.tools : ids.map { id in cfg.tool(id: id) ?? { fail("unknown tool \(id)") }() }
     for t in tools where t.mode != .off {
         for b in t.bundleIds {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-            p.arguments = ["reset", svc, b]
-            let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
-            try? p.run(); p.waitUntilExit()
-            let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            print("  \(t.id) \(b): \(out)")
+            for service in matchedServices.sorted() {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                p.arguments = ["reset", service, b]
+                let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
+                try? p.run(); p.waitUntilExit()
+                let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                print("  \(t.id) \(b) \(service): \(out)")
+            }
         }
     }
-    print("Those apps will now re-prompt for \(svc.replacingOccurrences(of: "SystemPolicy", with: "").replacingOccurrences(of: "Folder", with: "")) access; answer Don't Allow.")
+    let names = matchedServices.sorted().map { $0.replacingOccurrences(of: "SystemPolicy", with: "").replacingOccurrences(of: "Folder", with: "") }.joined(separator: ", ")
+    print("Those apps will now re-prompt for \(names) access; answer Don't Allow.")
 }
 
 
@@ -605,7 +616,7 @@ func runAsAgent(cfg: Config, au: AgentUserConfig, tool: ToolSpec?, real: String,
     setenv("PATH", path.joined(separator: ":"), 1)
     setenv("AI_BARRIER", "1", 1)
     setenv("AI_BARRIER_USER", au.name, 1)
-    sink.emit(Event(kind: "run-as-user", tool: tool?.id, detail: "\(real) as \(au.name) (uid \(agent.uid)) from \(cwd); \(cfg.folder) is denied by construction"))
+    sink.emit(Event(kind: "run-as-user", tool: tool?.id, detail: "\(real) as \(au.name) (uid \(agent.uid)) from \(cwd); protected folders are denied by construction: \(cfg.folders.map(\.folder).joined(separator: ", "))"))
     let argv = AgentUser.sudoArgv(agent: au.name, real: real, args: args, preserveEnv: au.preserveEnv)
     var cargs = argv.map { strdup($0) } + [nil]
     execv(argv[0], &cargs)
@@ -649,12 +660,13 @@ func cmdUser(_ o: Options) {
         }
         let cmds = Sudoers.commands(config: cfg, skippingShimDirs: shimDirsToSkip(account), extraDirs: Sudoers.wellKnownBinDirs(home: account.home))
         let plan = Mirror.plan(config: cfg, home: account.home)
-        let seal = !cfg.isVault && Paths.isDirectory(cfg.folder) && !Seal.isSealed(cfg.folder)
+        let toSeal = cfg.folders.filter { !$0.isVault && Paths.isDirectory($0.folder) && !Seal.isSealed($0.folder) }
+        let sealSummary = toSeal.isEmpty ? "leave every protected folder as is (vault or already sealed against other users)" : "chmod \(toSeal.map(\.folder).joined(separator: ", ")) to 700 so \(name) is denied by construction"
         print("""
         This will change your Mac (undo: `sudo ai-barrier user remove`):
           1. create a hidden standard macOS user "\(name)" with home /Users/\(name), a random password nobody keeps, shell /bin/zsh
           2. write /etc/sudoers.d/ai-barrier-\(name): \(account.name) may run \(cmds.isEmpty ? "(no installed agent CLI found yet)" : cmds.joined(separator: ", ")) as \(name) without a password
-          3. \(seal ? "chmod \(cfg.folder) to 700 (currently \(String(format: "%03o", Paths.mode(of: cfg.folder) ?? 0))) so \(name) is denied by construction" : "leave \(cfg.folder) as is (already sealed against other users)")
+          3. \(sealSummary)
           4. copy \(plan.isEmpty ? "nothing (no tool config found)" : plan.joined(separator: ", ")) from \(account.home) into /Users/\(name), owned by \(name)\(Mirror.gitIdentity(home: account.home) != nil ? ", and seed its .gitconfig with your git identity" : "")
           5. record "agentUser": {"name": "\(name)"} in \(cfgPath); from then on the shims start CLI tools as \(name)
         """)
@@ -670,7 +682,9 @@ func cmdUser(_ o: Options) {
                 let p = try Sudoers.install(captain: account.name, agent: name, commands: cmds)
                 report.note("sudoers  \(p) (root:wheel 440): \(account.name) → \(name) for \(cmds.count) binar\(cmds.count == 1 ? "y" : "ies")")
             }
-            if seal, let was = try Seal.seal(cfg.folder) { report.note("sealed   \(cfg.folder): mode \(String(format: "%03o", was)) → \(String(format: "%03o", Paths.mode(of: cfg.folder) ?? 0))") }
+            for item in toSeal {
+                if let was = try Seal.seal(item.folder) { report.note("sealed   \(item.folder): mode \(String(format: "%03o", was)) → \(String(format: "%03o", Paths.mode(of: item.folder) ?? 0))") }
+            }
             var out = raw
             out.agentUser = AgentUserConfig(name: name, preserveEnv: raw.agentUser?.preserveEnv ?? AgentUserConfig.defaultPreserveEnv)
             saveCaptainConfig(out, path: cfgPath, account: account)
@@ -818,7 +832,7 @@ func vaultSummary(_ cfg: Config, _ v: VaultConfig) -> String {
     var s: String
     if Vault.isMounted(folder) {
         s = "OPEN (mounted from \(Vault.device(of: folder) ?? "?"))"
-        if let sess = Vault.session(), sess.folder == folder {
+        if let sess = Vault.session(for: folder) {
             if let c = sess.closesAt { s += sess.expired() ? ", window ended (closing)" : ", closes at \(clock(c))" } else { s += ", until closed" }
         } else { s += ", no session recorded (mounted by hand?)" }
     } else {
@@ -872,9 +886,15 @@ func iCloudWarning(forImage image: String) -> String? {
     return nil
 }
 
-/// Shared by `create` and `migrate`: wrap a fresh password with the Secure Enclave, build the
-/// image, flip the config. Returns the recovery key, which the caller prints exactly once.
-func vaultBuild(_ o: Options, cfg: inout Config) -> (password: String, image: String, presence: VaultPresence) {
+struct VaultBuildPlan {
+    var folder: String
+    var image: String
+    var presence: VaultPresence
+    var sizeMB: Int
+}
+
+/// Parse and validate the requested vault shape before creating keys, images, or moving data.
+func vaultBuildPlan(_ o: Options, cfg: inout Config) -> VaultBuildPlan {
     let folder = cfg.folder
     let image = o.values["image"].map { Paths.expand($0) } ?? cfg.vault?.imagePath ?? VaultConfig.defaultImagePath(forFolder: folder)
     if Paths.exists(image) { fail("an image already exists at \(image); pass --image <other path> or remove it") }
@@ -896,17 +916,26 @@ func vaultBuild(_ o: Options, cfg: inout Config) -> (password: String, image: St
     if presence == .biometry && !bio.usable {
         fail("Touch ID is not usable for this user (\(bio.detail)). Enroll a fingerprint in System Settings › Touch ID & Password, or pass --presence biometry-or-password to accept the login password as the human check.")
     }
-    let password = Vault.generatePassword()
-    let wrapped: WrappedSecret
-    do { wrapped = try VaultKey.wrap(secret: password.data(using: .utf8)!, presence: VaultKey.Presence(presence)) } catch { fail("\(error)") }
-    do {
-        try VaultKey.save(wrapped, to: VaultConfig.keyPath(forImage: image))
-        print("creating \(image) (\(sizeMB / 1024) GB ceiling, sparse, AES-256) …")
-        try Vault.create(image: image, volumeName: (folder as NSString).lastPathComponent, sizeMB: sizeMB, password: password)
-    } catch { try? FileManager.default.removeItem(atPath: VaultConfig.keyPath(forImage: image)); fail("\(error)") }
     cfg.mode = .closedUntilHuman
     cfg.vault = VaultConfig(image: image, windowMinutes: cfg.vault?.windowMinutes ?? VaultConfig.defaultWindowMinutes, presence: presence)
-    return (password, image, presence)
+    return VaultBuildPlan(folder: folder, image: image, presence: presence, sizeMB: sizeMB)
+}
+
+/// Execute a previously validated plan. The caller owns config/filesystem transaction ordering.
+func vaultBuild(_ plan: VaultBuildPlan) throws -> String {
+    let password = Vault.generatePassword()
+    let wrapped = try VaultKey.wrap(secret: password.data(using: .utf8)!, presence: VaultKey.Presence(plan.presence))
+    do {
+        try VaultKey.save(wrapped, to: VaultConfig.keyPath(forImage: plan.image))
+        print("creating \(plan.image) (\(plan.sizeMB / 1024) GB ceiling, sparse, AES-256) …")
+        try Vault.create(image: plan.image, volumeName: (plan.folder as NSString).lastPathComponent,
+                         sizeMB: plan.sizeMB, password: password)
+        return password
+    } catch {
+        try? FileManager.default.removeItem(atPath: VaultConfig.keyPath(forImage: plan.image))
+        try? FileManager.default.removeItem(atPath: plan.image)
+        throw error
+    }
 }
 
 func vaultPrintCreated(_ cfg: Config, password: String, image: String, presence: VaultPresence, configPath: String) {
@@ -935,7 +964,8 @@ func cmdVault(_ o: Options) {
     let configPath = o.configPath ?? Config.defaultPath
     switch o.positional.dropFirst().first ?? "" {
     case "create":
-        var cfg = loadConfig(o)
+        var whole = loadConfig(o)
+        var cfg = scopedConfig(whole, folder: selectedFolder(whole, o))
         if cfg.isVault, let v = cfg.vault, Paths.exists(v.imagePath) { fail("\(cfg.folder) is already a vault (image \(v.image))") }
         let folder = cfg.folder
         if Paths.isDirectory(folder) {
@@ -945,15 +975,27 @@ func cmdVault(_ o: Options) {
         } else if Paths.exists(folder) {
             fail("\(folder) exists and is not a directory")
         }
-        let (pw, image, presence) = vaultBuild(o, cfg: &cfg)
+        let existed = Paths.isDirectory(folder)
+        let originalMode = Paths.mode(of: folder)
+        let plan = vaultBuildPlan(o, cfg: &cfg)
+        do { try whole.updateFolder(cfg.folders[0]) } catch { fail("invalid vault configuration: \(error)") }
+        let pw: String
+        do { pw = try vaultBuild(plan) } catch { fail("\(error)") }
         do {
             try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
             Vault.seal(mountpoint: folder)
-            try cfg.save(path: configPath)
-        } catch { fail("\(error)") }
-        vaultPrintCreated(cfg, password: pw, image: image, presence: presence, configPath: configPath)
+            try whole.save(path: configPath)
+        } catch {
+            if let originalMode { chmod(folder, originalMode) }
+            else if !existed { try? FileManager.default.removeItem(atPath: folder) }
+            try? FileManager.default.removeItem(atPath: VaultConfig.keyPath(forImage: plan.image))
+            try? FileManager.default.removeItem(atPath: plan.image)
+            fail("could not commit the vault configuration: \(error); the empty folder was restored")
+        }
+        vaultPrintCreated(cfg, password: pw, image: plan.image, presence: plan.presence, configPath: configPath)
     case "migrate":
-        var cfg = loadConfig(o)
+        var whole = loadConfig(o)
+        var cfg = scopedConfig(whole, folder: selectedFolder(whole, o))
         if cfg.isVault, let v = cfg.vault, Paths.exists(v.imagePath) { fail("\(cfg.folder) is already a vault (image \(v.image))") }
         let folder = cfg.folder
         guard Paths.isDirectory(folder) else { fail("no folder at \(folder); `ai-barrier vault create` makes an empty vault") }
@@ -962,11 +1004,17 @@ func cmdVault(_ o: Options) {
         let keep = o.flags.contains("keep-original")
         let aside = folder + ".pre-vault-" + { let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"; return f.string(from: Date()) }()
         confirm("This copies everything in \(folder) into a new encrypted vault, verifies the copy, then \(keep ? "renames the plaintext original to \(aside)" : "DELETES the plaintext original") and turns \(folder) into the vault's mount point (closed until you open it).", o)
-        let (pw, image, presence) = vaultBuild(o, cfg: &cfg)
+        let plan = vaultBuildPlan(o, cfg: &cfg)
+        do {
+            var candidate = whole
+            try candidate.updateFolder(cfg.folders[0])
+        } catch { fail("invalid vault configuration: \(error)") }
+        let pw: String
+        do { pw = try vaultBuild(plan) } catch { fail("\(error)") }
         let tmp = NSTemporaryDirectory() + "ai-barrier-migrate-\(getpid())"
         do {
             try FileManager.default.createDirectory(atPath: tmp, withIntermediateDirectories: true)
-            try Vault.attach(image: image, mountpoint: tmp, password: pw)
+            try Vault.attach(image: plan.image, mountpoint: tmp, password: pw)
             print("copying \(folder) into the vault …")
             let n = try Vault.copyAndVerify(from: folder, to: tmp)
             try Vault.detach(mountpoint: tmp, force: false)
@@ -975,16 +1023,36 @@ func cmdVault(_ o: Options) {
             try FileManager.default.moveItem(atPath: folder, toPath: aside)
             try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
             Vault.seal(mountpoint: folder)
-            if keep { print("original kept at \(aside) — it is still plaintext; delete it once you have opened the vault and checked") }
-            else { try FileManager.default.removeItem(atPath: aside); print("original plaintext removed") }
-            try cfg.save(path: configPath)
+            try whole.updateFolder(cfg.folders[0])
+            try whole.save(path: configPath)
         } catch {
             try? Vault.detach(mountpoint: tmp, force: true)
-            fail("\(error)\nNothing was removed from \(folder). The half-made image at \(image) and key at \(VaultConfig.keyPath(forImage: image)) can be deleted.")
+            if Paths.isDirectory(aside) {
+                chmod(folder, 0o700)
+                try? FileManager.default.removeItem(atPath: folder)
+                do {
+                    try FileManager.default.moveItem(atPath: aside, toPath: folder)
+                    try? FileManager.default.removeItem(atPath: VaultConfig.keyPath(forImage: plan.image))
+                    try? FileManager.default.removeItem(atPath: plan.image)
+                    fail("\(error)\nThe original folder was restored; no vault configuration was committed.")
+                } catch {
+                    fail("\(error)\nAutomatic rollback also failed. Do not delete \(aside), \(plan.image), or \(VaultConfig.keyPath(forImage: plan.image)). RECOVERY KEY: \(pw)")
+                }
+            }
+            try? FileManager.default.removeItem(atPath: VaultConfig.keyPath(forImage: plan.image))
+            try? FileManager.default.removeItem(atPath: plan.image)
+            fail("\(error)\nNothing was removed from \(folder); partial vault artifacts were cleaned up.")
         }
-        vaultPrintCreated(cfg, password: pw, image: image, presence: presence, configPath: configPath)
+        if keep {
+            print("original kept at \(aside) — it is still plaintext; delete it once you have opened the vault and checked")
+        } else {
+            do { try FileManager.default.removeItem(atPath: aside); print("original plaintext removed") }
+            catch { print("WARNING: vault is configured, but the verified plaintext original remains at \(aside): \(error)") }
+        }
+        vaultPrintCreated(cfg, password: pw, image: plan.image, presence: plan.presence, configPath: configPath)
     case "open":
-        let cfg = loadConfig(o)
+        let whole = loadConfig(o)
+        let cfg = scopedConfig(whole, folder: selectedFolder(whole, o))
         guard cfg.isVault, let v = cfg.vault else { fail("\(cfg.folder) is a plain folder (mode open-until-ai); `ai-barrier vault create` or `vault migrate` first") }
         let folder = cfg.folder
         if Vault.isMounted(folder) {
@@ -1011,6 +1079,18 @@ func cmdVault(_ o: Options) {
             catch { fail("\(error)") }
         }
         do { try Vault.attach(image: v.imagePath, mountpoint: folder, password: password) } catch { fail("\(error)") }
+        if let au = cfg.agentUser {
+            guard let agent = AgentUser.lookup(au.name) else {
+                try? Vault.detach(mountpoint: folder, force: true)
+                fail("opened, but configured AI user \(au.name) does not exist")
+            }
+            let sealed = chmod(folder, 0o700) == 0
+            let groups = ACL.groups(of: agent)
+            if !sealed || ACL.canRead(folder, account: agent, groups: groups) || ACL.canTraverse(folder, account: agent, groups: groups) {
+                try? Vault.detach(mountpoint: folder, force: true)
+                fail("opened, but \(au.name) can still access \(folder) through an allow ACL; revoke the enclosing grant before opening it")
+            }
+        }
         let closesAt = minutes > 0 ? Date().addingTimeInterval(TimeInterval(minutes * 60)) : nil
         var session = VaultSession(folder: folder, image: v.imagePath, closesAt: closesAt)
         // The session file must exist before the auto-closer starts: it exits as soon as it sees no
@@ -1022,7 +1102,7 @@ func cmdVault(_ o: Options) {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/sh")
             let q = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-            p.arguments = ["-c", "nohup \(q(me)) vault autoclose --config \(q(configPath)) --session \(q(session.id)) >/dev/null 2>&1 & echo $!"]
+            p.arguments = ["-c", "nohup \(q(me)) vault autoclose --config \(q(configPath)) --folder \(q(folder)) --session \(q(session.id)) >/dev/null 2>&1 & echo $!"]
             let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
             if (try? p.run()) != nil {
                 let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1039,18 +1119,20 @@ func cmdVault(_ o: Options) {
             print("note: no watcher LaunchAgent or daemon is running (`ai-barrier autostart start`); unless `ai-barrier watch` runs elsewhere, nothing ejects the vault if an AI tool starts outside the barrier before the window ends")
         }
     case "close":
-        let cfg = loadConfig(o)
+        let whole = loadConfig(o)
+        let cfg = scopedConfig(whole, folder: selectedFolder(whole, o))
         guard cfg.isVault else { fail("\(cfg.folder) is a plain folder (mode open-until-ai)") }
         let folder = cfg.folder
-        guard Vault.isMounted(folder) else { Vault.clearSession(); print("already closed"); return }
+        guard Vault.isMounted(folder) else { Vault.clearSession(folder: folder); print("already closed"); return }
         do { try Vault.detach(mountpoint: folder, force: o.flags.contains("force")) } catch { fail("\(error); pass --force to revoke open files (readers get EIO)") }
-        if let s = Vault.session(), let pid = s.autoclosePid { kill(pid, SIGTERM) }
-        Vault.clearSession()
+        if let s = Vault.session(for: folder), let pid = s.autoclosePid { kill(pid, SIGTERM) }
+        Vault.clearSession(folder: folder)
         let sink = EventSink(notify: cfg.watcher.notify); sink.quiet = true
         sink.emit(Event(kind: "vault-closed", detail: "closed \(folder) on request"))
         print("closed: \(folder)")
     case "status":
-        let cfg = loadConfig(o)
+        let whole = loadConfig(o)
+        let cfg = scopedConfig(whole, folder: selectedFolder(whole, o))
         guard cfg.isVault, let v = cfg.vault else { print("\(cfg.folder): plain folder (mode \(cfg.mode.rawValue)); no vault"); return }
         print("Vault for \(cfg.folder)")
         print("  state      \(vaultSummary(cfg, v))")
@@ -1063,16 +1145,19 @@ func cmdVault(_ o: Options) {
         if let w = iCloudWarning(forImage: v.imagePath) { print("  WARNING    \(w)") }
     case "autoclose":
         // Hidden helper spawned by `open`: wait for the window to end, then eject.
-        let cfg = loadConfig(o)
-        guard cfg.isVault, let id = o.values["session"] else { exit(0) }
+        let whole = loadConfig(o)
+        guard let id = o.values["session"], let recorded = Vault.sessions().first(where: { $0.id == id }) else { exit(0) }
+        guard let target = try? whole.folder(matching: o.values["folder"] ?? recorded.folder) else { exit(0) }
+        let cfg = scopedConfig(whole, folder: target)
+        guard cfg.isVault else { exit(0) }
         let folder = cfg.folder
         installSignalHandlers()
         while !stopRequested {
-            guard let s = Vault.session(), s.id == id, s.folder == folder else { exit(0) }   // closed by hand, or a newer open
-            guard Vault.isMounted(folder) else { Vault.clearSession(); exit(0) }              // ejected by the watcher
+            guard let s = Vault.session(for: folder), s.id == id else { exit(0) }             // closed by hand, or a newer open
+            guard Vault.isMounted(folder) else { Vault.clearSession(folder: folder); exit(0) } // ejected by the watcher
             if s.expired() {
                 do { try Vault.detach(mountpoint: folder, force: true) } catch { sleep(2); continue }
-                Vault.clearSession()
+                Vault.clearSession(folder: folder)
                 let sink = EventSink(notify: cfg.watcher.notify); sink.quiet = true
                 sink.emit(Event(kind: "vault-closed", detail: "closed \(folder): the open window ended"),
                           banner: "\((folder as NSString).lastPathComponent) closed — the open window ended")
@@ -1081,19 +1166,19 @@ func cmdVault(_ o: Options) {
             sleep(1)
         }
     default:
-        fail("usage: ai-barrier vault create|migrate|open|close|status\n  create  [--image <path>] [--size <GB>] [--presence biometry|biometry-or-password]   empty folder → vault\n  migrate [--keep-original] [-y] [same options]                                      folder with content → vault\n  open    [--for 30m|2h | --until-closed] [--recovery]                              Touch ID, then mount for the window\n  close   [--force]                                                                  eject now")
+        fail("usage: ai-barrier vault create|migrate|open|close|status [--folder <path-or-name>]\n  create  [--image <path>] [--size <GB>] [--presence biometry|biometry-or-password]   empty folder → vault\n  migrate [--keep-original] [-y] [same options]                                      folder with content → vault\n  open    [--for 30m|2h | --until-closed] [--recovery]                              Touch ID, then mount for the window\n  close   [--force]                                                                  eject now")
     }
 }
 
-func usage() -> Never {
+func usage(exitCode: Int32 = 2) -> Never {
     print("""
-    ai-barrier — keep local AI agent tools out of one protected folder (macOS)
+    ai-barrier — keep local AI agent tools out of protected folders (macOS)
 
     usage: ai-barrier <command> [--config <path>]
 
-      init --folder <path> [--force]   write a default config protecting <path>
-      status                           config, folder, and every running AI tool with the kernel's verdict
-      check                            self-test: prove the sandbox denies the folder on this Mac
+      init --folder <path> [--force]   write a default config protecting the first folder
+      status                           config, folders, and every running AI tool with the kernel's verdict
+      check                            self-test: prove the sandbox denies every folder on this Mac
       profile                          print the generated sandbox profile
       run [--tool <id>] -- <cmd> ...   run a CLI tool (e.g. claude) inside the barrier
       launch <tool-id> [args]          start a GUI tool (cursor, chatgpt, claude-code) inside the barrier
@@ -1105,24 +1190,31 @@ func usage() -> Never {
                                        LaunchAgent so `ai-barrier watch` runs at login (and on volume mount)
       install --system                 (sudo) root LaunchDaemon + root-owned binary/config/lock state, fs_usage
                                        read attribution, per-user notify agent; supersedes autostart
-      uninstall --system               (sudo) stop and remove all of the above, restoring the folder
+      uninstall --system               (sudo) stop and remove all of the above, restoring every folder
       doctor                           ownership, daemon state, shim order on PATH, unshimmed tools (exit 1 on FAIL)
-      lock | unlock                    manually apply / clear the watcher's folder lock (open-until-ai folders)
+      lock | unlock [--folder <path-or-name>]
+                                       manually apply / clear one watcher lock; selector required with multiple folders
       tcc reset [tool-id]              revoke Documents/Desktop/Downloads grants (folder must live there)
-      vault create|migrate|open|close|status
+      vault create|migrate|open|close|status [--folder <path-or-name>]
                                        closed-until-human mode: the folder becomes an encrypted sparse bundle,
-                                       unmounted by default; `open` asks Touch ID and mounts it for a window
+                                       unmounted by default; `open` asks Touch ID and mounts it for a window;
+                                       selector required with multiple folders
       user create|remove|sudoers|sync|status
                                        (sudo, except status) a separate standard macOS user for CLI agents: the
                                        folder is 700 and yours, so it is denied by construction; shims run tools as it
       grant <dir> … | revoke <dir> … | revoke --all
                                        ACL entries giving the agent user exactly the project directories it works in
+      notify-agent [--log <path>]      what the per-user LaunchAgent runs: tails the daemon's events.log and posts
+                                       its banners
+      version                          print the version this binary reports (also `--version`)
 
     """)
-    exit(2)
+    exit(exitCode)
 }
 
 let opts = parse(Array(CommandLine.arguments.dropFirst()))
+if opts.flags.contains("help") { usage(exitCode: 0) }
+if opts.flags.contains("version") { print(BarrierVersion.current); exit(0) }
 switch opts.positional.first ?? "" {
 case "init": cmdInit(opts)
 case "status": cmdStatus(opts)
@@ -1145,5 +1237,7 @@ case "install": cmdInstall(opts)
 case "uninstall": cmdUninstall(opts)
 case "doctor": cmdDoctor(opts)
 case "notify-agent": cmdNotifyAgent(opts)
+case "version": print(BarrierVersion.current)
+case "help", "-h": usage(exitCode: 0)
 default: usage()
 }

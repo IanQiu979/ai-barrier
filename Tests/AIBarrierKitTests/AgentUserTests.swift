@@ -200,6 +200,24 @@ final class GrantsTests: XCTestCase {
         cfg.vault = VaultConfig(image: tmp + "/vault.sparsebundle")
         XCTAssertThrowsError(try GrantPolicy.check(dir: tmp + "/vault.sparsebundle", config: cfg, home: home), "the ciphertext is protected too")
     }
+
+    func testPolicyRefusesEveryConfiguredFolderAndVaultImage() throws {
+        let tmp = NSTemporaryDirectory() + "aib-multi-policy-\(getpid())"
+        let one = tmp + "/one", two = tmp + "/two", image = tmp + "/two.sparsebundle", project = tmp + "/project"
+        defer { try? FileManager.default.removeItem(atPath: tmp) }
+        for path in [one, two, image, project] {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
+        let config = Config(folders: [
+            ProtectedFolder(path: one),
+            ProtectedFolder(path: two, mode: .closedUntilHuman, vault: VaultConfig(image: image)),
+        ], tools: [])
+
+        XCTAssertNoThrow(try GrantPolicy.check(dir: project, config: config, home: tmp + "/home"))
+        XCTAssertThrowsError(try GrantPolicy.check(dir: one, config: config, home: tmp + "/home"))
+        XCTAssertThrowsError(try GrantPolicy.check(dir: two, config: config, home: tmp + "/home"))
+        XCTAssertThrowsError(try GrantPolicy.check(dir: image, config: config, home: tmp + "/home"))
+    }
 }
 
 final class MirrorTests: XCTestCase {
@@ -259,6 +277,53 @@ final class WatcherAgentUserTests: XCTestCase {
         w.agentUid = nil
         let w2 = Watcher(config: cfg, sink: sink); w2.ignoredPids = []; w2.vaultIsMounted = { _ in false }; w2.snapshot = w.snapshot
         XCTAssertEqual(Set(w2.tick().offenders.map { $0.tool.id }), ["mine", "theirs"])
+    }
+
+    /// Regression: with the default configuration (no agent user at all) a genuinely sandboxed
+    /// process must still be contained. The classification used to be gated on `agentUid` being
+    /// set, so every barrier-launched tool counted as an offender on a default install.
+    func testSandboxedProcessIsContainedWithoutAnAgentUser() throws {
+        let home = NSTemporaryDirectory() + "aib-nouser-home-\(getpid())"
+        setenv("AI_BARRIER_HOME", home, 1)
+        defer { unsetenv("AI_BARRIER_HOME"); try? FileManager.default.removeItem(atPath: home) }
+        let folder = NSTemporaryDirectory() + "aib-nouser-\(getpid())"
+        try? FileManager.default.removeItem(atPath: folder)
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+
+        // A real Seatbelt-confined child: the kernel oracle, not a stub, decides this one.
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: Sandbox.sandboxExec)
+        child.arguments = ["-p", Sandbox.profile(protecting: folder), "/bin/sleep", "30"]
+        try child.run()
+        defer { child.terminate(); child.waitUntilExit() }
+        let sandboxed = child.processIdentifier
+        var waited = 0
+        while Sandbox.mayRead(pid: sandboxed, path: folder), waited < 100 { usleep(20_000); waited += 1 }
+        XCTAssertFalse(Sandbox.mayRead(pid: sandboxed, path: folder), "child never became sandboxed")
+
+        // Vault mode so an offender would only be logged here, never chmod-locking or killing.
+        var cfg = Config(protectedFolder: folder, mode: .closedUntilHuman, vault: VaultConfig(image: folder + ".sparsebundle"),
+                         tools: [ToolSpec(id: "inside", name: "Inside", mode: .block, executables: ["sleeper-in"]),
+                                 ToolSpec(id: "outside", name: "Outside", mode: .block, executables: ["sleeper-out"])])
+        cfg.watcher.notify = false
+        XCTAssertNil(cfg.agentUser, "the default configuration has no agent user")
+        let sink = EventSink(notify: false); sink.quiet = true; sink.postsBanners = false
+        var events: [Event] = []
+        sink.onEmit = { events.append($0) }
+        let w = Watcher(config: cfg, sink: sink)
+        w.ignoredPids = []
+        w.vaultIsMounted = { _ in false }
+        XCTAssertNil(w.agentUid)
+        w.snapshot = { _ in [
+            ProcessRecord(pid: sandboxed, ppid: 1, uid: Int(getuid()), name: "sleeper-in", path: "/x/sleeper-in"),
+            ProcessRecord(pid: getpid(), ppid: 1, uid: Int(getuid()), name: "sleeper-out", path: "/x/sleeper-out"),
+        ] }
+        let r = w.tick()
+        XCTAssertEqual(r.contained.map { $0.process.pid }, [sandboxed])
+        XCTAssertEqual(r.offenders.map { $0.process.pid }, [getpid()], "the unsandboxed twin is still an offender")
+        XCTAssertEqual(events.first { $0.kind == "contained-tool" }?.pid, sandboxed)
+        XCTAssertTrue(events.first { $0.kind == "contained-tool" }?.detail.contains("inside the barrier; the kernel denies it") ?? false)
     }
 }
 

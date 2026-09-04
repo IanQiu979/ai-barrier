@@ -152,8 +152,12 @@ public enum SystemInstall {
 
     public struct Report {
         public var lines: [String] = []
+        /// Things the caller must act on. Recorded instead of thrown when they surface in the
+        /// middle of a teardown that must run to completion.
+        public var problems: [String] = []
         public init() {}
         public mutating func note(_ s: String) { lines.append(s) }
+        public mutating func problem(_ s: String) { problems.append(s); lines.append(s) }
     }
 
     /// Create `p` (and parents) with the given owner/mode. A directory that already exists is left
@@ -182,7 +186,9 @@ public enum SystemInstall {
         guard Paths.isRoot else { throw BarrierError.message("install --system must run as root: sudo ai-barrier install --system") }
         var r = Report()
         try config.validate()
-        guard Paths.isDirectory(config.folder) else { throw BarrierError.message("protected folder missing: \(config.folder)") }
+        for item in config.folders where !Paths.isDirectory(item.folder) {
+            throw BarrierError.message("protected folder missing: \(item.folder)")
+        }
         try ensureDir(layout.helperDir)
         try ensureDir(layout.configDir)
         try ensureDir(layout.stateDir)
@@ -202,7 +208,7 @@ public enum SystemInstall {
             r.note("binary   \(layout.binaryPath) (already in place)")
         }
         try writeRootFile(layout.configPath, String(decoding: try config.encoded(), as: UTF8.self) + "\n", mode: 0o644)
-        r.note("config   \(layout.configPath) (root:wheel 644) protecting \(config.folder)")
+        r.note("config   \(layout.configPath) (root:wheel 644) protecting \(config.folders.map(\.folder).joined(separator: ", "))")
         try writeRootFile(layout.daemonPlistPath, daemonPlist(layout: layout), mode: 0o644)
         r.note("daemon   \(layout.daemonPlistPath) (root:wheel 644, label \(layout.daemonLabel))")
         r.note("state    \(layout.stateDir) (root:wheel 755); events at \(layout.eventLogPath)")
@@ -282,7 +288,14 @@ public enum SystemInstall {
         }
         if Paths.exists(layout.lockStatePath) {
             setenv("AI_BARRIER_HOME", layout.stateDir, 1)
-            if let st = FolderLock.state(), (try? FolderLock.unlock()) == true { r.note("unlocked \(st.folder) (owner and mode restored)") }
+            let unlocked = try FolderLock.unlockAllReporting()
+            for state in unlocked.restored { r.note("unlocked \(state.folder) (owner and mode restored)") }
+            // A folder that cannot be restored (unmounted volume, deleted directory) must not
+            // leave the daemon stopped and its files in place: finish the teardown, then say
+            // exactly how to undo that one lock by hand, because the state file is about to go.
+            for failure in unlocked.failures {
+                r.problem("FAILED   could not restore \(failure.message) — undo it by hand: \(failure.recovery)")
+            }
         }
         if let a = account {
             if notifyStatus(layout: layout, uid: a.uid).loaded { _ = Installers.launchctl(["bootout", "gui/\(a.uid)/\(layout.notifyLabel)"]) }

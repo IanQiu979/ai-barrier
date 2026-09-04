@@ -2,6 +2,7 @@
 *.xcodeproj
 .swiftpm/
 .DS_Store
+dist/
 
 # per-session handoff notes
 .claude/HANDOFF.md

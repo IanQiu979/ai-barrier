@@ -1,10 +1,11 @@
 # AI Barrier
 
 Keeps local AI agent tools (Claude Code / Claude desktop, Cursor, ChatGPT desktop, Codex CLI,
-Opencode, Qwen Code, Kimi Code, Pi, Gemini CLI) out of **one** designated folder on macOS.
-Command-line only for now; config-file driven.
+Opencode, Qwen Code, Kimi Code, Pi, Gemini CLI) out of designated folders on macOS. The SwiftUI
+app is a dark-vault control center for folder state, live access verdicts, tool policy and the
+audit log; the CLI exposes the same `AIBarrierKit` enforcement engine.
 
-Week-1 status: the enforcement question is answered and both answers are shipped.
+The enforcement question is answered and both answers are shipped.
 
 * **True block** (kernel-enforced, per process): any tool started *through* the barrier runs under a
   Seatbelt profile that denies every read and write under the folder. Verified against real Claude
@@ -32,9 +33,59 @@ Requires Xcode command line tools (Swift 5.9+). No third-party dependencies.
 swift build -c release
 cp .build/release/ai-barrier ~/.local/bin/       # or anywhere on PATH
 swift test                                        # unit tests
+scripts/build-app.sh                              # dist/AI Barrier.app, ad-hoc signed
 ```
 
+## Install packages
+
+Release artifacts are prepared, not published from a developer machine. Once a release and tap
+are published, the supported install paths are:
+
+```sh
+brew install IanQiu979/tap/ai-barrier
+brew install --cask IanQiu979/tap/ai-barrier
+curl -fsSL https://raw.githubusercontent.com/IanQiu979/ai-barrier/main/scripts/install.sh | sh
+```
+
+The formula builds the CLI from source and is the only package that puts `ai-barrier` on your
+PATH. The cask installs just the ad-hoc-signed app, which uses its own bundled copy of the CLI
+internally; the two can be installed together in either order, and removing one leaves the other
+working. On macOS 15+, approve the app's first launch in **System Settings → Privacy & Security →
+Security → Open Anyway**. The shell installer defaults to `~/.local/bin` and does not require
+`sudo`.
+
+`ai-barrier doctor` reports the version and path of the CLI on your PATH and of any app-bundled
+CLI, and warns when they differ so you can update the one that is behind.
+
+Maintainers use `scripts/package-release.sh --version <version>` to create architecture-specific
+CLI/app archives plus the source archive and checksums. `scripts/render-homebrew.sh` turns those
+artifacts into a pinned formula and cask. The `Prepare release` workflow never publishes on its
+own: every run — tag push or manual dispatch — only builds arm64 and x86_64, runs the tests, and
+uploads the archives, checksums and rendered tap files as CI artifacts.
+
+Publishing is a separate, deliberate act:
+
+1. Push the `v<version>` tag; the workflow builds and uploads the artifacts.
+2. Download the `release-ready` artifact and inspect the archives, `checksums.txt`, formula and
+   cask.
+3. Re-run the workflow manually (**Run workflow**) with the tag selected as the ref and
+   `publish` set to `true`. Only that run calls `gh release create`, and it refuses to publish
+   from anything other than a tag ref.
+
 ## Quick start
+
+The app's first run asks for a folder first, then shows all catalogued tools set to **Block** so
+only exceptions need changing. Choose **Vault** for a folder that stays encrypted and closed until
+Touch ID, or **Watch** for a normal folder that the watcher locks while an outside AI tool runs.
+The dashboard then shows every protected folder, current AI processes with their **Allowed** /
+**Denied** / **Not running** verdict, installed GUI tools that can be opened inside the barrier,
+and the recent event log. That verdict is *effective* access — the Seatbelt profile, a closed
+vault and the folder lock combined — so a row can read `Allowed` next to a folder shown `Closed`
+when the process could lift the lock itself; the row says why. A single lock icon in the menu bar
+carries the same live state (teal protected, amber a vault is open, red a recent denial or alert)
+and reopens the window.
+
+The equivalent CLI path is:
 
 ```sh
 ai-barrier init --folder ~/Documents/Private      # writes ~/.config/ai-barrier/config.json
@@ -140,9 +191,9 @@ against the folder, expecting `EACCES`, and against the project, expecting a rea
 
 | Command | What it does |
 |---|---|
-| `init --folder <path> [--force]` | Write a default config protecting `<path>` (creates the folder) |
-| `status` | Config, folder mode/lock state, and for every running AI-tool process the kernel's verdict: *denied* or *CAN READ FOLDER — outside the barrier* |
-| `check` | Self-test: sandboxed `cat`/`ls`/write/nested child are denied, outside reads still work |
+| `init --folder <path> [--force]` | Write a default config protecting `<path>` (creates the folder); add further folders in the app |
+| `status` | Config, every folder's mode/lock state, and every running AI-tool process with its aggregate kernel verdict |
+| `check` | Self-test every configured folder: sandboxed `cat`/`ls`/write/nested child are denied, outside reads still work |
 | `profile` | Print the generated sandbox profile |
 | `run [--tool <id>] -- <cmd> …` | Run a CLI tool inside the barrier (`block`), or plainly with an event (`alert`/`off`) |
 | `launch <tool-id> [args]` | Start a GUI app inside the barrier (adds `--no-sandbox` for Electron/Chromium apps); refuses if an unsandboxed instance is already running |
@@ -151,10 +202,12 @@ against the folder, expecting `EACCES`, and against the project, expecting a rea
 | `autostart install\|start\|stop\|remove\|status` | LaunchAgent (`~/Library/LaunchAgents/dev.ai-barrier.watch.plist`) that runs `watch` at login and on volume mount; log in `~/Library/Logs/ai-barrier/watch.log` |
 | `install --system [--config <p>] [--user <login>]` | (sudo) Root LaunchDaemon `/Library/LaunchDaemons/dev.ai-barrier.watch.plist`, root-owned binary/config/state, `fs_usage` read attribution, per-user notify agent; supersedes `autostart` |
 | `uninstall --system` | (sudo) Stop and remove the system install, restoring the folder's owner/mode if locked |
-| `doctor` | Ownership of every root-owned piece, daemon state, shim order on PATH, catalogued tools installed but not shimmed; exit 1 on any FAIL |
+| `doctor` | Ownership of every root-owned piece, daemon state, shim order on PATH, catalogued tools installed but not shimmed, PATH-vs-app CLI version drift; exit 1 on any FAIL |
+| `version` | Print the version this binary reports (also `--version`) |
 | `notify-agent [--log <p>]` | What the per-user LaunchAgent runs: tails the daemon's `events.log` and posts its banners |
 | `watch [--once] [--action lock\|kill] [--ignore-pid N] [--no-notify] [--launchd]` | The fallback watcher (`--launchd`: exit 0 and park when the config/folder is missing) |
-| `lock` / `unlock` | Manually apply / clear the watcher's folder lock (`unlock` also recovers after a crash) |
+| `lock --folder <path-or-name>` / `unlock --folder <path-or-name>` | Manually apply / clear one watch-folder lock; the selector is optional with one configured folder |
+| `vault create\|migrate\|open\|close\|status [--folder <path-or-name>]` | The `closed-until-human` folder: create the encrypted sparse bundle (prints a recovery key once), move existing contents in, open it with Touch ID for a window, close it, report its state |
 | `tcc reset [tool-id]` | Revoke Documents/Desktop/Downloads grants so GUI apps re-prompt (folder must live there) |
 | `user create [--name ai] [-y]` | (sudo) Hidden standard macOS user for CLI agents + `/etc/sudoers.d/ai-barrier-<name>` + config mirror into its home + `chmod 700` the folder + `agentUser` in your config |
 | `user remove [--keep-home] [--force] [-y]` | (sudo) Revoke every grant, delete the sudoers file, the user and its home, drop `agentUser` |
@@ -171,7 +224,12 @@ overrides the state dir (`~/.ai-barrier`: shims, lock state, `events.log`). `--s
 
 ```json
 {
-  "protectedFolder": "~/Documents/Private",
+  "folders": [
+    { "path": "~/Documents/Private", "mode": "open-until-ai" },
+    { "path": "~/Documents/Journal", "mode": "closed-until-human",
+      "vault": { "image": "~/Library/Application Support/ai-barrier/vaults/Journal.sparsebundle", "windowMinutes": 30,
+                 "presence": "biometry" } }
+  ],
   "watcher": { "pollIntervalMs": 500, "lockedPollIntervalMs": 100, "blockAction": "lock", "notify": true, "accessCooldownSec": 10 },
   "agentUser": { "name": "ai", "preserveEnv": ["TERM", "LANG", "GIT_AUTHOR_NAME", "CLAUDE_CODE_OAUTH_TOKEN", "..."] },
   "tools": [
@@ -185,6 +243,11 @@ overrides the state dir (`~/.ai-barrier`: shims, lock state, `events.log`). `--s
   ]
 }
 ```
+
+The older single-folder `protectedFolder`/`mode`/`vault` shape is migrated when it is loaded and
+is written back as `folders`. Tool policy remains one global list: a tool's Block/Alert/Off state
+applies to every folder. Vault commands that target a multi-folder config accept
+`--folder <path-or-name>`; the selector is optional when exactly one folder is configured.
 
 `watcher.pollIntervalMs` is the idle cadence; `lockedPollIntervalMs` is used while the folder is
 locked so the lock lifts within ~100 ms of the offending tool exiting. `blockAction` (`lock` or
@@ -225,8 +288,8 @@ processes are visible.
   per-user watcher still cannot, because macOS exposes no per-process read events to user space.
   `fs_usage` names the *thread*, not the pid, and truncates very long paths (we keep the front, so
   the folder match is reliable and the file name may be cut).
-* Protect a folder hard-linked elsewhere, more than one folder, OS-level AI (Spotlight, Apple
-  Intelligence), or browser/cloud AI. All out of scope for week 1.
+* Protect a folder hard-linked elsewhere, the whole home/disk, OS-level AI (Spotlight, Apple
+  Intelligence), or browser/cloud AI. Those broader surfaces remain out of scope.
 * Chromium apps run inside the barrier lose their *internal* renderer sandbox (`--no-sandbox`).
 
 Details and evidence: [docs/FINDINGS.md](docs/FINDINGS.md).

@@ -2,6 +2,58 @@ import XCTest
 @testable import AIBarrierKit
 
 final class ConfigTests: XCTestCase {
+    func testMultiFolderConfigRoundTripsAndSelectsByPathOrUniqueName() throws {
+        let cfg = Config(
+            folders: [
+                ProtectedFolder(path: "/tmp/client-a"),
+                ProtectedFolder(path: "/tmp/client-b", mode: .closedUntilHuman,
+                                vault: VaultConfig(image: "/tmp/client-b.sparsebundle")),
+            ],
+            tools: Config.defaultTools()
+        )
+
+        let data = try cfg.encoded()
+        let json = String(decoding: data, as: UTF8.self)
+        XCTAssertTrue(json.contains("\"folders\""))
+        XCTAssertFalse(json.contains("\"protectedFolder\""), "new configs use only the list schema")
+        let back = try Config.decode(data)
+        XCTAssertEqual(back, cfg)
+        XCTAssertEqual(try back.folder(matching: "/tmp/client-a").path, "/tmp/client-a")
+        XCTAssertEqual(try back.folder(matching: "client-b").path, "/tmp/client-b")
+        XCTAssertThrowsError(try back.folder(matching: nil), "a target is required when more than one folder exists")
+    }
+
+    func testLegacySingleFolderConfigMigratesToListOnEncode() throws {
+        let legacy = #"{"protectedFolder":"/tmp/legacy","mode":"closed-until-human","vault":{"image":"/tmp/legacy.sparsebundle"},"tools":[]}"#
+        let cfg = try Config.decode(Data(legacy.utf8))
+        XCTAssertEqual(cfg.folders, [ProtectedFolder(path: "/tmp/legacy", mode: .closedUntilHuman,
+                                                     vault: VaultConfig(image: "/tmp/legacy.sparsebundle"))])
+        let encoded = String(decoding: try cfg.encoded(), as: UTF8.self)
+        XCTAssertTrue(encoded.contains("\"folders\""))
+        XCTAssertFalse(encoded.contains("\"protectedFolder\""))
+    }
+
+    func testRejectsDuplicateAndNestedFolders() {
+        XCTAssertThrowsError(try Config(folders: [ProtectedFolder(path: "/tmp/a"), ProtectedFolder(path: "/tmp/a")], tools: []).validate())
+        XCTAssertThrowsError(try Config(folders: [ProtectedFolder(path: "/tmp/a"), ProtectedFolder(path: "/tmp/a/inside")], tools: []).validate())
+    }
+
+    func testRejectsTwoVaultFoldersSharingOneImage() {
+        let image = "/tmp/shared.sparsebundle"
+        let config = Config(folders: [
+            ProtectedFolder(path: "/tmp/one", mode: .closedUntilHuman, vault: VaultConfig(image: image)),
+            ProtectedFolder(path: "/tmp/two", mode: .closedUntilHuman, vault: VaultConfig(image: image)),
+        ], tools: [])
+        XCTAssertThrowsError(try config.validate(), "one encrypted image cannot back two independent mount points")
+
+        let crossNested = Config(folders: [
+            ProtectedFolder(path: "/tmp/one", mode: .closedUntilHuman,
+                            vault: VaultConfig(image: "/tmp/two/hidden.sparsebundle")),
+            ProtectedFolder(path: "/tmp/two"),
+        ], tools: [])
+        XCTAssertThrowsError(try crossNested.validate(), "a vault image cannot hide inside any protected folder")
+    }
+
     func testDefaultConfigRoundTrips() throws {
         let cfg = Config.makeDefault(folder: "~/Documents/Private")
         let data = try cfg.encoded()
@@ -65,6 +117,24 @@ final class ConfigTests: XCTestCase {
 }
 
 final class SandboxProfileTests: XCTestCase {
+    func testProfileDeniesEveryConfiguredFolderAndVaultImage() {
+        let cfg = Config(
+            folders: [
+                ProtectedFolder(path: "/tmp/one"),
+                ProtectedFolder(path: "/tmp/two", mode: .closedUntilHuman,
+                                vault: VaultConfig(image: "/tmp/two.sparsebundle")),
+            ],
+            tools: []
+        )
+        let profile = Sandbox.profile(for: cfg)
+        for path in ["/tmp/one", "/private/tmp/one", "/tmp/two", "/private/tmp/two",
+                     "/tmp/two.sparsebundle", "/private/tmp/two.sparsebundle"] {
+            XCTAssertTrue(profile.contains("(subpath \"\(path)\")"), "missing deny for \(path)\n\(profile)")
+        }
+        XCTAssertEqual(profile.components(separatedBy: #"(regex #"^/dev/r?disk[0-9]")"#).count - 1, 1,
+                       "raw disks are denied once whenever any configured folder is a vault")
+    }
+
     func testProfileDeniesFolderAndRealpath() {
         let p = Sandbox.profile(protecting: "/tmp/protected")
         XCTAssertTrue(p.hasPrefix("(version 1)\n(allow default)\n"))
@@ -88,6 +158,45 @@ final class SandboxProfileTests: XCTestCase {
         XCTAssertTrue(out.contains("not permitted"), out)
         let (ok, out2) = try Sandbox.runCaptured(profile: Sandbox.profile(protecting: dir), argv: ["/bin/echo", "fine"])
         XCTAssertEqual(ok, 0); XCTAssertEqual(out2, "fine\n")
+    }
+
+    /// Every configured folder must actually be denied by the kernel, not merely mentioned in the
+    /// profile text: each folder gets its own probe file, and a sibling outside the config proves
+    /// the profile is not simply denying everything.
+    func testKernelDeniesEveryConfiguredFolder() throws {
+        let root = NSTemporaryDirectory() + "aib-multi-\(getpid())"
+        try? FileManager.default.removeItem(atPath: root)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        var probes: [String] = []
+        for name in ["one", "two", "three"] {
+            let dir = root + "/" + name
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let probe = dir + "/probe.txt"
+            try "secret-\(name)".write(toFile: probe, atomically: true, encoding: .utf8)
+            probes.append(probe)
+        }
+        let open = root + "/open"
+        try FileManager.default.createDirectory(atPath: open, withIntermediateDirectories: true)
+        let openProbe = open + "/probe.txt"
+        try "public".write(toFile: openProbe, atomically: true, encoding: .utf8)
+
+        let cfg = Config(
+            folders: [
+                ProtectedFolder(path: root + "/one"),
+                ProtectedFolder(path: root + "/two"),
+                ProtectedFolder(path: root + "/three"),
+            ],
+            tools: []
+        )
+        let profile = Sandbox.profile(for: cfg)
+        for probe in probes {
+            let (status, out) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/cat", probe])
+            XCTAssertNotEqual(status, 0, "the kernel let a sandboxed process read \(probe)\n\(out)")
+            XCTAssertTrue(out.contains("not permitted"), "\(probe): \(out)")
+        }
+        let (ok, out) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/cat", openProbe])
+        XCTAssertEqual(ok, 0, out)
+        XCTAssertEqual(out, "public")
     }
 
     func testSandboxOracleOnSelf() {
@@ -173,6 +282,76 @@ final class PathTests: XCTestCase {
 }
 
 final class FolderLockTests: XCTestCase {
+    func testWatcherLocksAndRestoresEveryPlainFolder() throws {
+        let home = NSTemporaryDirectory() + "aib-multi-watch-home-\(getpid())"
+        setenv("AI_BARRIER_HOME", home, 1)
+        let root = NSTemporaryDirectory() + "aib-multi-watch-\(getpid())"
+        let first = root + "/first", second = root + "/second"
+        try FileManager.default.createDirectory(atPath: first, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: second, withIntermediateDirectories: true)
+        defer {
+            _ = try? FolderLock.unlockAll()
+            chmod(first, 0o755); chmod(second, 0o755)
+            unsetenv("AI_BARRIER_HOME")
+            try? FileManager.default.removeItem(atPath: home)
+            try? FileManager.default.removeItem(atPath: root)
+        }
+        let executable = ProcessInfo.processInfo.arguments[0]
+        let basename = (executable as NSString).lastPathComponent
+        let config = Config(folders: [ProtectedFolder(path: first), ProtectedFolder(path: second)],
+                            tools: [ToolSpec(id: "test-runner", name: "Test runner", mode: .block,
+                                             executables: [basename])])
+        let sink = EventSink(notify: false); sink.quiet = true
+        let watcher = Watcher(config: config, sink: sink)
+        watcher.ignoredPids = []
+        var running = true
+        watcher.snapshot = { _ in
+            running ? [ProcessRecord(pid: getpid(), ppid: getppid(), uid: Int(getuid()),
+                                     name: basename, path: executable)] : []
+        }
+
+        let active = watcher.tick()
+        XCTAssertTrue(active.locked)
+        XCTAssertTrue(FolderLock.isLocked(first)); XCTAssertTrue(FolderLock.isLocked(second))
+        XCTAssertEqual(Set(FolderLock.states().map(\.folder)), Set([first, second]))
+
+        running = false
+        let idle = watcher.tick()
+        XCTAssertFalse(idle.locked)
+        XCTAssertFalse(FolderLock.isLocked(first)); XCTAssertFalse(FolderLock.isLocked(second))
+        XCTAssertEqual(Paths.mode(of: first), 0o755); XCTAssertEqual(Paths.mode(of: second), 0o755)
+    }
+
+    func testTwoLocksCoexistAndRestoreIndependently() throws {
+        let home = NSTemporaryDirectory() + "aib-multi-lock-home-\(getpid())"
+        setenv("AI_BARRIER_HOME", home, 1)
+        let root = NSTemporaryDirectory() + "aib-multi-lock-\(getpid())"
+        let first = root + "/first", second = root + "/second"
+        try FileManager.default.createDirectory(atPath: first, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: second, withIntermediateDirectories: true)
+        chmod(first, 0o750); chmod(second, 0o700)
+        defer {
+            _ = try? FolderLock.unlockAll()
+            chmod(first, 0o755); chmod(second, 0o755)
+            unsetenv("AI_BARRIER_HOME")
+            try? FileManager.default.removeItem(atPath: home)
+            try? FileManager.default.removeItem(atPath: root)
+        }
+
+        try FolderLock.lock(first)
+        try FolderLock.lock(second)
+        XCTAssertEqual(Set(FolderLock.states().map(\.folder)), Set([first, second]))
+        XCTAssertTrue(FolderLock.isLocked(first)); XCTAssertTrue(FolderLock.isLocked(second))
+
+        XCTAssertTrue(try FolderLock.unlock(first))
+        XCTAssertEqual(Paths.mode(of: first), 0o750)
+        XCTAssertFalse(FolderLock.isLocked(first)); XCTAssertTrue(FolderLock.isLocked(second))
+        XCTAssertEqual(FolderLock.state(for: second)?.originalMode, 0o700)
+        XCTAssertTrue(try FolderLock.unlock(second))
+        XCTAssertEqual(Paths.mode(of: second), 0o700)
+        XCTAssertTrue(FolderLock.states().isEmpty)
+    }
+
     func testLockUnlockRestoresMode() throws {
         let home = NSTemporaryDirectory() + "aib-home-\(getpid())"
         setenv("AI_BARRIER_HOME", home, 1)
