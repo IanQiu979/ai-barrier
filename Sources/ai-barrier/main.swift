@@ -1204,6 +1204,9 @@ func usage(exitCode: Int32 = 2) -> Never {
                                        folder is 700 and yours, so it is denied by construction; shims run tools as it
       grant <dir> … | revoke <dir> … | revoke --all
                                        ACL entries giving the agent user exactly the project directories it works in
+      notify-agent [--log <path>]      what the per-user LaunchAgent runs: tails the daemon's events.log and posts
+                                       its banners
+      version                          print the version this binary reports (also `--version`)
 
     """)
     exit(exitCode)

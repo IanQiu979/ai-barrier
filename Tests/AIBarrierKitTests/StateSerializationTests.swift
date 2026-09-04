@@ -359,6 +359,10 @@ final class CommandLineHelpTests: XCTestCase {
             let result = try run(spelling)
             XCTAssertEqual(result.status, 0, "ai-barrier \(spelling.joined()) exited \(result.status)\n\(result.output)")
             XCTAssertTrue(result.output.contains("usage: ai-barrier"), result.output)
+            // Every dispatched command must be listed; `version` and `notify-agent` were missing.
+            for command in ["notify-agent", "version"] {
+                XCTAssertTrue(result.output.contains(command), "help does not list \(command)\n\(result.output)")
+            }
         }
         let unknown = try run(["definitely-not-a-command"])
         XCTAssertNotEqual(unknown.status, 0, "an unknown command must still fail")
