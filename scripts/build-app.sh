@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 CONFIGURATION=release
 OUTPUT="$ROOT/dist/AI Barrier.app"
-VERSION=${AI_BARRIER_VERSION:-1.0.0}
+VERSION=${AI_BARRIER_VERSION:-$("$(dirname "$0")/barrier-version.sh")}
 BUILD_NUMBER=${AI_BARRIER_BUILD_NUMBER:-$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)}
 
 while [ "$#" -gt 0 ]; do
@@ -32,6 +32,7 @@ if ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
   echo "version must be one to three dot-separated integers: $VERSION" >&2
   exit 2
 fi
+"$ROOT/scripts/barrier-version.sh" "$VERSION"
 if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
   echo "AI_BARRIER_BUILD_NUMBER must be an integer: $BUILD_NUMBER" >&2
   exit 2

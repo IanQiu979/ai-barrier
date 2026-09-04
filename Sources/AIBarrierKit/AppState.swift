@@ -34,12 +34,16 @@ public struct ToolActivity: Identifiable, Equatable {
     public var tool: ToolSpec
     public var processes: [ProcessRecord]
     public var verdict: KernelVerdict
+    /// Why an `Allowed` verdict stands next to a folder shown `Closed` — a lock the process can
+    /// lift is not a denial, and the badge must not pretend otherwise.
+    public var note: String?
     public var id: String { tool.id }
 
-    public init(tool: ToolSpec, processes: [ProcessRecord], verdict: KernelVerdict) {
+    public init(tool: ToolSpec, processes: [ProcessRecord], verdict: KernelVerdict, note: String? = nil) {
         self.tool = tool
         self.processes = processes
         self.verdict = verdict
+        self.note = note
     }
 }
 
@@ -65,6 +69,7 @@ public struct DashboardSnapshot {
                             mayRead: (pid_t, String) -> Bool = Sandbox.mayRead,
                             isLocked: (String) -> Bool = FolderLock.isLocked,
                             isMounted: (String) -> Bool = Vault.isMounted,
+                            folderOwner: (String) -> Int? = { Paths.owner(of: $0)?.uid },
                             events: [Event] = EventLog.tail(),
                             appExists: (String) -> Bool = Paths.exists,
                             now: Date = Date(),
@@ -75,14 +80,32 @@ public struct DashboardSnapshot {
                            ? (isMounted(item.folder) ? .open : .closed)
                            : (isLocked(item.folder) ? .closed : .open))
         }
+        // The verdict is effective access, not one layer's opinion: Seatbelt, the vault's mount
+        // state and the POSIX lock all have to let the process through. It is never `Denied`
+        // unless every configured folder really is out of reach for that process — root and the
+        // folder's own owner can lift a chmod lock, so a lock does not deny them.
+        let lockedFolders = Set(folderRows.filter { !$0.folder.isVault && $0.state == .closed }.map(\.folder.folder))
+        let closedVaults = Set(folderRows.filter { $0.folder.isVault && $0.state == .closed }.map(\.folder.folder))
         let activity = config.tools.map { tool -> ToolActivity in
             let matching = processes.filter { ToolMatcher.match($0, tools: [tool]) != nil }
             guard !matching.isEmpty else { return ToolActivity(tool: tool, processes: [], verdict: .notRunning) }
+            var liftableLocks: Set<String> = []
             let canReadAnyFolder = matching.contains { process in
                 if let agentUid, process.uid == agentUid { return false }
-                return config.folders.contains { mayRead(process.pid, $0.folder) }
+                return config.folders.contains { item in
+                    let folder = item.folder
+                    if closedVaults.contains(folder) { return false }
+                    guard mayRead(process.pid, folder) else { return false }
+                    guard lockedFolders.contains(folder) else { return true }
+                    guard process.uid == 0 || process.uid == folderOwner(folder) else { return false }
+                    liftableLocks.insert(folder)
+                    return true
+                }
             }
-            return ToolActivity(tool: tool, processes: matching, verdict: canReadAnyFolder ? .allowed : .denied)
+            let note = canReadAnyFolder && !liftableLocks.isEmpty
+                ? "the lock on \(liftableLocks.sorted().map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")) does not stop its own owner"
+                : nil
+            return ToolActivity(tool: tool, processes: matching, verdict: canReadAnyFolder ? .allowed : .denied, note: note)
         }
         let alertKinds: Set<String> = ["unsandboxed-tool", "tool-started", "run-alert", "launch-alert",
                                        "access", "access-detected", "ejected", "tamper", "killed", "error"]

@@ -114,12 +114,18 @@ struct DashboardView: View {
         VaultCard(title: "Live AI activity") {
             VStack(spacing: 0) {
                 ForEach(model.snapshot.activity) { row in
-                    HStack {
-                        Text(row.tool.name).frame(width: 160, alignment: .leading)
-                        Text(row.processes.isEmpty ? "—" : row.processes.map { "pid \($0.pid)" }.joined(separator: ", "))
-                            .foregroundStyle(VaultTheme.secondary).lineLimit(1)
-                        Spacer()
-                        StatePill(text: row.verdict.rawValue, color: VaultTheme.color(for: row.verdict))
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(row.tool.name).frame(width: 160, alignment: .leading)
+                            Text(row.processes.isEmpty ? "—" : row.processes.map { "pid \($0.pid)" }.joined(separator: ", "))
+                                .foregroundStyle(VaultTheme.secondary).lineLimit(1)
+                            Spacer()
+                            StatePill(text: row.verdict.rawValue, color: VaultTheme.color(for: row.verdict))
+                        }
+                        if let note = row.note {
+                            Text(note).font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(VaultTheme.secondary).lineLimit(2)
+                        }
                     }
                     .font(.system(size: 12, design: .monospaced)).padding(.vertical, 7)
                     if row.id != model.snapshot.activity.last?.id { Divider().overlay(VaultTheme.border) }

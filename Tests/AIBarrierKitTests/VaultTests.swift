@@ -100,7 +100,7 @@ final class VaultSessionTests: XCTestCase {
     func testConcurrentSessionUpdatesDoNotLoseOtherVaults() {
         let home = NSTemporaryDirectory() + "aib-vault-concurrent-home-\(getpid())"
         setenv("AI_BARRIER_HOME", home, 1)
-        defer { Vault.clearSession(); unsetenv("AI_BARRIER_HOME"); try? FileManager.default.removeItem(atPath: home) }
+        defer { unsetenv("AI_BARRIER_HOME"); try? FileManager.default.removeItem(atPath: home) }
         let errorLock = NSLock()
         var errors: [Error] = []
 
@@ -125,13 +125,13 @@ final class VaultSessionTests: XCTestCase {
         XCTAssertFalse(s.expired(at: t.addingTimeInterval(899)))
         XCTAssertTrue(s.expired(at: t.addingTimeInterval(900)))
         XCTAssertFalse(VaultSession(folder: "/tmp/v", image: "/tmp/i", closesAt: nil).expired(at: .distantFuture), "until closed never expires")
-        XCTAssertNil(Vault.session())
+        XCTAssertNil(Vault.session(for: "/tmp/v"))
         try Vault.saveSession(s)
-        XCTAssertEqual(Vault.session()?.id, s.id)
-        XCTAssertEqual(Vault.session()?.closesAt?.timeIntervalSince1970, 1_000_900)
+        XCTAssertEqual(Vault.session(for: "/tmp/v")?.id, s.id)
+        XCTAssertEqual(Vault.session(for: "/tmp/v")?.closesAt?.timeIntervalSince1970, 1_000_900)
         XCTAssertEqual(Paths.mode(of: Vault.sessionPath), 0o600)
-        Vault.clearSession()
-        XCTAssertNil(Vault.session())
+        Vault.clearSession(folder: "/tmp/v")
+        XCTAssertNil(Vault.session(for: "/tmp/v"))
     }
 }
 
@@ -229,7 +229,11 @@ final class VaultImageTests: XCTestCase {
 
 final class VaultWatcherTests: XCTestCase {
     func testWatcherEjectsEveryMountedVaultIndependently() throws {
-        let first = "/tmp/aib-vault-one-\(getpid())", second = "/tmp/aib-vault-two-\(getpid())"
+        let first = NSTemporaryDirectory() + "aib-vault-one-\(getpid())"
+        let second = NSTemporaryDirectory() + "aib-vault-two-\(getpid())"
+        // A mounted vault's mount point is always a real directory; the watcher skips absent ones.
+        for path in [first, second] { try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true) }
+        defer { for path in [first, second] { chmod(path, 0o755); try? FileManager.default.removeItem(atPath: path) } }
         let executable = ProcessInfo.processInfo.arguments[0]
         let basename = (executable as NSString).lastPathComponent
         let config = Config(

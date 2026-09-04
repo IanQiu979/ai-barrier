@@ -457,3 +457,152 @@ final class DoctorCLIVersionTests: XCTestCase {
         XCTAssertNil(Doctor.cliVersion(of: binary + "-does-not-exist"))
     }
 }
+
+final class EffectiveVerdictTests: XCTestCase {
+    private let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, executables: ["Cursor"])
+    private let watched = "/tmp/watched", vault = "/tmp/vault"
+
+    private func config() -> Config {
+        Config(folders: [ProtectedFolder(path: watched),
+                         ProtectedFolder(path: vault, mode: .closedUntilHuman,
+                                         vault: VaultConfig(image: "/tmp/vault.sparsebundle"))],
+               tools: [tool])
+    }
+
+    private func process(uid: Int, pid: pid_t = 7) -> ProcessRecord {
+        ProcessRecord(pid: pid, ppid: 1, uid: uid, name: "Cursor", path: "/x/Cursor")
+    }
+
+    private func verdict(process: ProcessRecord, mayRead: @escaping (pid_t, String) -> Bool,
+                         locked: Bool, vaultMounted: Bool, owner: Int?) -> ToolActivity {
+        DashboardSnapshot.make(config: config(), processes: [process], mayRead: mayRead,
+                               isLocked: { locked && $0 == self.watched },
+                               isMounted: { vaultMounted && $0 == self.vault },
+                               folderOwner: { _ in owner },
+                               events: [], appExists: { _ in false },
+                               now: Date(timeIntervalSince1970: 0)).activity[0]
+    }
+
+    /// A process the kernel already denies is Denied whatever else is true.
+    func testSandboxedProcessIsDenied() {
+        let row = verdict(process: process(uid: 501), mayRead: { _, _ in false },
+                          locked: false, vaultMounted: true, owner: 501)
+        XCTAssertEqual(row.verdict, .denied)
+        XCTAssertNil(row.note)
+    }
+
+    /// A closed vault is unmounted ciphertext: nothing to read, whatever the kernel oracle says.
+    func testClosedVaultAloneDeniesEvenAnUnsandboxedProcess() {
+        let onlyVault = Config(folders: [ProtectedFolder(path: vault, mode: .closedUntilHuman,
+                                                         vault: VaultConfig(image: "/tmp/vault.sparsebundle"))],
+                               tools: [tool])
+        let closed = DashboardSnapshot.make(config: onlyVault, processes: [process(uid: 501)],
+                                            mayRead: { _, _ in true }, isLocked: { _ in false },
+                                            isMounted: { _ in false }, folderOwner: { _ in 501 },
+                                            events: [], appExists: { _ in false }, now: Date(timeIntervalSince1970: 0))
+        XCTAssertEqual(closed.activity[0].verdict, .denied)
+
+        let open = DashboardSnapshot.make(config: onlyVault, processes: [process(uid: 501)],
+                                          mayRead: { _, _ in true }, isLocked: { _ in false },
+                                          isMounted: { _ in true }, folderOwner: { _ in 501 },
+                                          events: [], appExists: { _ in false }, now: Date(timeIntervalSince1970: 0))
+        XCTAssertEqual(open.activity[0].verdict, .allowed, "a mounted vault really is readable")
+    }
+
+    /// Regression: a chmod-000 folder rendered `Closed` while its tool row still read `Allowed`.
+    func testAnUnprivilegedProcessIsDeniedByThePosixLock() {
+        let row = verdict(process: process(uid: 502), mayRead: { _, _ in true },
+                          locked: true, vaultMounted: false, owner: 501)
+        XCTAssertEqual(row.verdict, .denied, "mode 000 denies a process that is neither root nor the owner")
+        XCTAssertNil(row.note)
+    }
+
+    /// ...but the lock is not a denial for whoever can lift it: claiming otherwise would be a
+    /// false sense of safety.
+    func testTheOwnerAndRootAreNotFalselyDenied() {
+        let owner = verdict(process: process(uid: 501), mayRead: { _, _ in true },
+                            locked: true, vaultMounted: false, owner: 501)
+        XCTAssertEqual(owner.verdict, .allowed, "the folder's owner can chmod the lock away")
+        XCTAssertEqual(owner.note?.contains("watched"), true, owner.note ?? "no note explaining the Closed badge")
+
+        let root = verdict(process: process(uid: 0), mayRead: { _, _ in true },
+                           locked: true, vaultMounted: false, owner: 501)
+        XCTAssertEqual(root.verdict, .allowed, "root ignores mode bits")
+        XCTAssertNotNil(root.note)
+    }
+
+    func testAToolThatIsNotRunningStaysNotRunning() {
+        let row = DashboardSnapshot.make(config: config(), processes: [], mayRead: { _, _ in true },
+                                         isLocked: { _ in true }, isMounted: { _ in false },
+                                         folderOwner: { _ in 501 }, events: [], appExists: { _ in false },
+                                         now: Date(timeIntervalSince1970: 0)).activity[0]
+        XCTAssertEqual(row.verdict, .notRunning)
+        XCTAssertNil(row.note)
+    }
+}
+
+final class ActionPresentationTests: XCTestCase {
+    /// Regression: `recoveryKey` and `errorMessage` flipped in one update, and SwiftUI presents at
+    /// most one modal — the sheet carrying the one-time key could be the one it dropped.
+    func testTheErrorWaitsUntilTheRecoveryKeyIsAcknowledged() {
+        var presentation = ActionPresentation()
+        presentation.present(recoveryKey: "key-1234", error: "launchd refused to stop the existing AI Barrier watcher")
+        XCTAssertEqual(presentation.recoveryKey, "key-1234")
+        XCTAssertNil(presentation.error, "the alert must not compete with the key sheet")
+
+        presentation.acknowledgeRecoveryKey()
+        XCTAssertNil(presentation.recoveryKey)
+        XCTAssertEqual(presentation.error, "launchd refused to stop the existing AI Barrier watcher",
+                       "the failure is still reported, just after the key")
+
+        presentation.dismissError()
+        XCTAssertNil(presentation.error)
+    }
+
+    func testAnErrorWithoutAKeyShowsImmediately() {
+        var presentation = ActionPresentation()
+        presentation.present(recoveryKey: nil, error: "not a directory")
+        XCTAssertEqual(presentation.error, "not a directory")
+        XCTAssertNil(presentation.recoveryKey)
+
+        presentation.present(recoveryKey: "key", error: nil)
+        XCTAssertEqual(presentation.recoveryKey, "key")
+        presentation.acknowledgeRecoveryKey()
+        XCTAssertNil(presentation.error, "nothing was deferred, so nothing appears afterwards")
+    }
+}
+
+final class ReleaseVersionTests: XCTestCase {
+    private func runScript(_ arguments: [String]) throws -> (status: Int32, output: String) {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let script = root.appendingPathComponent("scripts/barrier-version.sh")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: script.path), "packaging scripts are not present")
+        let p = Process()
+        p.executableURL = script
+        p.arguments = arguments
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        try p.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
+
+    /// Regression: `doctor`'s drift warning compared two copies of a constant no release path ever
+    /// updated. Packaging now refuses a version the binaries would not report.
+    func testPackagingRefusesAVersionTheBinariesDoNotReport() throws {
+        let reported = try runScript([])
+        XCTAssertEqual(reported.status, 0, reported.output)
+        XCTAssertEqual(reported.output.trimmingCharacters(in: .whitespacesAndNewlines), BarrierVersion.current,
+                       "the packaging scripts and the binaries must read one version")
+
+        let agreeing = try runScript([BarrierVersion.current])
+        XCTAssertEqual(agreeing.status, 0, agreeing.output)
+
+        let drifted = try runScript(["9.9.9"])
+        XCTAssertNotEqual(drifted.status, 0, "a tag that drifts from the code must fail the build")
+        XCTAssertTrue(drifted.output.contains(BarrierVersion.current), drifted.output)
+    }
+}

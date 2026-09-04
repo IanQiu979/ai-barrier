@@ -19,6 +19,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$VERSION" ]; then echo "--version is required" >&2; exit 2; fi
+"$ROOT/scripts/barrier-version.sh" "$VERSION"
 case "$OUTPUT" in ""|"/"|"$HOME"|"$ROOT") echo "refusing unsafe output: $OUTPUT" >&2; exit 2;; esac
 if [ -e "$OUTPUT" ] && [ "$(find "$OUTPUT" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
   echo "output directory is not empty: $OUTPUT" >&2

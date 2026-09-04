@@ -41,11 +41,11 @@ struct AIBarrierMenuBarApp: App {
                     .accessibilityLabel(model.pane == .settings ? "Show dashboard" : "Show settings")
                 }
             }
-            .alert("AI Barrier", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
-                Button("OK", role: .cancel) { model.errorMessage = nil }
+            .alert("AI Barrier", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.dismissError() } })) {
+                Button("OK", role: .cancel) { model.dismissError() }
             } message: { Text(model.errorMessage ?? "") }
-            .sheet(isPresented: Binding(get: { model.recoveryKey != nil }, set: { if !$0 { model.recoveryKey = nil } })) {
-                RecoveryKeyView(key: model.recoveryKey ?? "") { model.recoveryKey = nil }
+            .sheet(isPresented: Binding(get: { model.recoveryKey != nil }, set: { if !$0 { model.acknowledgeRecoveryKey() } })) {
+                RecoveryKeyView(key: model.recoveryKey ?? "") { model.acknowledgeRecoveryKey() }
             }
         }
         .windowResizability(.contentMinSize)

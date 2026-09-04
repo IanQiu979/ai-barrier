@@ -39,11 +39,6 @@ public enum FolderLock {
         states().first { $0.folder == folder }
     }
 
-    /// Compatibility for single-folder callers.
-    public static func state() -> LockState? {
-        states().first
-    }
-
     public static func isLocked(_ folder: String) -> Bool {
         state(for: folder) != nil
     }
@@ -75,14 +70,14 @@ public enum FolderLock {
     }
 
     /// Restore the recorded mode (and owner) and forget the lock. Safe to call when not locked.
-    public static func unlock(_ folder: String? = nil) throws -> Bool {
+    public static func unlock(_ folder: String) throws -> Bool {
         try StateLock.withFileLock(mutationLockPath) { try unlockRecorded(folder) }
     }
 
     /// The read-modify-write itself; callers hold the state lock.
-    private static func unlockRecorded(_ folder: String?) throws -> Bool {
+    private static func unlockRecorded(_ folder: String) throws -> Bool {
         var all = states()
-        guard let st = folder.flatMap({ requested in all.first { $0.folder == requested } }) ?? (folder == nil ? all.first : nil) else { return false }
+        guard let st = all.first(where: { $0.folder == folder }) else { return false }
         if let u = st.originalUid, let g = st.originalGid, chown(st.folder, uid_t(u), gid_t(g)) != 0 {
             throw BarrierError.message("chown restore failed: \(String(cString: strerror(errno)))")
         }

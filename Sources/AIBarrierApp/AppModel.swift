@@ -9,8 +9,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var snapshot = DashboardSnapshot(folders: [], activity: [], launchTools: [], events: [], accent: .protected)
     @Published var pane: Pane = .dashboard
     @Published var onboarding = OnboardingFlow()
-    @Published var errorMessage: String?
-    @Published var recoveryKey: String?
+    @Published private(set) var presentation = ActionPresentation()
     @Published private(set) var autostartEnabled = false
     @Published private(set) var rootInstalled = false
     @Published private(set) var rootRunning = false
@@ -44,6 +43,12 @@ final class AppModel: ObservableObject {
     }
 
     var needsOnboarding: Bool { config == nil && configLoadError == nil }
+    var errorMessage: String? { presentation.error }
+    var recoveryKey: String? { presentation.recoveryKey }
+
+    func showError(_ message: String) { presentation.present(recoveryKey: nil, error: message) }
+    func dismissError() { presentation.dismissError() }
+    func acknowledgeRecoveryKey() { presentation.acknowledgeRecoveryKey() }
     var logPath: String { currentLogPath }
     var configEditable: Bool { !rootInstalled }
 
@@ -78,19 +83,19 @@ final class AppModel: ObservableObject {
     /// report its outcome — a recovery key, or the error — back on it.
     private func perform(_ message: String, _ work: @escaping (_ publish: @escaping (String) -> Void) throws -> Void) {
         guard !busy else {
-            errorMessage = "\(busyMessage ?? "Another action") is still running; wait for it to finish and try again."
+            showError("\(busyMessage ?? "Another action") is still running; wait for it to finish and try again.")
             return
         }
         busy = true
         busyMessage = message
-        errorMessage = nil
+        presentation.dismissError()
         Task { [weak self] in
             let outcome = await Task.detached(priority: .userInitiated) { BarrierAction.run(work) }.value
             guard let self else { return }
             // The key first, always: a vault that exists must never lose its only way back, even
-            // when a later step (enabling the watcher, applying tool modes) failed.
-            if let key = outcome.recoveryKey { self.recoveryKey = key }
-            if let error = outcome.error { self.errorMessage = "\(error)" }
+            // when a later step (enabling the watcher, applying tool modes) failed. The error waits
+            // for the sheet so the two modals cannot race.
+            self.presentation.present(recoveryKey: outcome.recoveryKey, error: outcome.error.map { "\($0)" })
             self.sampler.invalidateLaunchdState()
             self.busy = false
             self.busyMessage = nil
@@ -104,7 +109,7 @@ final class AppModel: ObservableObject {
             ? ProtectedFolder(path: folder, mode: mode, vault: VaultConfig(image: VaultConfig.defaultImagePath(forFolder: folder)))
             : ProtectedFolder(path: folder)
         do { try onboarding.chooseFolder(item) }
-        catch { errorMessage = "\(error)" }
+        catch { showError("\(error)") }
     }
 
     func setOnboardingToolMode(id: String, mode: ToolMode) { onboarding.setToolMode(id: id, mode: mode) }
@@ -126,7 +131,7 @@ final class AppModel: ObservableObject {
                 }
                 try userWatcher.enable(configPath: controller.configPath, barrier: cli)
             }
-        } catch { errorMessage = "\(error)" }
+        } catch { showError("\(error)") }
     }
 
     func setToolMode(id: String, mode: ToolMode) {
@@ -139,7 +144,7 @@ final class AppModel: ObservableObject {
                 try userWatcher.reloadIfInstalled(configPath: controller.configPath, barrier: cli)
             }
         }
-        catch { errorMessage = "\(error)" }
+        catch { showError("\(error)") }
     }
 
     func addFolder(_ path: String, as mode: FolderMode) {
@@ -155,7 +160,7 @@ final class AppModel: ObservableObject {
                 }
                 try userWatcher.reloadIfInstalled(configPath: controller.configPath, barrier: cli)
             }
-        } catch { errorMessage = "\(error)" }
+        } catch { showError("\(error)") }
     }
 
     func toggleVault(_ folder: ProtectedFolder) {
@@ -187,11 +192,11 @@ final class AppModel: ObservableObject {
                 if enabled { try userWatcher.enable(configPath: configPath, barrier: cli) }
                 else { try userWatcher.disable() }
             }
-        } catch { errorMessage = "\(error)"; refresh() }
+        } catch { showError("\(error)"); refresh() }
     }
 
     func revealFullLog() {
-        if !Paths.exists(logPath) { errorMessage = "No activity log exists yet at \(logPath)"; return }
+        if !Paths.exists(logPath) { showError("No activity log exists yet at \(logPath)"); return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: logPath)])
     }
 

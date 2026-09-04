@@ -41,7 +41,38 @@ final class RecoveryKeyRelay: @unchecked Sendable {
     }
 }
 
+/// Sequences the two modals an action can produce. SwiftUI presents at most one at a time and
+/// drops the loser, so a recovery key — printed once, ever — is shown first and the error waits
+/// until the human has acknowledged it.
+public struct ActionPresentation: Equatable {
+    public private(set) var recoveryKey: String?
+    public private(set) var error: String?
+    private var deferredError: String?
+
+    public init() {}
+
+    public mutating func present(recoveryKey key: String?, error message: String?) {
+        guard let key else {
+            error = message
+            return
+        }
+        recoveryKey = key
+        deferredError = message
+        error = nil
+    }
+
+    public mutating func acknowledgeRecoveryKey() {
+        recoveryKey = nil
+        error = deferredError
+        deferredError = nil
+    }
+
+    public mutating func dismissError() { error = nil }
+}
+
 /// The one place the CLI, the app bundle and `doctor` agree on what "this build" is.
+/// `scripts/barrier-version.sh` reads this literal, so the formula, the app bundle, the release
+/// archives and the workflow all package exactly the version the binaries report.
 public enum BarrierVersion {
     public static let current = "1.0.0"
 }

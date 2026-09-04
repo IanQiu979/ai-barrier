@@ -53,6 +53,7 @@ public final class AppSampler: @unchecked Sendable {
         public var agentUid: (String) -> Int? = { AgentUser.lookup($0).map { Int($0.uid) } }
         public var mayRead: (pid_t, String) -> Bool = Sandbox.mayRead
         public var isLocked: (String) -> Bool = FolderLock.isLocked
+        public var folderOwner: (String) -> Int? = { Paths.owner(of: $0)?.uid }
         public var recordedLocks: (String) -> Set<String> = { Set(FolderLock.states(path: $0).map(\.folder)) }
         public var isMounted: (String) -> Bool = Vault.isMounted
         public var events: (String) -> [Event] = { EventLog.tail(path: $0, limit: 12) }
@@ -142,6 +143,7 @@ public final class AppSampler: @unchecked Sendable {
                                               mayRead: probes.mayRead,
                                               isLocked: { rootInstalled ? rootLocks.contains($0) : self.probes.isLocked($0) },
                                               isMounted: probes.isMounted,
+                                              folderOwner: probes.folderOwner,
                                               events: probes.events(logPath),
                                               appExists: probes.appExists,
                                               now: probes.now(),

@@ -203,8 +203,6 @@ public enum Vault {
     }
 
     public static func session(for folder: String) -> VaultSession? { sessions().first { $0.folder == folder } }
-    /// Compatibility for the single-folder CLI paths while they migrate to explicit selection.
-    public static func session() -> VaultSession? { sessions().first }
 
     public static func saveSession(_ s: VaultSession) throws {
         try withSessionMutationLock {
@@ -215,9 +213,6 @@ public enum Vault {
             try enc.encode(all).write(to: URL(fileURLWithPath: sessionPath), options: .atomic)
             chmod(sessionPath, 0o600)
         }
-    }
-    public static func clearSession() {
-        try? withSessionMutationLock { try? FileManager.default.removeItem(atPath: sessionPath) }
     }
     public static func clearSession(folder: String) {
         try? withSessionMutationLock {
