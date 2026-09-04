@@ -26,8 +26,10 @@ The enforcement question is answered and both answers are shipped.
 * **Every GUI launch path** (M4): `ai-barrier launcher install --takeover` makes the barrier's
   wrapper the LaunchServices result for the app's real name, so Spotlight, `open -a`, and Open
   With enter the sandbox too, with the document or URL the launch carried forwarded to the app.
-  `launcher restore` is the tested undo; the watcher reasserts an installed takeover after the
-  original app's bundle version changes.
+  `launcher restore` is the tested undo; the per-user watcher reasserts an installed takeover after
+  the original app's bundle version changes. LaunchServices registrations are per user, so the root
+  daemon from `install --system` cannot do that repair — reassert it yourself with
+  `launcher install --takeover` after such an app updates ([FINDINGS §18.4](docs/FINDINGS.md)).
 * File permissions/ACLs alone **cannot** do this per *process* on macOS, only per *user*; see
   [docs/FINDINGS.md](docs/FINDINGS.md) for the evidence and the limitations of each layer.
 
@@ -116,7 +118,8 @@ Then:
   a banner instead of silently handing off to the unsandboxed instance. Run
   `ai-barrier launcher restore [tool-id...]` to remove takeover wrappers and immediately restore the
   original app registrations; if a wrapper was deleted by hand, restore re-registers the original so
-  the name still resolves.
+  the name still resolves. Restore only ever touches a registration for a tool AI Barrier recorded a
+  takeover for, so running it on a machine that never took anything over changes nothing.
 * Anything still started outside the barrier (for example, another agent invoking the original
   bundle by its absolute path) is caught by the watcher, which launchd keeps running.
 

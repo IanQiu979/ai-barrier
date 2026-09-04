@@ -152,6 +152,9 @@ func cmdStatus(_ o: Options) {
     if layout.isInstalled {
         let st = SystemInstall.daemonStatus(layout: layout)
         print("  system    \(st.pid.map { "root daemon running (pid \($0))" } ?? "root daemon installed but not running") — \(layout.daemonPlistPath); `ai-barrier doctor` for details")
+        if cfg.tools.contains(where: { $0.appPath != nil && Installers.isTakeover(tool: $0) }) {
+            print("            takeover update repair is OFF under the root daemon — \(Installers.systemModeReconcileLimitation)")
+        }
         print("  events    \(layout.eventLogPath)")
     } else {
         print("  autostart \(autostartSummary())")
@@ -535,9 +538,9 @@ func cmdLauncher(_ o: Options) {
                 case .restored:
                     print("restored \(t.name): wrapper removed; original registered at \(t.appPath ?? "?")")
                 case .recovered:
-                    print("no takeover wrapper for \(t.id); re-registered the original at \(t.appPath ?? "?") so the name resolves again")
+                    print("takeover wrapper for \(t.id) was already gone; re-registered the original at \(t.appPath ?? "?") so the name resolves again")
                 case .none:
-                    print("no takeover for \(t.id)")
+                    print("no takeover for \(t.id); registration untouched")
                 }
             } catch { fail("\(error)") }
         }

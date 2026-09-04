@@ -39,6 +39,8 @@ public final class Watcher {
     /// M4: production injects version-based LaunchServices takeover reconciliation. It is a no-op
     /// by default so unit users of Watcher never touch the live registration database.
     public var takeoverReconciler: () throws -> Installers.TakeoverReconciliation = { .init() }
+    /// How often `takeoverReconciler` may run, in seconds; it is not part of enforcement.
+    public var takeoverReconcileInterval: TimeInterval = 300
 
     // Vault mode; overridable so tests can simulate a mounted vault without hdiutil.
     public var vaultIsMounted: (String) -> Bool = Vault.isMounted
@@ -51,6 +53,8 @@ public final class Watcher {
     private var reportedSourceFailure = false
     private var reportedTakeoverFailure = false
     private var reportedTakeoverFailures: Set<String> = []
+    private var reportedTakeoverUnsupported = false
+    private var lastTakeoverReconcile: Date?
     private var unattributed = 0
 
     private var knownPids: Set<pid_t> = []
@@ -100,15 +104,20 @@ public final class Watcher {
         public var ejected = false
     }
 
-    /// One poll. Events fire on *tool-level* transitions (a Chromium app is a swarm of helper
-    /// processes; nobody wants one banner per renderer).
-    @discardableResult
-    public func tick() -> TickResult {
-        ticks += 1
-        openPathsCache.removeAll(keepingCapacity: true)
+    /// Reasserting a takeover means parsing app Info.plists and calling `lsregister`, both far too
+    /// expensive for a loop that runs every 100–500 ms — and a bundle version changes a few times a
+    /// year. Poll it on its own coarse interval instead, so enforcement never waits on it.
+    private func reconcileTakeoversIfDue() {
+        let at = now()
+        if let last = lastTakeoverReconcile, at.timeIntervalSince(last) < takeoverReconcileInterval { return }
+        lastTakeoverReconcile = at
         do {
             let result = try takeoverReconciler()
             reportedTakeoverFailure = false
+            if let limitation = result.unsupported, !reportedTakeoverUnsupported {
+                reportedTakeoverUnsupported = true
+                sink.emit(Event(kind: "takeover-repair-unavailable", detail: limitation))
+            }
             for repair in result.repairs {
                 sink.emit(Event(kind: "takeover-restored", tool: repair.toolId,
                                 detail: "re-registered \(repair.name) takeover after app update \(repair.oldVersion) → \(repair.newVersion)"))
@@ -127,6 +136,15 @@ public final class Watcher {
             // Keep enforcing and avoid repeating the same error every poll. A later success clears
             // the latch, so a new failure is still reported.
         }
+    }
+
+    /// One poll. Events fire on *tool-level* transitions (a Chromium app is a swarm of helper
+    /// processes; nobody wants one banner per renderer).
+    @discardableResult
+    public func tick() -> TickResult {
+        ticks += 1
+        reconcileTakeoversIfDue()
+        openPathsCache.removeAll(keepingCapacity: true)
         var r = TickResult()
         let procs = snapshot(allUsers ? nil : Int(getuid()))
         r.hits = ToolMatcher.hits(in: procs, tools: config.tools, ignoring: ignoredPids)

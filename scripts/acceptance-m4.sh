@@ -97,14 +97,14 @@ say 'Prove the scratch original is name-resolvable before takeover'
 open -g -a "$NAME"
 i=0
 while test ! -e "$ROOT/verdict-ProbeMain" && test "$i" -lt 200; do sleep 0.02; i=$((i + 1)); done
-rg -q '^READ M4-SECRET' "$ROOT/verdict-ProbeMain" || bad 'baseline name launch did not reach the unsandboxed scratch original'
+grep -q '^READ M4-SECRET' "$ROOT/verdict-ProbeMain" || bad 'baseline name launch did not reach the unsandboxed scratch original'
 ok 'scratch original is name-resolvable from the user application domain'
 stop_probes
 find "$ROOT" -maxdepth 1 -type f -name 'verdict-*' -delete
 
 say 'Install takeover and launch by display name'
 AI_BARRIER_HOME="$STATE" "$BIN" launcher install --takeover "$TOOL" --config "$CFG"
-"$LSR" -dump | rg -F "$WRAPPER" >/dev/null || bad "wrapper is not registered"
+"$LSR" -dump | grep -qF "$WRAPPER" || bad "wrapper is not registered"
 for key in CFBundleDocumentTypes CFBundleURLTypes; do
     plutil -extract "$key" xml1 -o "$ROOT/original-$key.plist" "$APP/Contents/Info.plist"
     plutil -extract "$key" xml1 -o "$ROOT/wrapper-$key.plist" "$WRAPPER/Contents/Info.plist"
@@ -116,19 +116,19 @@ i=0
 while test ! -e "$ROOT/verdict-ProbeRenderer" && test "$i" -lt 200; do sleep 0.02; i=$((i + 1)); done
 test -e "$ROOT/verdict-ProbeRenderer" || bad "name launch did not start the takeover wrapper"
 for process in ProbeMain ProbeHelper ProbePlugin ProbeRenderer; do
-    rg -q '^DENIED errno=' "$ROOT/verdict-$process" || bad "$process read the protected file through takeover"
+    grep -q '^DENIED errno=' "$ROOT/verdict-$process" || bad "$process read the protected file through takeover"
 done
 
 i=0
 while test "$i" -lt 100; do
     STATUS=$(AI_BARRIER_HOME="$STATE" "$BIN" status --config "$CFG")
-    echo "$STATUS" | rg -q 'ProbeRenderer: denied by kernel \(sandboxed\)' && break
+    echo "$STATUS" | grep -qF 'ProbeRenderer: denied by kernel (sandboxed)' && break
     sleep 0.02
     i=$((i + 1))
 done
 printf '%s\n' "$STATUS"
 for process in ProbeMain ProbeHelper ProbePlugin ProbeRenderer; do
-    echo "$STATUS" | rg -q "$process: denied by kernel \(sandboxed\)" || bad "status did not show sandbox denial for $process"
+    echo "$STATUS" | grep -qF "$process: denied by kernel (sandboxed)" || bad "status did not show sandbox denial for $process"
 done
 ok 'open -a name path entered the barrier; main and every helper were kernel-denied'
 stop_probes
@@ -153,11 +153,11 @@ say 'Undo takeover and prove the original registration is active'
 rm -f "$ROOT"/verdict-* "$ROOT"/argv-*
 AI_BARRIER_HOME="$STATE" "$BIN" launcher restore "$TOOL" --config "$CFG"
 test ! -e "$WRAPPER" || bad "restore left the takeover wrapper installed"
-"$LSR" -dump | rg -F "$APP" >/dev/null || bad "restore did not register the scratch original"
+"$LSR" -dump | grep -qF "$APP" || bad "restore did not register the scratch original"
 open -g -a "$NAME"
 i=0
 while test ! -e "$ROOT/verdict-ProbeMain" && test "$i" -lt 200; do sleep 0.02; i=$((i + 1)); done
-rg -q '^READ M4-SECRET' "$ROOT/verdict-ProbeMain" || bad "restored original did not launch unsandboxed by name"
+grep -q '^READ M4-SECRET' "$ROOT/verdict-ProbeMain" || bad "restored original did not launch unsandboxed by name"
 ok 'restore removed the wrapper and immediate name launch reached the original scratch bundle'
 stop_probes
 
@@ -167,14 +167,14 @@ trap - EXIT HUP INT TERM
 test ! -e "$ROOT" || bad 'scratch root remains after cleanup'
 test ! -e "$APP" || bad 'scratch original remains after cleanup'
 test ! -e "$WRAPPER" || bad 'takeover wrapper remains after cleanup'
-"$LSR" -dump | rg -F "$APP" >/dev/null && bad 'scratch original remains registered'
-"$LSR" -dump | rg -F "$WRAPPER" >/dev/null && bad 'takeover wrapper remains registered'
+"$LSR" -dump | grep -qF "$APP" && bad 'scratch original remains registered'
+"$LSR" -dump | grep -qF "$WRAPPER" && bad 'takeover wrapper remains registered'
 pgrep -f "$APP/Contents/MacOS/Probe" >/dev/null 2>&1 && bad 'scratch helper processes remain'
 ok 'no scratch registration, helper process, wrapper, or Cursor copy remains'
 
 say 'Real Cursor safety check'
 open -Rga Cursor
-"$LSR" -dump | rg -q '^path: +/Applications/Cursor\.app' || bad 'real Cursor registration missing'
+"$LSR" -dump | grep -qE '^path: +/Applications/Cursor\.app' || bad 'real Cursor registration missing'
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Cursor.app/Contents/Info.plist)
 ok "real /Applications/Cursor.app remains registered and untouched at version $version"
 df -h .

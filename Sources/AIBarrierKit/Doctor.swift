@@ -191,13 +191,24 @@ public enum Doctor {
         return out
     }
 
-    public static func launcherChecks(config: Config, dir: String = Installers.launchersDir()) -> [Check] {
+    public static func launcherChecks(config: Config, dir: String = Installers.launchersDir(),
+                                      systemDaemonInstalled: Bool = false) -> [Check] {
+        var out: [Check] = []
         let missing = config.tools.filter {
             $0.mode != .off && $0.appPath != nil && $0.isInstalled
                 && !Paths.exists(Installers.launcherPath(for: $0, dir: dir))
                 && !Installers.isTakeover(tool: $0, dir: dir)
         }.map { $0.id }
-        return missing.isEmpty ? [] : [Check(.info, "GUI tools without a Dock launcher", missing.joined(separator: ", ") + " — `ai-barrier launcher install`")]
+        if !missing.isEmpty {
+            out.append(Check(.info, "GUI tools without a Dock launcher", missing.joined(separator: ", ") + " — `ai-barrier launcher install`"))
+        }
+        // The root daemon replaces the per-user watcher, and its lsregister calls would land in
+        // root's registration database, so nothing reasserts these takeovers after an app update.
+        let takenOver = config.tools.filter { $0.appPath != nil && Installers.isTakeover(tool: $0, dir: dir) }.map { $0.id }
+        if systemDaemonInstalled, !takenOver.isEmpty {
+            out.append(Check(.warn, "takeover update repair", "\(takenOver.joined(separator: ", ")): \(Installers.systemModeReconcileLimitation)"))
+        }
+        return out
     }
 
     /// A `closed-until-human` folder: image and key present, backups excluded, the human check
@@ -334,7 +345,7 @@ public enum Doctor {
             out += vaultChecks(config: c)
             out += agentUserChecks(config: c, account: account, grants: Grants.load(path: Grants.path(stateDir: Paths.stateDir(home: account.home))))
             out += shimChecks(config: c)
-            out += launcherChecks(config: c)
+            out += launcherChecks(config: c, systemDaemonInstalled: layout.isInstalled)
         } else {
             out.append(Check(.warn, "config", "no user config; `ai-barrier init --folder <path>`"))
         }

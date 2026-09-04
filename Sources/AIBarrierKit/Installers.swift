@@ -167,11 +167,50 @@ public enum Installers {
         return bundle
     }
 
+    /// Takeover is two-sided: a wrapper on disk *and* the original unregistered. The wrapper alone
+    /// cannot record the second half, because losing the wrapper is exactly the case that needs
+    /// repair, so each installed takeover also leaves a record in the state dir. Without a record
+    /// there is no evidence a takeover ever happened and `restore` must not touch registrations.
+    public struct TakeoverRecord: Codable, Equatable {
+        public var toolId: String
+        public var name: String
+        public var originalPath: String
+        public var wrapperPath: String
+
+        public init(toolId: String, name: String, originalPath: String, wrapperPath: String) {
+            self.toolId = toolId
+            self.name = name
+            self.originalPath = originalPath
+            self.wrapperPath = wrapperPath
+        }
+    }
+
+    public static func takeoverRecordDir(stateDir: String = Paths.stateDir) -> String { stateDir + "/takeovers" }
+    public static func takeoverRecordPath(toolId: String, stateDir: String = Paths.stateDir) -> String {
+        takeoverRecordDir(stateDir: stateDir) + "/\(toolId).json"
+    }
+
+    public static func takeoverRecord(toolId: String, stateDir: String = Paths.stateDir) -> TakeoverRecord? {
+        guard let data = FileManager.default.contents(atPath: takeoverRecordPath(toolId: toolId, stateDir: stateDir)) else { return nil }
+        return try? JSONDecoder().decode(TakeoverRecord.self, from: data)
+    }
+
+    static func writeTakeoverRecord(_ record: TakeoverRecord, stateDir: String) throws {
+        try FileManager.default.createDirectory(atPath: takeoverRecordDir(stateDir: stateDir), withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(record)
+        try data.write(to: URL(fileURLWithPath: takeoverRecordPath(toolId: record.toolId, stateDir: stateDir)), options: .atomic)
+    }
+
+    static func removeTakeoverRecord(toolId: String, stateDir: String) {
+        try? FileManager.default.removeItem(atPath: takeoverRecordPath(toolId: toolId, stateDir: stateDir))
+    }
+
     /// Replace name-based LaunchServices resolution with an AI Barrier wrapper while leaving the
     /// original bundle at `tool.appPath`, which is what the wrapper eventually launches.
     @discardableResult
     public static func installTakeover(tool: ToolSpec, barrier: String = selfPath(), dir: String = launchersDir(),
                                        configPath: String? = nil, homeOverride: String? = nil,
+                                       stateDir: String = Paths.stateDir,
                                        runner: LaunchServices.Runner = LaunchServices.run) throws -> String {
         guard let original = tool.appPath, Paths.isDirectory(original) else {
             throw BarrierError.message("\(tool.name) has no app at \(tool.appPath ?? "?")")
@@ -188,9 +227,12 @@ public enum Installers {
         do {
             try LaunchServices.require(["-u", original], runner: runner)
             try LaunchServices.require(["-f", wrapper], runner: runner)
+            try writeTakeoverRecord(TakeoverRecord(toolId: tool.id, name: tool.name, originalPath: original, wrapperPath: wrapper),
+                                    stateDir: stateDir)
         } catch {
             _ = runner(["-f", original])
             try? FileManager.default.removeItem(atPath: wrapper)
+            removeTakeoverRecord(toolId: tool.id, stateDir: stateDir)
             throw error
         }
         return wrapper
@@ -199,10 +241,10 @@ public enum Installers {
     public enum RestoreOutcome: Equatable {
         /// The wrapper was removed and the original re-registered.
         case restored
-        /// No wrapper was present, so the original was force-registered: takeover state is two-sided
-        /// and a wrapper deleted out of band would otherwise leave the original unregistered forever.
+        /// The wrapper was gone but a takeover record proves we unregistered the original, so the
+        /// original was force-registered to bring the display name back.
         case recovered
-        /// Nothing to restore: the tool's app is not on this Mac.
+        /// No takeover was ever installed for this tool; no registration was touched.
         case none
     }
 
@@ -210,12 +252,18 @@ public enum Installers {
     /// original fails, so a transient LaunchServices error never leaves the display name dead.
     @discardableResult
     public static func restoreTakeover(tool: ToolSpec, dir: String = launchersDir(),
+                                       stateDir: String = Paths.stateDir,
                                        runner: LaunchServices.Runner = LaunchServices.run) throws -> RestoreOutcome {
         guard let original = tool.appPath else { throw BarrierError.message("\(tool.id) has no appPath") }
         let wrapper = takeoverLauncherPath(for: tool, dir: dir)
         guard Paths.exists(wrapper) else {
-            guard Paths.isDirectory(original) else { return .none }
+            // Only a record proves this tool's original was ever unregistered. A bare `launcher
+            // restore` on a Mac that never ran `--takeover` must not touch any registration.
+            guard let record = takeoverRecord(toolId: tool.id, stateDir: stateDir),
+                  Paths.realpath(record.originalPath) == Paths.realpath(original),
+                  Paths.isDirectory(original) else { return .none }
             try LaunchServices.require(["-f", original], runner: runner)
+            removeTakeoverRecord(toolId: tool.id, stateDir: stateDir)
             return .recovered
         }
         guard isTakeover(tool: tool, dir: dir) else { throw BarrierError.message("refusing to remove unrelated app at \(wrapper)") }
@@ -232,6 +280,7 @@ public enum Installers {
             throw error
         }
         try FileManager.default.removeItem(atPath: backup)
+        removeTakeoverRecord(toolId: tool.id, stateDir: stateDir)
         return .restored
     }
 
@@ -276,14 +325,25 @@ public enum Installers {
     public struct TakeoverReconciliation: Equatable {
         public var repairs: [TakeoverRepair]
         public var failures: [TakeoverFailure]
+        /// Set when this process cannot repair the captain's registrations at all; nothing was
+        /// attempted and nothing was recorded as repaired.
+        public var unsupported: String?
 
-        public init(repairs: [TakeoverRepair] = [], failures: [TakeoverFailure] = []) {
+        public init(repairs: [TakeoverRepair] = [], failures: [TakeoverFailure] = [], unsupported: String? = nil) {
             self.repairs = repairs
             self.failures = failures
+            self.unsupported = unsupported
         }
 
-        public var isEmpty: Bool { repairs.isEmpty && failures.isEmpty }
+        public var isEmpty: Bool { repairs.isEmpty && failures.isEmpty && unsupported == nil }
     }
+
+    /// The LaunchServices registration database is per user. `lsregister` run by the root daemon
+    /// changes root's database, not the captain's, so `watch --system` cannot reassert a takeover
+    /// after an app update: it would leave Spotlight and `open -a` exactly as they were while
+    /// recording the repair as done. Root mode therefore skips reconciliation and says so.
+    public static let systemModeReconcileLimitation =
+        "LaunchServices registrations are per user, so the root watcher cannot reassert the captain's takeovers; run `ai-barrier launcher install --takeover` as the captain after an app update"
 
     /// Reassert installed takeovers after the original app bundle changes version. App updaters
     /// and later LaunchServices discovery can make the original a candidate again; the recorded
@@ -293,7 +353,9 @@ public enum Installers {
     /// starve the tools after it in the catalog. A failed tool keeps its recorded version, so the
     /// next tick retries it.
     public static func reconcileTakeovers(config: Config, dir: String = launchersDir(),
+                                          isRoot: Bool = Paths.isRoot,
                                           runner: LaunchServices.Runner = LaunchServices.run) -> TakeoverReconciliation {
+        guard !isRoot else { return TakeoverReconciliation(unsupported: systemModeReconcileLimitation) }
         var result = TakeoverReconciliation()
         for tool in config.tools where tool.appPath != nil && isTakeover(tool: tool, dir: dir) {
             let wrapper = takeoverLauncherPath(for: tool, dir: dir)

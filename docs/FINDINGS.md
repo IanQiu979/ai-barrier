@@ -839,3 +839,40 @@ an application domain such as `~/Applications`; merely force-registering a `/pri
 not sufficient. `scripts/acceptance-m4.sh` therefore keeps both its scratch original (in a
 dedicated subdirectory) and takeover wrapper in the user application domain, while all config,
 state, verdict, and protected-folder data remain under its exact `/private/tmp` scratch root.
+
+### 18.4 The LaunchServices database is per user, so the root daemon cannot repair takeovers
+
+`lsregister` operates on the registration database of the user it runs as, and each uid gets its
+own `confstr(_CS_DARWIN_USER_CACHE_DIR)` tree, mode 700:
+
+```sh
+$ id -un; getconf DARWIN_USER_CACHE_DIR
+Guestyyyyyyyy
+/var/folders/62/t6ydhgg91f3df0jm3k2r0fh80000gp/C/
+$ ls -ld /var/folders/*/*/C | head -3
+drwx------@ 460 Guestyyyyyyyy staff 14720 Sep  4 22:29 /var/folders/62/t6ydhgg91f3df0jm3k2r0fh80000gp/C
+drwx------  380 ianqiulillelund staff 12160 Jul 14 09:39 /var/folders/rl/4v3m4v0d17900205cgwrrd7c0000gn/C
+drwx------   73 root wheel 2336 Sep  4 17:52 /var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C
+$ "$LSR" -dump | grep -c '^path:'
+1137
+```
+
+`install --system` supersedes the per-user LaunchAgent with a root LaunchDaemon, so a takeover
+reasserted from `watch --system` would be applied in root's context, not the captain's. This was
+**not** spiked against the live database — deliberately, since the only way to test it is to mutate
+the captain's real registrations as root. Rather than perform a repair we cannot show reaches the
+captain's Spotlight and `open -a`, and then record it as done by advancing the wrapper's stored
+`CFBundleVersion`, `Installers.reconcileTakeovers` refuses outright when `geteuid() == 0`: it makes
+no `lsregister` call, writes no version, and returns `unsupported`. The watcher states this once as
+a `takeover-repair-unavailable` event, `doctor` raises a `WARN` for every taken-over tool while the
+daemon is installed, and `status` prints the same line. On a system-mode install the captain
+reasserts a takeover after an app update with `ai-barrier launcher install --takeover`. Automatic
+repair is per-user-watcher only; no cross-user privilege mechanism (`launchctl asuser`, `sudo -u`,
+a per-user helper) was added to fake it.
+
+Takeover is also two-sided — a wrapper on disk *and* the original unregistered — and the wrapper
+cannot be the only evidence, because losing it is exactly the case that needs repair. Each
+installed takeover writes `<state dir>/takeovers/<tool>.json`; `restore` force-registers a missing
+wrapper's original only when that record names the same bundle, and otherwise touches no
+registration at all. Without it, a bare `ai-barrier launcher restore` on a Mac that never ran
+`--takeover` would put every catalogued GUI app through `lsregister -f`.
