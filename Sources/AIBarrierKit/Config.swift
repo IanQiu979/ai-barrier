@@ -158,12 +158,29 @@ public struct ToolSpec: Codable, Equatable {
     /// giving it one would make `ToolMatcher` classify every renderer of that editor — and no
     /// command on PATH. Its bundle-path pattern resolving inside an application domain is then the
     /// only honest evidence that it is installed.
+    ///
+    /// Only such a tool may use that fallback. A tool that declares an `appPath`, an executable or
+    /// a shim is present exactly when *that* is present: `~/Applications` also holds the barrier's
+    /// own same-name takeover wrappers, so a looser pattern match would report an uninstalled app
+    /// as installed on the evidence of our own wrapper, and then shim and wrap a missing bundle.
     public func isInstalled(applicationDomains: [String]) -> Bool {
         if let app = appPath, FileManager.default.fileExists(atPath: app) { return true }
         if (executables + shims).contains(where: { Paths.which($0, skipping: [Paths.shimDir]) != nil }) { return true }
+        guard appPath == nil, executables.isEmpty, shims.isEmpty else { return false }
         return pathPatterns.contains { pattern in
-            pattern.hasPrefix("/") && applicationDomains.contains { Paths.isDirectory($0 + pattern) }
+            guard pattern.hasPrefix("/") else { return false }
+            return applicationDomains.contains { domain in
+                guard Paths.isDirectory(domain + pattern) else { return false }
+                let root = pattern.split(separator: "/").first.map { domain + "/" + $0 } ?? domain
+                return !ToolSpec.isBarrierWrapper(root)
+            }
         }
+    }
+
+    /// A bundle AI Barrier built to take a display name over is never evidence that the real tool
+    /// is installed.
+    static func isBarrierWrapper(_ bundle: String) -> Bool {
+        Installers.appInfo(bundle)?[Installers.takeoverMarkerKey] as? Bool == true
     }
 }
 

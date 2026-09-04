@@ -529,9 +529,43 @@ final class InstallerTests: XCTestCase {
         }
 
         XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state", runner: runner))
-        XCTAssertEqual(calls, [["-u", original], ["-f", wrapper], ["-f", original]])
+        XCTAssertEqual(calls, [["-u", original], ["-f", wrapper], ["-u", wrapper], ["-f", original]],
+                       "the same-name wrapper is unregistered before the original is registered back")
         XCTAssertFalse(Paths.exists(wrapper), "failed takeover must not strand an unregistered original behind a wrapper")
         XCTAssertTrue(Paths.exists(original))
+    }
+
+    /// Both lsregister calls succeed and only the record write fails, so rollback runs with a
+    /// registered same-name wrapper on disk: the original must come back last, after that wrapper
+    /// is unregistered and gone, or its name lookup can be invalidated by the later deletion.
+    func testTakeoverRollsBackInRestoreOrderWhenTheRecordCannotBeWritten() throws {
+        let dir = NSTemporaryDirectory() + "aib-takeover-record-fail-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let state = dir + "/state"
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        let wrapper = dir + "/Fake.app"
+        // A plain file where the record directory belongs: writing the record cannot succeed.
+        try FileManager.default.createDirectory(atPath: state, withIntermediateDirectories: true)
+        try "not a directory".write(toFile: Installers.takeoverRecordDir(stateDir: state), atomically: true, encoding: .utf8)
+        var calls: [[String]] = []
+        var wrapperExistedWhenOriginalWasRegistered = true
+        let runner: LaunchServices.Runner = { args in
+            calls.append(args)
+            if args == ["-f", original] { wrapperExistedWhenOriginalWasRegistered = Paths.exists(wrapper) }
+            return .init(status: 0, output: "")
+        }
+
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+                                                            stateDir: state, runner: runner))
+
+        XCTAssertEqual(calls, [["-u", original], ["-f", wrapper], ["-u", wrapper], ["-f", original]])
+        XCTAssertFalse(wrapperExistedWhenOriginalWasRegistered,
+                       "deleting the same-name wrapper after the original is registered can invalidate the name lookup")
+        XCTAssertFalse(Paths.exists(wrapper))
+        XCTAssertTrue(Paths.isDirectory(original))
+        XCTAssertNil(Installers.takeoverRecord(toolId: "fake", stateDir: state))
     }
 
     func testTakeoverRestoreRollsBackFileAndRegistrationWhenOriginalRegistrationFails() throws {
@@ -715,8 +749,47 @@ final class InstallerTests: XCTestCase {
                       "a plugin host with no appPath and no command on PATH is present when its bundle is")
         XCTAssertFalse(npm.isInstalled(applicationDomains: [domain]),
                        "a node package pattern must not be looked up as an app bundle")
+
+        // A tool that names its own app or command is present exactly when that is; its pattern
+        // must not stand in for it, least of all against ~/Applications where our wrappers live.
+        let gui = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: "/nonexistent/Cursor.app",
+                           pathPatterns: ["/Cursor.app/"])
+        try FileManager.default.createDirectory(atPath: domain + "/Cursor.app", withIntermediateDirectories: true)
+        XCTAssertFalse(gui.isInstalled(applicationDomains: [domain]),
+                       "an app bundle in another domain is not the appPath this tool launches")
+        let cli = ToolSpec(id: "zed", name: "Zed", mode: .block, executables: ["zed"], pathPatterns: ["/Zed.app/"])
+        try FileManager.default.createDirectory(atPath: domain + "/Zed.app", withIntermediateDirectories: true)
+        XCTAssertFalse(cli.isInstalled(applicationDomains: [domain]),
+                       "a shimmed CLI tool is present when its command is, not when a bundle name matches")
         XCTAssertNil(Config.defaultTools().first { $0.id == "vscode-copilot" }?.appPath,
                      "presence must not be bought by claiming the whole editor")
+    }
+
+    /// `~/Applications` holds both real apps and the barrier's own same-name takeover wrappers.
+    /// Our wrapper must never be the evidence that the tool it stands in for is installed.
+    func testABarrierTakeoverWrapperIsNeverEvidenceThatTheToolIsInstalled() throws {
+        let domain = NSTemporaryDirectory() + "aib-domain-wrapper-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: domain) }
+        let original = domain + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: domain,
+                                                     stateDir: domain + "/state",
+                                                     runner: { _ in .init(status: 0, output: "") })
+        XCTAssertTrue(Paths.isDirectory(wrapper))
+        // The real app is gone (uninstalled), leaving only our wrapper at ~/Applications/Fake.app.
+        try FileManager.default.removeItem(atPath: original)
+        let patternOnly = ToolSpec(id: "fake", name: "Fake", mode: .block, pathPatterns: ["/Fake.app/"])
+
+        XCTAssertFalse(tool.isInstalled(applicationDomains: [domain]),
+                       "an uninstalled app must not look installed because we wrapped its name")
+        XCTAssertFalse(patternOnly.isInstalled(applicationDomains: [domain]),
+                       "a barrier wrapper is not the tool")
+        XCTAssertTrue(Installers.shimTargets(config: Config(protectedFolder: "/tmp/protected",
+                                                            tools: [ToolSpec(id: "fake", name: "Fake", mode: .block,
+                                                                             appPath: original, shims: ["fake"])]),
+                                             installed: { $0.isInstalled(applicationDomains: [domain]) }).make.isEmpty,
+                      "no shim may be written for a tool that is not on this Mac")
     }
 
     func testRestoreOnANeverTakenOverConfigMutatesNoRegistration() throws {

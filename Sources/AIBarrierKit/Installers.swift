@@ -233,8 +233,12 @@ public enum Installers {
             try writeTakeoverRecord(TakeoverRecord(toolId: tool.id, name: tool.name, originalPath: original, wrapperPath: wrapper),
                                     stateDir: stateDir)
         } catch {
-            _ = runner(["-f", original])
+            // Same ordering restore relies on: unregister and remove the same-name wrapper *before*
+            // re-registering the original, so the deletion cannot race LaunchServices' filesystem
+            // observation and invalidate the name lookup we just handed back.
+            _ = runner(["-u", wrapper])
             try? FileManager.default.removeItem(atPath: wrapper)
+            _ = runner(["-f", original])
             removeTakeoverRecord(toolId: tool.id, stateDir: stateDir)
             throw error
         }
