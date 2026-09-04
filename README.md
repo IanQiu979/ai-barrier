@@ -2,7 +2,7 @@
 
 Keeps local AI agent tools (Claude Code / Claude desktop, Cursor, ChatGPT desktop, Codex CLI,
 Opencode, Qwen Code, Kimi Code, Pi, Gemini CLI) out of designated folders on macOS. The SwiftUI
-app is a dark-vault control center for folder state, live kernel verdicts, tool policy and the
+app is a dark-vault control center for folder state, live access verdicts, tool policy and the
 audit log; the CLI exposes the same `AIBarrierKit` enforcement engine.
 
 The enforcement question is answered and both answers are shipped.
@@ -77,8 +77,13 @@ Publishing is a separate, deliberate act:
 The app's first run asks for a folder first, then shows all catalogued tools set to **Block** so
 only exceptions need changing. Choose **Vault** for a folder that stays encrypted and closed until
 Touch ID, or **Watch** for a normal folder that the watcher locks while an outside AI tool runs.
-The dashboard then shows every protected folder, current AI processes with the kernel verdict,
-installed GUI tools that can be opened inside the barrier, and the recent event log.
+The dashboard then shows every protected folder, current AI processes with their **Allowed** /
+**Denied** / **Not running** verdict, installed GUI tools that can be opened inside the barrier,
+and the recent event log. That verdict is *effective* access — the Seatbelt profile, a closed
+vault and the folder lock combined — so a row can read `Allowed` next to a folder shown `Closed`
+when the process could lift the lock itself; the row says why. A single lock icon in the menu bar
+carries the same live state (teal protected, amber a vault is open, red a recent denial or alert)
+and reopens the window.
 
 The equivalent CLI path is:
 
@@ -197,10 +202,12 @@ against the folder, expecting `EACCES`, and against the project, expecting a rea
 | `autostart install\|start\|stop\|remove\|status` | LaunchAgent (`~/Library/LaunchAgents/dev.ai-barrier.watch.plist`) that runs `watch` at login and on volume mount; log in `~/Library/Logs/ai-barrier/watch.log` |
 | `install --system [--config <p>] [--user <login>]` | (sudo) Root LaunchDaemon `/Library/LaunchDaemons/dev.ai-barrier.watch.plist`, root-owned binary/config/state, `fs_usage` read attribution, per-user notify agent; supersedes `autostart` |
 | `uninstall --system` | (sudo) Stop and remove the system install, restoring the folder's owner/mode if locked |
-| `doctor` | Ownership of every root-owned piece, daemon state, shim order on PATH, catalogued tools installed but not shimmed; exit 1 on any FAIL |
+| `doctor` | Ownership of every root-owned piece, daemon state, shim order on PATH, catalogued tools installed but not shimmed, PATH-vs-app CLI version drift; exit 1 on any FAIL |
+| `version` | Print the version this binary reports (also `--version`) |
 | `notify-agent [--log <p>]` | What the per-user LaunchAgent runs: tails the daemon's `events.log` and posts its banners |
 | `watch [--once] [--action lock\|kill] [--ignore-pid N] [--no-notify] [--launchd]` | The fallback watcher (`--launchd`: exit 0 and park when the config/folder is missing) |
 | `lock --folder <path-or-name>` / `unlock --folder <path-or-name>` | Manually apply / clear one watch-folder lock; the selector is optional with one configured folder |
+| `vault create\|migrate\|open\|close\|status [--folder <path-or-name>]` | The `closed-until-human` folder: create the encrypted sparse bundle (prints a recovery key once), move existing contents in, open it with Touch ID for a window, close it, report its state |
 | `tcc reset [tool-id]` | Revoke Documents/Desktop/Downloads grants so GUI apps re-prompt (folder must live there) |
 | `user create [--name ai] [-y]` | (sudo) Hidden standard macOS user for CLI agents + `/etc/sudoers.d/ai-barrier-<name>` + config mirror into its home + `chmod 700` the folder + `agentUser` in your config |
 | `user remove [--keep-home] [--force] [-y]` | (sudo) Revoke every grant, delete the sudoers file, the user and its home, drop `agentUser` |
