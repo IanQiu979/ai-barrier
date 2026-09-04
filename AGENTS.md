@@ -8,6 +8,7 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 - `scripts/demo.sh [-y]` is the end-to-end check against the real tools. Part 1 needs `claude` on PATH; `-y` launches and quits Cursor/ChatGPT.
 - `scripts/acceptance-m2.sh` proves the vault (M2) against a scratch config: part A needs no human (opens with the recovery key); `--touch-id` needs an enrolled fingerprint and someone at the sensor; `--real-cursor` launches and quits Cursor.
 - `scripts/acceptance-m3.sh` proves the AI user (M3): needs sudo, creates and removes a harness user `aiharness` and `/etc/sudoers.d/ai-barrier-aiharness`; `--real-claude` needs `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY` exported.
+- `scripts/test-packaging.sh` builds and verifies the ad-hoc-signed app bundle and release archives, installs the CLI from a local archive, and renders syntax-checked tap files without launching the GUI. `scripts/package-release.sh` packages one host architecture; `.github/workflows/release.yml` assembles arm64 and x86_64 artifacts.
 - The unit test `testKernelDeniesSandboxedChild` actually runs `sandbox-exec`; it only passes on macOS.
 
 ## Sharp edges
@@ -17,6 +18,8 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 - Quit GUI apps you launched with `osascript … quit`, not `pkill -f <App>.app`; the latter matches unrelated processes whose executables live under the bundle (ChatGPT.app ships node and Codex helpers).
 - A second Cursor launch hands off to an already-running instance and exits 0, so a barrier'd launch must be the first instance.
 - Config folder paths are compared in both literal and symlink-resolved forms (`/tmp` vs `/private/tmp`); keep that when adding path checks.
+- Config is multi-folder from M5 onward (`folders`); legacy `protectedFolder` configs migrate on decode. The Seatbelt profile is global, but lock and vault session state are per-folder arrays with legacy single-record decoding. Commands that act on one folder use `--folder <path-or-unique-name>` when more than one is configured.
+- The M5 app restarts its per-user LaunchAgent after every policy/folder mutation; saving config alone does not update a running watcher's in-memory `Config`. With a root install, app policy editing is disabled and `sudo ai-barrier install --system` is the explicit sync path. Vault session mutations use both in-process and `flock` serialization because independent auto-close helpers update the shared session array.
 - Shims, launcher apps and the LaunchAgent embed the absolute path of the `ai-barrier` binary at install time (`Installers.selfPath()`); install from a stable copy, never from `.build/`. `Paths.home` is `NSHomeDirectory()`, which ignores `HOME=`, so scratch installs must use the `dir:` parameters, not an env override.
 - Pure-JS agents (qwen, kimi, pi, gemini) are only visible through argv matching of interpreter processes (`ProcessRecord.scriptPath`); a new npm-based tool needs a `pathPatterns` entry for its package directory. Non-interpreters are deliberately never matched by their arguments.
 - `ai-barrier launch` execs the GUI app in the foreground; in a script run it in the background (or via the wrapper app with `open`) or the step blocks until the app quits. When the plain app is already running it exits 1 instead.

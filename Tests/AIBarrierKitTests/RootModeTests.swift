@@ -322,6 +322,26 @@ final class DoctorTests: XCTestCase {
         XCTAssertEqual(byName["daemon"]?.verdict, .fail, "harness label is not loaded")
         XCTAssertEqual(byName["notify agent"]?.verdict, .warn)
     }
+
+    func testSystemChecksReportToolPolicyDrift() throws {
+        let root = NSTemporaryDirectory() + "aib-drift-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let layout = SystemLayout.harness(root: root)
+        for dir in [(layout.daemonPlistPath as NSString).deletingLastPathComponent,
+                    layout.helperDir, layout.configDir, layout.stateDir] {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        }
+        try SystemInstall.daemonPlist(layout: layout).write(toFile: layout.daemonPlistPath, atomically: true, encoding: .utf8)
+        try "#!/bin/sh\n".write(toFile: layout.binaryPath, atomically: true, encoding: .utf8)
+        let system = Config.makeDefault(folder: root + "/protected")
+        try system.encoded().write(to: URL(fileURLWithPath: layout.configPath))
+        var user = system
+        user.tools[0].mode = .off
+
+        let checks = Doctor.systemChecks(layout: layout, account: Account.lookup(uid: getuid())!, config: user)
+
+        XCTAssertEqual(checks.first { $0.name == "config drift" }?.verdict, .warn)
+    }
 }
 
 final class NotifyAgentTests: XCTestCase {

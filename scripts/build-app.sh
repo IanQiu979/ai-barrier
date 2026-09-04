@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+CONFIGURATION=release
+OUTPUT="$ROOT/dist/AI Barrier.app"
+VERSION=${AI_BARRIER_VERSION:-1.0.0}
+BUILD_NUMBER=${AI_BARRIER_BUILD_NUMBER:-$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --configuration) CONFIGURATION=$2; shift 2 ;;
+    --output) OUTPUT=$2; shift 2 ;;
+    --version) VERSION=$2; shift 2 ;;
+    --help)
+      echo "usage: scripts/build-app.sh [--configuration debug|release] [--output <AI Barrier.app>] [--version <version>]"
+      exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+case "$OUTPUT" in
+  ""|"/"|"$HOME"|"$ROOT") echo "refusing unsafe app output: $OUTPUT" >&2; exit 2 ;;
+  *.app) ;;
+  *) echo "--output must end in .app" >&2; exit 2 ;;
+esac
+if [ -e "$OUTPUT" ]; then
+  echo "output already exists: $OUTPUT" >&2
+  exit 2
+fi
+if ! [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+  echo "version must be one to three dot-separated integers: $VERSION" >&2
+  exit 2
+fi
+if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
+  echo "AI_BARRIER_BUILD_NUMBER must be an integer: $BUILD_NUMBER" >&2
+  exit 2
+fi
+
+swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --product AIBarrierApp
+swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --product ai-barrier
+BIN_DIR=$(swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --show-bin-path)
+
+mkdir -p "$(dirname "$OUTPUT")" "$OUTPUT/Contents/MacOS" "$OUTPUT/Contents/Resources"
+install -m 755 "$BIN_DIR/AIBarrierApp" "$OUTPUT/Contents/MacOS/AI Barrier"
+install -m 755 "$BIN_DIR/ai-barrier" "$OUTPUT/Contents/MacOS/ai-barrier"
+
+cat > "$OUTPUT/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleDisplayName</key><string>AI Barrier</string>
+  <key>CFBundleExecutable</key><string>AI Barrier</string>
+  <key>CFBundleIdentifier</key><string>dev.ai-barrier.app</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>AI Barrier</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSMultipleInstancesProhibited</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>
+PLIST
+
+plutil -lint "$OUTPUT/Contents/Info.plist" >/dev/null
+codesign --force --deep --sign - --timestamp=none "$OUTPUT"
+codesign --verify --deep --strict "$OUTPUT"
+echo "$OUTPUT"

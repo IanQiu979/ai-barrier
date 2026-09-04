@@ -466,8 +466,11 @@ public enum GrantPolicy {
         let real = Paths.realpath(dir)
         guard Paths.isDirectory(dir) else { throw BarrierError.message("not a directory: \(dir)") }
         if real == "/" || real == Paths.realpath(home) { throw BarrierError.message("refusing to grant \(dir): whole-disk / whole-home access defeats the point") }
-        let folder = config.folder
-        let protected = [folder, Paths.realpath(folder)] + (config.vault.map { [$0.imagePath, Paths.realpath($0.imagePath)] } ?? [])
+        let protected = config.folders.flatMap { item -> [String] in
+            var paths = [item.folder, Paths.realpath(item.folder)]
+            if let vault = item.vault { paths += [vault.imagePath, Paths.realpath(vault.imagePath)] }
+            return paths
+        }
         for p in protected {
             if Paths.isInside(real, folder: p) || Paths.isInside(dir, folder: p) { throw BarrierError.message("refusing to grant \(dir): it is the protected folder (or inside it)") }
             if Paths.isInside(p, folder: real) || Paths.isInside(p, folder: dir) { throw BarrierError.message("refusing to grant \(dir): the protected folder \(p) is inside it") }

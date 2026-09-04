@@ -25,14 +25,27 @@ public struct LockState: Codable, Equatable {
 public enum FolderLock {
     public static let lockedMode: mode_t = 0
 
+    /// Every active lock. M0-M3 stored one `LockState` object; decode it as a one-element list so
+    /// upgrades can always recover an existing lock.
+    public static func states(path: String = Paths.lockStatePath) -> [LockState] {
+        guard let data = FileManager.default.contents(atPath: path) else { return [] }
+        let decoder = JSONDecoder()
+        if let list = try? decoder.decode([LockState].self, from: data) { return list }
+        if let legacy = try? decoder.decode(LockState.self, from: data) { return [legacy] }
+        return []
+    }
+
+    public static func state(for folder: String) -> LockState? {
+        states().first { $0.folder == folder }
+    }
+
+    /// Compatibility for single-folder callers.
     public static func state() -> LockState? {
-        guard let data = FileManager.default.contents(atPath: Paths.lockStatePath) else { return nil }
-        return try? JSONDecoder().decode(LockState.self, from: data)
+        states().first
     }
 
     public static func isLocked(_ folder: String) -> Bool {
-        guard let s = state(), s.folder == folder else { return false }
-        return true
+        state(for: folder) != nil
     }
 
     /// Apply the lock. Idempotent: re-applies chmod (and, as root, chown) if the state file
@@ -41,16 +54,16 @@ public enum FolderLock {
     public static func lock(_ folder: String, takeOwnership: Bool = Paths.isRoot) throws -> LockState {
         guard Paths.isDirectory(folder) else { throw BarrierError.message("not a directory: \(folder)") }
         let st: LockState
-        if let existing = state(), existing.folder == folder {
+        var all = states()
+        if let existing = all.first(where: { $0.folder == folder }) {
             st = existing
         } else {
             guard let mode = Paths.mode(of: folder) else { throw BarrierError.message("cannot stat \(folder)") }
             let owner = takeOwnership ? Paths.owner(of: folder) : nil
             st = LockState(folder: folder, originalMode: UInt16(mode), lockedAt: ISO8601DateFormatter().string(from: Date()),
                            originalUid: owner?.uid, originalGid: owner?.gid)
-            try FileManager.default.createDirectory(atPath: Paths.stateDir, withIntermediateDirectories: true)
-            try JSONEncoder().encode(st).write(to: URL(fileURLWithPath: Paths.lockStatePath))
-            if Paths.isRoot { chmod(Paths.lockStatePath, 0o644) }
+            all.append(st)
+            try save(all)
         }
         if st.originalUid != nil, chown(folder, 0, 0) != 0 {
             throw BarrierError.message("chown root failed: \(String(cString: strerror(errno)))")
@@ -61,22 +74,45 @@ public enum FolderLock {
 
     /// Restore the recorded mode (and owner) and forget the lock. Safe to call when not locked.
     public static func unlock(_ folder: String? = nil) throws -> Bool {
-        guard let st = state() else { return false }
-        if let f = folder, f != st.folder { return false }
+        var all = states()
+        guard let st = folder.flatMap({ requested in all.first { $0.folder == requested } }) ?? (folder == nil ? all.first : nil) else { return false }
         if let u = st.originalUid, let g = st.originalGid, chown(st.folder, uid_t(u), gid_t(g)) != 0 {
             throw BarrierError.message("chown restore failed: \(String(cString: strerror(errno)))")
         }
         guard chmod(st.folder, mode_t(st.originalMode)) == 0 else { throw BarrierError.message("chmod restore failed: \(String(cString: strerror(errno)))") }
-        try? FileManager.default.removeItem(atPath: Paths.lockStatePath)
+        all.removeAll { $0.folder == st.folder }
+        try save(all)
         return true
+    }
+
+    /// Restore every recorded folder. Returns the number restored; failures are surfaced so root
+    /// uninstall cannot silently leave one folder owned by root or mode 000.
+    @discardableResult
+    public static func unlockAll() throws -> Int {
+        let recorded = states()
+        var count = 0
+        for state in recorded {
+            if try unlock(state.folder) { count += 1 }
+        }
+        return count
     }
 
     /// True when the folder is recorded as locked but its mode bits (or, for a root lock, its
     /// owner) no longer say so.
     public static func tampered(_ folder: String) -> Bool {
-        guard let st = state(), st.folder == folder, let m = Paths.mode(of: folder) else { return false }
+        guard let st = state(for: folder), let m = Paths.mode(of: folder) else { return false }
         if m != lockedMode { return true }
         if st.originalUid != nil, let o = Paths.owner(of: folder), o.uid != 0 { return true }
         return false
+    }
+
+    private static func save(_ states: [LockState]) throws {
+        if states.isEmpty {
+            try? FileManager.default.removeItem(atPath: Paths.lockStatePath)
+            return
+        }
+        try FileManager.default.createDirectory(atPath: Paths.stateDir, withIntermediateDirectories: true)
+        try JSONEncoder().encode(states).write(to: URL(fileURLWithPath: Paths.lockStatePath), options: .atomic)
+        if Paths.isRoot { chmod(Paths.lockStatePath, 0o644) }
     }
 }

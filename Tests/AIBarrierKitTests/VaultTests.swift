@@ -61,6 +61,45 @@ final class VaultConfigTests: XCTestCase {
 }
 
 final class VaultSessionTests: XCTestCase {
+    func testMultipleSessionsCoexistAndClearByFolder() throws {
+        let home = NSTemporaryDirectory() + "aib-vs-multi-\(getpid())"
+        setenv("AI_BARRIER_HOME", home, 1)
+        defer { unsetenv("AI_BARRIER_HOME"); try? FileManager.default.removeItem(atPath: home) }
+        let first = VaultSession(folder: "/tmp/one", image: "/tmp/one.img", closesAt: nil)
+        let second = VaultSession(folder: "/tmp/two", image: "/tmp/two.img", closesAt: nil)
+
+        try Vault.saveSession(first)
+        try Vault.saveSession(second)
+        XCTAssertEqual(Set(Vault.sessions().map(\.folder)), Set(["/tmp/one", "/tmp/two"]))
+        XCTAssertEqual(Vault.session(for: "/tmp/one")?.id, first.id)
+        XCTAssertEqual(Vault.session(for: "/tmp/two")?.id, second.id)
+
+        Vault.clearSession(folder: "/tmp/one")
+        XCTAssertNil(Vault.session(for: "/tmp/one"))
+        XCTAssertEqual(Vault.session(for: "/tmp/two")?.id, second.id)
+        Vault.clearSession(folder: "/tmp/two")
+        XCTAssertTrue(Vault.sessions().isEmpty)
+    }
+
+    func testConcurrentSessionUpdatesDoNotLoseOtherVaults() {
+        let home = NSTemporaryDirectory() + "aib-vault-concurrent-home-\(getpid())"
+        setenv("AI_BARRIER_HOME", home, 1)
+        defer { Vault.clearSession(); unsetenv("AI_BARRIER_HOME"); try? FileManager.default.removeItem(atPath: home) }
+        let errorLock = NSLock()
+        var errors: [Error] = []
+
+        DispatchQueue.concurrentPerform(iterations: 24) { index in
+            do {
+                try Vault.saveSession(VaultSession(folder: "/tmp/vault-\(index)", image: "/tmp/vault-\(index).img", closesAt: nil))
+            } catch {
+                errorLock.lock(); errors.append(error); errorLock.unlock()
+            }
+        }
+
+        XCTAssertTrue(errors.isEmpty, errors.map(String.init(describing:)).joined(separator: ", "))
+        XCTAssertEqual(Set(Vault.sessions().map(\.folder)).count, 24)
+    }
+
     func testExpiryAndRoundTrip() throws {
         let home = NSTemporaryDirectory() + "aib-vs-\(getpid())"
         setenv("AI_BARRIER_HOME", home, 1)
@@ -173,6 +212,41 @@ final class VaultImageTests: XCTestCase {
 }
 
 final class VaultWatcherTests: XCTestCase {
+    func testWatcherEjectsEveryMountedVaultIndependently() throws {
+        let first = "/tmp/aib-vault-one-\(getpid())", second = "/tmp/aib-vault-two-\(getpid())"
+        let executable = ProcessInfo.processInfo.arguments[0]
+        let basename = (executable as NSString).lastPathComponent
+        let config = Config(
+            folders: [
+                ProtectedFolder(path: first, mode: .closedUntilHuman, vault: VaultConfig(image: first + ".sparsebundle")),
+                ProtectedFolder(path: second, mode: .closedUntilHuman, vault: VaultConfig(image: second + ".sparsebundle")),
+            ],
+            tools: [ToolSpec(id: "test-runner", name: "Test runner", mode: .block, executables: [basename])]
+        )
+        let sink = EventSink(notify: false); sink.quiet = true
+        let watcher = Watcher(config: config, sink: sink)
+        watcher.ignoredPids = []
+        watcher.snapshot = { _ in
+            [ProcessRecord(pid: getpid(), ppid: getppid(), uid: Int(getuid()), name: basename, path: executable)]
+        }
+        var mounted = Set([first, second])
+        var ejected: [String] = []
+        var sessions = Dictionary(uniqueKeysWithValues: [first, second].map {
+            ($0, VaultSession(folder: $0, image: $0 + ".sparsebundle", closesAt: nil))
+        })
+        watcher.vaultIsMounted = { mounted.contains($0) }
+        watcher.vaultEject = { ejected.append($0); mounted.remove($0) }
+        watcher.vaultSession = { sessions[$0] }
+        watcher.vaultClearSession = { sessions[$0] = nil }
+
+        let result = watcher.tick()
+        XCTAssertEqual(Set(ejected), Set([first, second]))
+        XCTAssertTrue(sessions.isEmpty)
+        XCTAssertFalse(result.vaultOpen)
+        XCTAssertTrue(result.ejected)
+        XCTAssertEqual(Set(result.folderStates.filter(\.value.ejected).map(\.key)), Set([first, second]))
+    }
+
     /// Vault mode reactions with the mount and eject stubbed: an unsandboxed block-mode tool
     /// ejects while mounted (and only logs while closed), an expired window closes, and the
     /// folder is never chmod-locked.
@@ -201,8 +275,8 @@ final class VaultWatcherTests: XCTestCase {
         w.now = { clock }
         w.vaultIsMounted = { _ in mounted }
         w.vaultEject = { _ in ejects += 1; mounted = false }
-        w.vaultSession = { session }
-        w.vaultClearSession = { session = nil }
+        w.vaultSession = { _ in session }
+        w.vaultClearSession = { _ in session = nil }
 
         // Closed, no tools: nothing.
         var r = w.tick()
@@ -244,6 +318,25 @@ final class VaultWatcherTests: XCTestCase {
 }
 
 final class VaultDoctorTests: XCTestCase {
+    func testVaultChecksCoverEveryVaultFolder() throws {
+        let root = NSTemporaryDirectory() + "aib-multi-vault-doctor-\(getpid())"
+        let one = root + "/one", two = root + "/two"
+        try FileManager.default.createDirectory(atPath: one, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: two, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let config = Config(folders: [
+            ProtectedFolder(path: one, mode: .closedUntilHuman, vault: VaultConfig(image: root + "/one.sparsebundle")),
+            ProtectedFolder(path: two, mode: .closedUntilHuman, vault: VaultConfig(image: root + "/two.sparsebundle")),
+        ], tools: [])
+
+        let checks = Doctor.vaultChecks(config: config, home: root, secureEnclave: true,
+                                        biometry: (true, "ok"), mounted: { _ in false },
+                                        session: { _ in nil }, tmExcluded: { _ in false })
+        XCTAssertEqual(checks.filter { $0.name.hasPrefix("vault image") }.count, 2)
+        XCTAssertTrue(checks.contains { $0.detail.contains("one.sparsebundle") })
+        XCTAssertTrue(checks.contains { $0.detail.contains("two.sparsebundle") })
+    }
+
     func testVaultChecksReportMissingPiecesAndPlacement() throws {
         let dir = NSTemporaryDirectory() + "aib-vd-\(getpid())"
         try FileManager.default.createDirectory(atPath: dir + "/Private", withIntermediateDirectories: true)
@@ -251,7 +344,7 @@ final class VaultDoctorTests: XCTestCase {
         let cfg = Config(protectedFolder: dir + "/Private", mode: .closedUntilHuman,
                          vault: VaultConfig(image: dir + "/Documents/Private.sparsebundle"), tools: [])
         let checks = Doctor.vaultChecks(config: cfg, home: dir, secureEnclave: true, biometry: (false, "Biometry is not enrolled."),
-                                        mounted: { _ in false }, session: { nil }, tmExcluded: { _ in false })
+                                        mounted: { _ in false }, session: { _ in nil }, tmExcluded: { _ in false })
         func verdict(_ name: String) -> Doctor.Verdict? { checks.first { $0.name == name }?.verdict }
         XCTAssertEqual(verdict("vault image"), .fail)
         XCTAssertEqual(verdict("vault key"), .fail)
@@ -262,7 +355,7 @@ final class VaultDoctorTests: XCTestCase {
         // Mounted past its window, with the image present and excluded: warn about the stale window.
         try FileManager.default.createDirectory(atPath: cfg.vault!.imagePath, withIntermediateDirectories: true)
         let stale = VaultSession(folder: cfg.folder, image: cfg.vault!.imagePath, openedAt: .distantPast, closesAt: Date(timeIntervalSince1970: 1))
-        let c2 = Doctor.vaultChecks(config: cfg, home: dir, secureEnclave: true, biometry: (true, "ok"), mounted: { _ in true }, session: { stale }, tmExcluded: { _ in true })
+        let c2 = Doctor.vaultChecks(config: cfg, home: dir, secureEnclave: true, biometry: (true, "ok"), mounted: { _ in true }, session: { _ in stale }, tmExcluded: { _ in true })
         XCTAssertEqual(c2.first { $0.name == "vault image" }?.verdict, .pass)
         XCTAssertEqual(c2.first { $0.name == "vault backups" }?.verdict, .pass)
         XCTAssertEqual(c2.first { $0.name == "vault state" }?.verdict, .warn)

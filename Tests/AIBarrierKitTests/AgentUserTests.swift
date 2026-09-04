@@ -200,6 +200,24 @@ final class GrantsTests: XCTestCase {
         cfg.vault = VaultConfig(image: tmp + "/vault.sparsebundle")
         XCTAssertThrowsError(try GrantPolicy.check(dir: tmp + "/vault.sparsebundle", config: cfg, home: home), "the ciphertext is protected too")
     }
+
+    func testPolicyRefusesEveryConfiguredFolderAndVaultImage() throws {
+        let tmp = NSTemporaryDirectory() + "aib-multi-policy-\(getpid())"
+        let one = tmp + "/one", two = tmp + "/two", image = tmp + "/two.sparsebundle", project = tmp + "/project"
+        defer { try? FileManager.default.removeItem(atPath: tmp) }
+        for path in [one, two, image, project] {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
+        let config = Config(folders: [
+            ProtectedFolder(path: one),
+            ProtectedFolder(path: two, mode: .closedUntilHuman, vault: VaultConfig(image: image)),
+        ], tools: [])
+
+        XCTAssertNoThrow(try GrantPolicy.check(dir: project, config: config, home: tmp + "/home"))
+        XCTAssertThrowsError(try GrantPolicy.check(dir: one, config: config, home: tmp + "/home"))
+        XCTAssertThrowsError(try GrantPolicy.check(dir: two, config: config, home: tmp + "/home"))
+        XCTAssertThrowsError(try GrantPolicy.check(dir: image, config: config, home: tmp + "/home"))
+    }
 }
 
 final class MirrorTests: XCTestCase {

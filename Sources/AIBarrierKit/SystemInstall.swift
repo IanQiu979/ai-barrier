@@ -182,7 +182,9 @@ public enum SystemInstall {
         guard Paths.isRoot else { throw BarrierError.message("install --system must run as root: sudo ai-barrier install --system") }
         var r = Report()
         try config.validate()
-        guard Paths.isDirectory(config.folder) else { throw BarrierError.message("protected folder missing: \(config.folder)") }
+        for item in config.folders where !Paths.isDirectory(item.folder) {
+            throw BarrierError.message("protected folder missing: \(item.folder)")
+        }
         try ensureDir(layout.helperDir)
         try ensureDir(layout.configDir)
         try ensureDir(layout.stateDir)
@@ -202,7 +204,7 @@ public enum SystemInstall {
             r.note("binary   \(layout.binaryPath) (already in place)")
         }
         try writeRootFile(layout.configPath, String(decoding: try config.encoded(), as: UTF8.self) + "\n", mode: 0o644)
-        r.note("config   \(layout.configPath) (root:wheel 644) protecting \(config.folder)")
+        r.note("config   \(layout.configPath) (root:wheel 644) protecting \(config.folders.map(\.folder).joined(separator: ", "))")
         try writeRootFile(layout.daemonPlistPath, daemonPlist(layout: layout), mode: 0o644)
         r.note("daemon   \(layout.daemonPlistPath) (root:wheel 644, label \(layout.daemonLabel))")
         r.note("state    \(layout.stateDir) (root:wheel 755); events at \(layout.eventLogPath)")
@@ -282,7 +284,9 @@ public enum SystemInstall {
         }
         if Paths.exists(layout.lockStatePath) {
             setenv("AI_BARRIER_HOME", layout.stateDir, 1)
-            if let st = FolderLock.state(), (try? FolderLock.unlock()) == true { r.note("unlocked \(st.folder) (owner and mode restored)") }
+            let locked = FolderLock.states()
+            _ = try FolderLock.unlockAll()
+            for state in locked { r.note("unlocked \(state.folder) (owner and mode restored)") }
         }
         if let a = account {
             if notifyStatus(layout: layout, uid: a.uid).loaded { _ = Installers.launchctl(["bootout", "gui/\(a.uid)/\(layout.notifyLabel)"]) }

@@ -36,8 +36,8 @@ public final class Watcher {
     // Vault mode; overridable so tests can simulate a mounted vault without hdiutil.
     public var vaultIsMounted: (String) -> Bool = Vault.isMounted
     public var vaultEject: (String) throws -> Void = { try Vault.detach(mountpoint: $0, force: true) }
-    public var vaultSession: () -> VaultSession? = Vault.session
-    public var vaultClearSession: () -> Void = Vault.clearSession
+    public var vaultSession: (String) -> VaultSession? = Vault.session(for:)
+    public var vaultClearSession: (String) -> Void = Vault.clearSession(folder:)
 
     private var fdPaths: [String: String] = [:]          // "name.tid:fd" -> path, from open lines
     private var lastAccess: [String: Date] = [:]         // cooldown per (tool, path, verb, denied)
@@ -49,7 +49,7 @@ public final class Watcher {
     private var containedTools: Set<String> = []
     private var alertingTools: Set<String> = []
     private var reportedAccess: Set<String> = []
-    private var lockedByUs = false
+    private var lockedByUs: Set<String> = []
     public private(set) var ticks = 0
 
     /// What the watcher does when `tool` runs outside the barrier: the tool's own `blockAction`
@@ -77,6 +77,16 @@ public final class Watcher {
         public var vaultOpen = false
         /// Vault mode: this tick ejected the volume.
         public var ejected = false
+        public var folderStates: [String: FolderTickResult] = [:]
+    }
+
+    public struct FolderTickResult {
+        public var hits: [ToolMatcher.Hit] = []
+        public var offenders: [ToolMatcher.Hit] = []
+        public var contained: [ToolMatcher.Hit] = []
+        public var locked = false
+        public var vaultOpen = false
+        public var ejected = false
     }
 
     /// One poll. Events fire on *tool-level* transitions (a Chromium app is a swarm of helper
@@ -84,135 +94,151 @@ public final class Watcher {
     @discardableResult
     public func tick() -> TickResult {
         ticks += 1
-        let folder = config.folder
         var r = TickResult()
         let procs = snapshot(allUsers ? nil : Int(getuid()))
         r.hits = ToolMatcher.hits(in: procs, tools: config.tools, ignoring: ignoredPids)
-        processAccessRecords(procs: procs, hits: r.hits, folder: folder)
+        processAccessRecords(procs: procs, hits: r.hits, folders: config.folders.map(\.folder))
         let current = Set(r.hits.map { $0.process.pid })
+        let previousToolIDs = Set(offendingTools.union(containedTools).union(alertingTools).compactMap(toolID(from:)))
+        var nextOffending: Set<String> = [], nextContained: Set<String> = [], nextAlerting: Set<String> = []
+        var killedPids: Set<pid_t> = []
 
-        var offending: [String: ToolMatcher.Hit] = [:]
-        var contained: [String: ToolMatcher.Hit] = [:]
-        var alerting: [String: ToolMatcher.Hit] = [:]
-        for h in r.hits {
-            switch h.tool.mode {
-            case .block:
-                if let a = agentUid, h.process.uid == a {
-                    r.contained.append(h)
-                    if contained[h.tool.id] == nil { contained[h.tool.id] = h }
-                } else if Sandbox.mayRead(pid: h.process.pid, path: folder) {
-                    r.offenders.append(h)
-                    if offending[h.tool.id] == nil { offending[h.tool.id] = h }
-                } else {
-                    r.contained.append(h)
-                    if contained[h.tool.id] == nil { contained[h.tool.id] = h }
+        for item in config.folders {
+            let folder = item.folder
+            let vault = item.isVault
+            var state = FolderTickResult(hits: r.hits)
+            var offending: [String: ToolMatcher.Hit] = [:]
+            var contained: [String: ToolMatcher.Hit] = [:]
+            var alerting: [String: ToolMatcher.Hit] = [:]
+            for hit in r.hits {
+                switch hit.tool.mode {
+                case .block:
+                    if let agentUid, hit.process.uid == agentUid || !Sandbox.mayRead(pid: hit.process.pid, path: folder) {
+                        state.contained.append(hit)
+                        if contained[hit.tool.id] == nil { contained[hit.tool.id] = hit }
+                    } else {
+                        state.offenders.append(hit)
+                        if offending[hit.tool.id] == nil { offending[hit.tool.id] = hit }
+                    }
+                case .alert:
+                    if alerting[hit.tool.id] == nil { alerting[hit.tool.id] = hit }
+                    checkAccess(hit, folder: folder)
+                case .off:
+                    break
                 }
-            case .alert:
-                if alerting[h.tool.id] == nil { alerting[h.tool.id] = h }
-                checkAccess(h, folder: folder)
-            case .off:
-                break
             }
-        }
-        for h in r.offenders { checkAccess(h, folder: folder) }
+            for hit in state.offenders { checkAccess(hit, folder: folder) }
+            r.offenders.append(contentsOf: state.offenders)
+            r.contained.append(contentsOf: state.contained)
 
-        let vault = config.isVault
-        let mountedBefore = vault && vaultIsMounted(folder)
-        for (id, h) in offending where !offendingTools.contains(id) {
-            let n = r.offenders.filter { $0.tool.id == id }.count
-            let act = action(for: h.tool)
-            let howToAvoid: String
-            if h.tool.appPath != nil { howToAvoid = "open it from the \"\(h.tool.name) (AI Barrier)\" launcher (`ai-barrier launcher install`)" }
-            else if let shim = h.tool.shims.first { howToAvoid = "run `\(shim)` with the shim dir first on PATH (`ai-barrier shim install`)" }
-            else { howToAvoid = "start it with `ai-barrier run --tool \(h.tool.id) -- …`" }
-            let who = "\(h.tool.name) is running outside the barrier (\(n) process\(n == 1 ? "" : "es"), e.g. \(h.process.basename), pid \(h.process.pid))"
-            if vault {
-                // The reaction is the eject below (or the kill); the folder is never chmod-locked.
-                let reaction = act == .kill ? "stopping it" : (mountedBefore ? "ejecting the vault" : "the vault is closed, nothing to read")
-                sink.emit(Event(kind: "unsandboxed-tool", tool: id, pid: h.process.pid,
-                                detail: "\(who); \(reaction). Next time \(howToAvoid) so the kernel denies it instead."),
-                          banner: act == .kill ? "\(h.tool.name) started outside the barrier — stopping it to protect \(shortName(folder))" : nil)
-                continue
+            let mountedBefore = vault && vaultIsMounted(folder)
+            for (id, hit) in offending {
+                let key = transitionKey(folder: folder, tool: id)
+                nextOffending.insert(key)
+                guard !offendingTools.contains(key) else { continue }
+                let n = state.offenders.filter { $0.tool.id == id }.count
+                let act = action(for: hit.tool)
+                let howToAvoid: String
+                if hit.tool.appPath != nil { howToAvoid = "open it from the \"\(hit.tool.name) (AI Barrier)\" launcher (`ai-barrier launcher install`)" }
+                else if let shim = hit.tool.shims.first { howToAvoid = "run `\(shim)` with the shim dir first on PATH (`ai-barrier shim install`)" }
+                else { howToAvoid = "start it with `ai-barrier run --tool \(hit.tool.id) -- …`" }
+                let who = "\(hit.tool.name) is running outside the barrier (\(n) process\(n == 1 ? "" : "es"), e.g. \(hit.process.basename), pid \(hit.process.pid))"
+                if vault {
+                    let reaction = act == .kill ? "stopping it" : (mountedBefore ? "ejecting the vault" : "the vault is closed, nothing to read")
+                    sink.emit(Event(kind: "unsandboxed-tool", tool: id, pid: hit.process.pid,
+                                    detail: "\(who); \(reaction) at \(folder). Next time \(howToAvoid) so the kernel denies it instead."),
+                              banner: act == .kill ? "\(hit.tool.name) started outside the barrier — stopping it to protect \(shortName(folder))" : nil)
+                } else {
+                    sink.emit(Event(kind: "unsandboxed-tool", tool: id, pid: hit.process.pid,
+                                    detail: "\(who) and could read \(folder); applying \(act.rawValue). \(act == .lock ? "Quit \(hit.tool.name) to get the folder back; " : "")Next time \(howToAvoid) so the kernel denies it instead."),
+                              banner: act == .lock ? "\(hit.tool.name) started outside the barrier — \(shortName(folder)) is locked until you quit it" : "\(hit.tool.name) started outside the barrier — stopping it to protect \(shortName(folder))")
+                }
             }
-            sink.emit(Event(kind: "unsandboxed-tool", tool: id, pid: h.process.pid,
-                            detail: "\(who) and could read \(folder); applying \(act.rawValue). \(act == .lock ? "Quit \(h.tool.name) to get the folder back; " : "")Next time \(howToAvoid) so the kernel denies it instead."),
-                      banner: act == .lock
-                        ? "\(h.tool.name) started outside the barrier — \(shortName(folder)) is locked until you quit it"
-                        : "\(h.tool.name) started outside the barrier — stopping it to protect \(shortName(folder))")
+            for (id, hit) in contained where offending[id] == nil {
+                let key = transitionKey(folder: folder, tool: id)
+                nextContained.insert(key)
+                if !containedTools.contains(key) {
+                    let how = (agentUid != nil && hit.process.uid == agentUid!) ? "as uid \(hit.process.uid) (the agent user); POSIX denies it" : "inside the barrier; the kernel denies it"
+                    sink.emit(Event(kind: "contained-tool", tool: id, pid: hit.process.pid,
+                                    detail: "\(hit.tool.name) is running \(how) \(folder)"))
+                }
+            }
+            for (id, hit) in alerting {
+                let key = transitionKey(folder: folder, tool: id)
+                nextAlerting.insert(key)
+                if !alertingTools.contains(key) {
+                    sink.emit(Event(kind: "tool-started", tool: id, pid: hit.process.pid,
+                                    detail: "\(hit.tool.name) started; alert mode, \(folder) stays readable"),
+                              banner: "\(hit.tool.name) is running and can read \(shortName(folder))")
+                }
+            }
+
+            for hit in state.offenders where action(for: hit.tool) == .kill && killedPids.insert(hit.process.pid).inserted && kill(hit.process.pid, SIGTERM) == 0 {
+                sink.emit(Event(kind: "killed", tool: hit.tool.id, pid: hit.process.pid, detail: "sent SIGTERM to \(hit.process.basename)"))
+            }
+
+            if vault {
+                if mountedBefore {
+                    if !offending.isEmpty {
+                        let names = offending.values.map { $0.tool.name }.sorted().joined(separator: ", ")
+                        do {
+                            try vaultEject(folder)
+                            vaultClearSession(folder)
+                            state.ejected = true
+                            sink.emit(Event(kind: "ejected", tool: offending.keys.sorted().first,
+                                            detail: "ejected \(folder) because \(names) started outside the barrier; `ai-barrier vault open --folder \(folder)` again once it has quit"),
+                                      banner: "\(names) started outside the barrier — \(shortName(folder)) was ejected")
+                        } catch { sink.emit(Event(kind: "error", detail: "eject failed for \(folder): \(error)"), banner: "Could not eject \(shortName(folder)) — \(names) is running outside the barrier") }
+                    } else if let session = vaultSession(folder), session.expired(at: now()) {
+                        do {
+                            try vaultEject(folder)
+                            vaultClearSession(folder)
+                            state.ejected = true
+                            sink.emit(Event(kind: "vault-closed", detail: "closed \(folder): the open window ended"), banner: "\(shortName(folder)) closed — the open window ended")
+                        } catch { sink.emit(Event(kind: "error", detail: "closing the expired vault \(folder) failed: \(error)")) }
+                    }
+                }
+                state.vaultOpen = vaultIsMounted(folder)
+            } else {
+                let lockers = offending.filter { action(for: $0.value.tool) == .lock }
+                if !lockers.isEmpty {
+                    let wasTampered = FolderLock.tampered(folder)
+                    if wasTampered {
+                        sink.emit(Event(kind: "tamper", detail: "lock on \(folder) was removed while a tool is running; re-applying"),
+                                  banner: "Lock on \(shortName(folder)) was tampered with — re-locked")
+                    }
+                    if !FolderLock.isLocked(folder) || wasTampered {
+                        do {
+                            try FolderLock.lock(folder)
+                            if !lockedByUs.contains(folder) { sink.emit(Event(kind: "locked", detail: "chmod 000 \(folder) while \(lockers.keys.sorted().joined(separator: ", ")) runs")) }
+                            lockedByUs.insert(folder)
+                        } catch { sink.emit(Event(kind: "error", detail: "lock failed for \(folder): \(error)")) }
+                    } else {
+                        lockedByUs.insert(folder)
+                    }
+                } else if lockedByUs.contains(folder), FolderLock.isLocked(folder) {
+                    do {
+                        _ = try FolderLock.unlock(folder)
+                        lockedByUs.remove(folder)
+                        sink.emit(Event(kind: "unlocked", detail: "restored mode on \(folder); no unsandboxed lock-action tools running"),
+                                  banner: "\(shortName(folder)) is yours again")
+                    } catch { sink.emit(Event(kind: "error", detail: "unlock failed for \(folder): \(error)")) }
+                }
+                state.locked = FolderLock.isLocked(folder)
+            }
+            r.locked = r.locked || state.locked
+            r.vaultOpen = r.vaultOpen || state.vaultOpen
+            r.ejected = r.ejected || state.ejected
+            r.folderStates[folder] = state
         }
-        for (id, h) in contained where offending[id] == nil && !containedTools.contains(id) {
-            let how = (agentUid != nil && h.process.uid == agentUid!) ? "as uid \(h.process.uid) (the agent user); POSIX denies it" : "inside the barrier; the kernel denies it"
-            sink.emit(Event(kind: "contained-tool", tool: id, pid: h.process.pid,
-                            detail: "\(h.tool.name) is running \(how) \(folder)"))
-        }
-        for (id, h) in alerting where !alertingTools.contains(id) {
-            sink.emit(Event(kind: "tool-started", tool: id, pid: h.process.pid,
-                            detail: "\(h.tool.name) started; alert mode, folder stays readable"),
-                      banner: "\(h.tool.name) is running and can read \(shortName(folder))")
-        }
-        let running = Set(offending.keys).union(contained.keys).union(alerting.keys)
-        for id in offendingTools.union(containedTools).union(alertingTools).subtracting(running) {
+
+        let runningToolIDs = Set(r.hits.map { $0.tool.id })
+        for id in previousToolIDs.subtracting(runningToolIDs) {
             sink.emit(Event(kind: "tool-stopped", tool: id, detail: "\(config.tool(id: id)?.name ?? id) exited"))
         }
-        offendingTools = Set(offending.keys)
-        containedTools = Set(contained.keys).subtracting(offending.keys)
-        alertingTools = Set(alerting.keys)
-
-        // Each offender gets its own tool's action; the folder is locked only while at least one
-        // lock-action tool is outside the barrier, so a kill-action tool never costs the captain
-        // access to the folder.
-        for h in r.offenders where action(for: h.tool) == .kill && kill(h.process.pid, SIGTERM) == 0 {
-            sink.emit(Event(kind: "killed", tool: h.tool.id, pid: h.process.pid, detail: "sent SIGTERM to \(h.process.basename)"))
-        }
-        if vault {
-            // Any block-mode tool outside the barrier ejects the volume, whatever its lock/kill
-            // action: the kill above may not land (a swarm, a respawning helper) and the data is
-            // what matters. An expired window is closed the same way, without a banner about tools.
-            if mountedBefore {
-                if !offending.isEmpty {
-                    let names = offending.values.map { $0.tool.name }.sorted().joined(separator: ", ")
-                    do {
-                        try vaultEject(folder)
-                        vaultClearSession()
-                        r.ejected = true
-                        sink.emit(Event(kind: "ejected", tool: offending.keys.sorted().first, detail: "ejected \(folder) because \(names) started outside the barrier; `ai-barrier vault open` again once it has quit"),
-                                  banner: "\(names) started outside the barrier — \(shortName(folder)) was ejected")
-                    } catch { sink.emit(Event(kind: "error", detail: "eject failed: \(error)"), banner: "Could not eject \(shortName(folder)) — \(names) is running outside the barrier") }
-                } else if let s = vaultSession(), s.folder == folder, s.expired(at: now()) {
-                    do {
-                        try vaultEject(folder)
-                        vaultClearSession()
-                        r.ejected = true
-                        sink.emit(Event(kind: "vault-closed", detail: "closed \(folder): the open window ended"), banner: "\(shortName(folder)) closed — the open window ended")
-                    } catch { sink.emit(Event(kind: "error", detail: "closing the expired vault failed: \(error)")) }
-                }
-            }
-            r.vaultOpen = vaultIsMounted(folder)
-        } else {
-            let lockers = offending.filter { action(for: $0.value.tool) == .lock }
-            let want = !lockers.isEmpty
-            if want {
-                if FolderLock.tampered(folder) {
-                    sink.emit(Event(kind: "tamper", detail: "lock on \(folder) was removed while a tool is running; re-applying"),
-                              banner: "Lock on \(shortName(folder)) was tampered with — re-locked")
-                }
-                if !FolderLock.isLocked(folder) || FolderLock.tampered(folder) {
-                    do {
-                        try FolderLock.lock(folder)
-                        if !lockedByUs { sink.emit(Event(kind: "locked", detail: "chmod 000 \(folder) while \(lockers.keys.sorted().joined(separator: ", ")) runs")) }
-                        lockedByUs = true
-                    } catch { sink.emit(Event(kind: "error", detail: "lock failed: \(error)")) }
-                }
-            } else if lockedByUs && FolderLock.isLocked(folder) {
-                do {
-                    _ = try FolderLock.unlock(folder)
-                    lockedByUs = false
-                    sink.emit(Event(kind: "unlocked", detail: "restored mode on \(folder); no unsandboxed lock-action tools running"),
-                              banner: "\(shortName(folder)) is yours again")
-                } catch { sink.emit(Event(kind: "error", detail: "unlock failed: \(error)")) }
-            }
-        }
-        r.locked = !vault && FolderLock.isLocked(folder)
+        offendingTools = nextOffending
+        containedTools = nextContained.subtracting(nextOffending)
+        alertingTools = nextAlerting
 
         for gone in knownPids.subtracting(current) {
             reportedAccess = reportedAccess.filter { !$0.hasPrefix("\(gone):") }
@@ -225,7 +251,7 @@ public final class Watcher {
     /// (tool, file, verb) per cooldown window. A `read`/`write` line carries only the fd, so the
     /// path is remembered from that thread's `open`. Records nobody can be blamed for (a process
     /// that is not a tool or a tool descendant) are counted, not reported.
-    private func processAccessRecords(procs: [ProcessRecord], hits: [ToolMatcher.Hit], folder: String) {
+    private func processAccessRecords(procs: [ProcessRecord], hits: [ToolMatcher.Hit], folders: [String]) {
         guard let source = accessSource else { return }
         if let f = source.failure, !reportedSourceFailure {
             reportedSourceFailure = true
@@ -233,7 +259,7 @@ public final class Watcher {
         }
         let records = source.drain()
         if records.isEmpty { return }
-        let roots = Set([folder, Paths.realpath(folder)])
+        let roots = Set(folders.flatMap { [$0, Paths.realpath($0)] })
         let inside = { (p: String) in roots.contains { Paths.isInside(p, folder: $0) } }
         var candidates: [AccessAttributor.Candidate]? = nil
         for rec in records {
@@ -258,9 +284,10 @@ public final class Watcher {
                 sink.emit(Event(kind: "access", tool: who.tool.id, path: p, pid: who.pid,
                                 detail: "\(who.tool.name) was denied (\(rec.call), errno \(rec.errno!)) \(verb == .listed ? "listing" : verb == .wrote ? "writing" : "reading") \(file)"))
             } else {
+                let ownerFolder = folders.first { Paths.isInside(p, folder: $0) || Paths.isInside(p, folder: Paths.realpath($0)) } ?? p
                 sink.emit(Event(kind: "access", tool: who.tool.id, path: p, pid: who.pid,
                                 detail: "\(who.tool.name) \(verbText) \(file)"),
-                          banner: "\(who.tool.name) \(verbText) \(file) in \(shortName(folder))")
+                          banner: "\(who.tool.name) \(verbText) \(file) in \(shortName(ownerFolder))")
             }
         }
         if lastAccess.count > 4096 { lastAccess = lastAccess.filter { now().timeIntervalSince($0.value) < TimeInterval(config.watcher.accessCooldownSec) } }
@@ -293,7 +320,8 @@ public final class Watcher {
     public func run(stopFlag: () -> Bool) {
         let idleInterval = UInt32(config.watcher.pollIntervalMs) * 1000
         let lockedInterval = UInt32(min(config.watcher.pollIntervalMs, max(config.watcher.lockedPollIntervalMs, 20))) * 1000
-        sink.emit(Event(kind: "watch-start", detail: "protecting \(config.folder) (\(config.mode.rawValue)\(config.isVault ? ", offenders eject the vault" : "")); action=\(config.watcher.blockAction.rawValue); poll=\(config.watcher.pollIntervalMs)ms (\(config.watcher.lockedPollIntervalMs)ms while locked); \(allUsers ? "all users; " : "")attribution=\(accessSource == nil ? "off (needs root)" : "fs_usage"); ignoring pids \(ignoredPids.sorted())"))
+        let protected = config.folders.map { "\($0.folder) (\($0.mode.rawValue))" }.joined(separator: ", ")
+        sink.emit(Event(kind: "watch-start", detail: "protecting \(protected); action=\(config.watcher.blockAction.rawValue); poll=\(config.watcher.pollIntervalMs)ms (\(config.watcher.lockedPollIntervalMs)ms while locked); \(allUsers ? "all users; " : "")attribution=\(accessSource == nil ? "off (needs root)" : "fs_usage"); ignoring pids \(ignoredPids.sorted())"))
         while !stopFlag() {
             let r = tick()
             if oneShot { break }
@@ -302,11 +330,14 @@ public final class Watcher {
             let active = r.locked || !r.offenders.isEmpty || r.vaultOpen
             usleep(active ? lockedInterval : idleInterval)
         }
-        if lockedByUs, (try? FolderLock.unlock(config.folder)) == true {
-            sink.emit(Event(kind: "unlocked", detail: "watcher exiting; restored mode on \(config.folder)"))
+        for folder in lockedByUs.sorted() where (try? FolderLock.unlock(folder)) == true {
+            sink.emit(Event(kind: "unlocked", detail: "watcher exiting; restored mode on \(folder)"))
         }
         sink.emit(Event(kind: "watch-stop", detail: "after \(ticks) ticks\(unattributed > 0 ? "; \(unattributed) folder accesses by non-tool processes were not attributed" : "")"))
     }
 
     private func shortName(_ p: String) -> String { (p as NSString).lastPathComponent }
+
+    private func transitionKey(folder: String, tool: String) -> String { folder + "\u{1f}" + tool }
+    private func toolID(from key: String) -> String? { key.split(separator: "\u{1f}", maxSplits: 1).last.map(String.init) }
 }

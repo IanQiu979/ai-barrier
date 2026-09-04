@@ -27,6 +27,8 @@ public enum Vault {
     public static let defaultSizeMB = 64 * 1024   // sparse: the ceiling, not what is allocated
 
     public static var sessionPath: String { Paths.stateDir + "/vault.json" }
+    private static var sessionLockPath: String { Paths.stateDir + "/vault.lock" }
+    private static let inProcessSessionLock = NSLock()
 
     /// 32 random bytes, base64: the image password and, printed once at creation, the recovery key.
     public static func generatePassword() -> String {
@@ -62,12 +64,22 @@ public enum Vault {
         guard st == 0 else { throw BarrierError.message("hdiutil create failed (\(st)): \(out.trimmingCharacters(in: .whitespacesAndNewlines))") }
         chmod(image, 0o700)
         let tmp = NSTemporaryDirectory() + "ai-barrier-vault-\(getpid())"
-        try FileManager.default.createDirectory(atPath: tmp, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: tmp) }
-        try attach(image: image, mountpoint: tmp, password: password)
-        FileManager.default.createFile(atPath: tmp + "/" + neverIndexMarker, contents: nil)
-        try detach(mountpoint: tmp, force: false)
-        try? excludeFromTimeMachine(image)
+        var attached = false
+        do {
+            try FileManager.default.createDirectory(atPath: tmp, withIntermediateDirectories: true)
+            try attach(image: image, mountpoint: tmp, password: password)
+            attached = true
+            FileManager.default.createFile(atPath: tmp + "/" + neverIndexMarker, contents: nil)
+            try detach(mountpoint: tmp, force: false)
+            attached = false
+            try? FileManager.default.removeItem(atPath: tmp)
+            try? excludeFromTimeMachine(image)
+        } catch {
+            if attached { try? detach(mountpoint: tmp, force: true) }
+            try? FileManager.default.removeItem(atPath: tmp)
+            try? FileManager.default.removeItem(atPath: image)
+            throw error
+        }
     }
 
     /// While closed, the mount point is an ordinary empty directory; anything saved into it by
@@ -183,16 +195,55 @@ public enum Vault {
 
     // MARK: Session
 
-    public static func session() -> VaultSession? {
-        guard let data = FileManager.default.contents(atPath: sessionPath) else { return nil }
+    public static func sessions() -> [VaultSession] {
+        guard let data = FileManager.default.contents(atPath: sessionPath) else { return [] }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        return try? dec.decode(VaultSession.self, from: data)
+        if let list = try? dec.decode([VaultSession].self, from: data) { return list }
+        if let legacy = try? dec.decode(VaultSession.self, from: data) { return [legacy] }
+        return []
     }
+
+    public static func session(for folder: String) -> VaultSession? { sessions().first { $0.folder == folder } }
+    /// Compatibility for the single-folder CLI paths while they migrate to explicit selection.
+    public static func session() -> VaultSession? { sessions().first }
+
     public static func saveSession(_ s: VaultSession) throws {
-        try FileManager.default.createDirectory(atPath: Paths.stateDir, withIntermediateDirectories: true)
-        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
-        try enc.encode(s).write(to: URL(fileURLWithPath: sessionPath), options: .atomic)
-        chmod(sessionPath, 0o600)
+        try withSessionMutationLock {
+            var all = sessions()
+            all.removeAll { $0.folder == s.folder }
+            all.append(s)
+            let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+            try enc.encode(all).write(to: URL(fileURLWithPath: sessionPath), options: .atomic)
+            chmod(sessionPath, 0o600)
+        }
     }
-    public static func clearSession() { try? FileManager.default.removeItem(atPath: sessionPath) }
+    public static func clearSession() {
+        try? withSessionMutationLock { try? FileManager.default.removeItem(atPath: sessionPath) }
+    }
+    public static func clearSession(folder: String) {
+        try? withSessionMutationLock {
+            let remaining = sessions().filter { $0.folder != folder }
+            guard !remaining.isEmpty else {
+                try? FileManager.default.removeItem(atPath: sessionPath)
+                return
+            }
+            let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+            try enc.encode(remaining).write(to: URL(fileURLWithPath: sessionPath), options: .atomic)
+            chmod(sessionPath, 0o600)
+        }
+    }
+
+    /// Session helpers are separate processes. Serialize their read-modify-write cycles so one
+    /// vault closing cannot erase another vault's concurrently-created session.
+    private static func withSessionMutationLock<T>(_ body: () throws -> T) throws -> T {
+        inProcessSessionLock.lock()
+        defer { inProcessSessionLock.unlock() }
+        try FileManager.default.createDirectory(atPath: Paths.stateDir, withIntermediateDirectories: true)
+        let fd = open(sessionLockPath, O_CREAT | O_RDWR, 0o600)
+        guard fd >= 0 else { throw BarrierError.message("cannot open vault session lock: \(String(cString: strerror(errno)))") }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw BarrierError.message("cannot lock vault session state: \(String(cString: strerror(errno)))") }
+        defer { flock(fd, LOCK_UN) }
+        return try body()
+    }
 }

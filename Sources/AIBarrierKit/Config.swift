@@ -167,55 +167,150 @@ public struct WatcherConfig: Codable, Equatable {
     }
 }
 
-public struct Config: Codable, Equatable {
-    /// The one protected folder. `~` is expanded on load.
-    public var protectedFolder: String
-    /// `open-until-ai` (default, plain folder) or `closed-until-human` (vault; needs `vault`).
+/// One protected folder and its independent protection mode. Tool policy remains global.
+public struct ProtectedFolder: Codable, Equatable, Identifiable {
+    /// Configured path. `~` is preserved on disk and expanded by `folder`.
+    public var path: String
+    /// `open-until-ai` (Watch) or `closed-until-human` (Vault).
     public var mode: FolderMode
     public var vault: VaultConfig?
+
+    public init(path: String, mode: FolderMode = .openUntilAI, vault: VaultConfig? = nil) {
+        self.path = path
+        self.mode = mode
+        self.vault = vault
+    }
+
+    enum CodingKeys: String, CodingKey { case path, mode, vault }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        mode = try c.decodeIfPresent(FolderMode.self, forKey: .mode) ?? .openUntilAI
+        vault = try c.decodeIfPresent(VaultConfig.self, forKey: .vault)
+    }
+
+    public var folder: String { Paths.expand(path) }
+    public var isVault: Bool { mode == .closedUntilHuman }
+    public var id: String { folder }
+    public var name: String { (folder as NSString).lastPathComponent }
+
+    public func resolvingHome(_ home: String) -> ProtectedFolder {
+        var f = self
+        f.path = Paths.expand(path, home: home)
+        if let v = vault { f.vault?.image = Paths.expand(v.image, home: home) }
+        return f
+    }
+}
+
+public struct Config: Codable, Equatable {
+    /// Ordered protected folders. Folder policy is independent; tool policy below is global.
+    public var folders: [ProtectedFolder]
     public var watcher: WatcherConfig
     public var tools: [ToolSpec]
     /// M3: when set, `run` starts CLI tools as this separate user instead of sandboxing them, and
     /// the watcher treats processes of that user as contained. Written by `ai-barrier user create`.
     public var agentUser: AgentUserConfig?
 
-    public init(protectedFolder: String, mode: FolderMode = .openUntilAI, vault: VaultConfig? = nil, watcher: WatcherConfig = WatcherConfig(), tools: [ToolSpec], agentUser: AgentUserConfig? = nil) {
-        self.protectedFolder = protectedFolder; self.mode = mode; self.vault = vault; self.watcher = watcher; self.tools = tools; self.agentUser = agentUser
+    public init(folders: [ProtectedFolder], watcher: WatcherConfig = WatcherConfig(), tools: [ToolSpec], agentUser: AgentUserConfig? = nil) {
+        self.folders = folders
+        self.watcher = watcher
+        self.tools = tools
+        self.agentUser = agentUser
     }
-    enum CodingKeys: String, CodingKey { case protectedFolder, mode, vault, watcher, tools, agentUser }
+
+    /// Source compatibility for M0-M3 callers. New encodings always use `folders`.
+    public init(protectedFolder: String, mode: FolderMode = .openUntilAI, vault: VaultConfig? = nil,
+                watcher: WatcherConfig = WatcherConfig(), tools: [ToolSpec], agentUser: AgentUserConfig? = nil) {
+        self.init(folders: [ProtectedFolder(path: protectedFolder, mode: mode, vault: vault)],
+                  watcher: watcher, tools: tools, agentUser: agentUser)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case folders, watcher, tools, agentUser
+        // M0-M3 migration keys. Decoded but never emitted.
+        case protectedFolder, mode, vault
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        protectedFolder = try c.decode(String.self, forKey: .protectedFolder)
-        mode = try c.decodeIfPresent(FolderMode.self, forKey: .mode) ?? .openUntilAI
-        vault = try c.decodeIfPresent(VaultConfig.self, forKey: .vault)
+        if let decoded = try c.decodeIfPresent([ProtectedFolder].self, forKey: .folders) {
+            folders = decoded
+        } else {
+            let path = try c.decode(String.self, forKey: .protectedFolder)
+            let mode = try c.decodeIfPresent(FolderMode.self, forKey: .mode) ?? .openUntilAI
+            let vault = try c.decodeIfPresent(VaultConfig.self, forKey: .vault)
+            folders = [ProtectedFolder(path: path, mode: mode, vault: vault)]
+        }
         watcher = try c.decodeIfPresent(WatcherConfig.self, forKey: .watcher) ?? WatcherConfig()
         tools = try c.decodeIfPresent([ToolSpec].self, forKey: .tools) ?? []
         agentUser = try c.decodeIfPresent(AgentUserConfig.self, forKey: .agentUser)
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(protectedFolder, forKey: .protectedFolder)
-        try c.encode(mode, forKey: .mode)
-        try c.encodeIfPresent(vault, forKey: .vault)
+        try c.encode(folders, forKey: .folders)
         try c.encode(watcher, forKey: .watcher)
         try c.encode(tools, forKey: .tools)
         try c.encodeIfPresent(agentUser, forKey: .agentUser)
     }
 
-    /// True for a `closed-until-human` folder: the folder is a mount point and the watcher ejects
-    /// instead of locking.
-    public var isVault: Bool { mode == .closedUntilHuman }
-
-    /// Absolute, tilde-expanded protected folder.
-    public var folder: String { Paths.expand(protectedFolder) }
+    // Compatibility accessors for older single-folder call sites. Multi-folder code must iterate
+    // `folders` or select explicitly with `folder(matching:)`.
+    public var protectedFolder: String {
+        get { folders.first?.path ?? "" }
+        set {
+            if folders.isEmpty { folders = [ProtectedFolder(path: newValue)] }
+            else { folders[0].path = newValue }
+        }
+    }
+    public var mode: FolderMode {
+        get { folders.first?.mode ?? .openUntilAI }
+        set {
+            if folders.isEmpty { folders = [ProtectedFolder(path: "", mode: newValue)] }
+            else { folders[0].mode = newValue }
+        }
+    }
+    public var vault: VaultConfig? {
+        get { folders.first?.vault }
+        set {
+            if folders.isEmpty { folders = [ProtectedFolder(path: "", vault: newValue)] }
+            else { folders[0].vault = newValue }
+        }
+    }
+    public var isVault: Bool { folders.first?.isVault ?? false }
+    public var folder: String { folders.first?.folder ?? "" }
 
     /// The same config with `~` resolved against `home` instead of the current user's: the root
     /// daemon must never expand the captain's `~/Documents/Private` to `/var/root/…`.
     public func resolvingHome(_ home: String) -> Config {
         var c = self
-        c.protectedFolder = Paths.expand(protectedFolder, home: home)
-        if let v = vault { c.vault?.image = Paths.expand(v.image, home: home) }
+        c.folders = folders.map { $0.resolvingHome(home) }
         return c
+    }
+
+    /// Select a folder by its absolute/tilde path or by a unique final path component. When only
+    /// one folder exists the selector is optional; targeting one of several is deliberately explicit.
+    public func folder(matching selector: String?) throws -> ProtectedFolder {
+        if selector == nil || selector?.isEmpty == true {
+            guard folders.count == 1, let only = folders.first else {
+                throw BarrierError.message(folders.isEmpty ? "no protected folders configured" : "multiple folders are protected; pass --folder <path-or-name>")
+            }
+            return only
+        }
+        let wanted = selector!
+        let expanded = Paths.expand(wanted)
+        let matches = folders.filter { $0.folder == expanded || Paths.realpath($0.folder) == Paths.realpath(expanded) || $0.name == wanted }
+        guard matches.count == 1, let match = matches.first else {
+            if matches.isEmpty { throw BarrierError.message("no protected folder matches \(wanted)") }
+            throw BarrierError.message("folder name \(wanted) is ambiguous; pass its full path")
+        }
+        return match
+    }
+
+    public mutating func updateFolder(_ updated: ProtectedFolder) throws {
+        guard let i = folders.firstIndex(where: { $0.folder == updated.folder }) else {
+            throw BarrierError.message("no protected folder matches \(updated.path)")
+        }
+        folders[i] = updated
+        try validate()
     }
 
     public func tool(id: String) -> ToolSpec? { tools.first { $0.id == id } }
@@ -286,7 +381,7 @@ public struct Config: Codable, Equatable {
     }
 
     public static func makeDefault(folder: String) -> Config {
-        Config(protectedFolder: folder, watcher: WatcherConfig(), tools: defaultTools())
+        Config(folders: [ProtectedFolder(path: folder)], watcher: WatcherConfig(), tools: defaultTools())
     }
 
     // MARK: Load / save
@@ -311,9 +406,37 @@ public struct Config: Codable, Equatable {
     }
 
     public func validate() throws {
-        if protectedFolder.trimmingCharacters(in: .whitespaces).isEmpty { throw BarrierError.message("protectedFolder is empty") }
-        if !folder.hasPrefix("/") { throw BarrierError.message("protectedFolder must be absolute (or start with ~): \(protectedFolder)") }
-        if folder == "/" || folder == Paths.home { throw BarrierError.message("Refusing to protect \(folder): whole-disk / whole-home protection is out of scope") }
+        if folders.isEmpty { throw BarrierError.message("folders is empty") }
+        var roots: [String] = []
+        for item in folders {
+            if item.path.trimmingCharacters(in: .whitespaces).isEmpty { throw BarrierError.message("folder path is empty") }
+            if !item.folder.hasPrefix("/") { throw BarrierError.message("folder path must be absolute (or start with ~): \(item.path)") }
+            let canonical = Paths.realpath(item.folder)
+            if canonical == "/" || canonical == Paths.realpath(Paths.home) {
+                throw BarrierError.message("Refusing to protect \(item.folder): whole-disk / whole-home protection is out of scope")
+            }
+            for prior in roots where Paths.isInside(canonical, folder: prior) || Paths.isInside(prior, folder: canonical) {
+                throw BarrierError.message("protected folders must not duplicate or contain one another: \(prior), \(canonical)")
+            }
+            roots.append(canonical)
+        }
+        var vaultImages = Set<String>()
+        for item in folders {
+            if item.isVault {
+                guard let v = item.vault else { throw BarrierError.message("mode closed-until-human needs a `vault` section (run `ai-barrier vault create`)") }
+                if !v.imagePath.hasPrefix("/") { throw BarrierError.message("vault.image must be absolute (or start with ~): \(v.image)") }
+                if v.windowMinutes < 0 { throw BarrierError.message("vault.windowMinutes must be >= 0 (0 = until closed)") }
+                let image = Paths.realpath(v.imagePath)
+                if !vaultImages.insert(image).inserted {
+                    throw BarrierError.message("each vault folder needs its own image; duplicate: \(v.imagePath)")
+                }
+                if let root = roots.first(where: { Paths.isInside(image, folder: $0) || Paths.isInside($0, folder: image) }) {
+                    throw BarrierError.message("vault.image \(v.imagePath) must not contain or be inside a protected folder (\(root))")
+                }
+            } else if item.vault != nil {
+                throw BarrierError.message("folder \(item.path) has a vault section but mode is \(item.mode.rawValue)")
+            }
+        }
         var seen = Set<String>()
         for t in tools {
             if !seen.insert(t.id).inserted { throw BarrierError.message("duplicate tool id: \(t.id)") }
@@ -322,14 +445,6 @@ public struct Config: Codable, Equatable {
         if watcher.lockedPollIntervalMs < 20 { throw BarrierError.message("watcher.lockedPollIntervalMs must be >= 20") }
         if watcher.accessCooldownSec < 0 { throw BarrierError.message("watcher.accessCooldownSec must be >= 0") }
         try agentUser?.validate()
-        if isVault {
-            guard let v = vault else { throw BarrierError.message("mode closed-until-human needs a `vault` section (run `ai-barrier vault create`)") }
-            if !v.imagePath.hasPrefix("/") { throw BarrierError.message("vault.image must be absolute (or start with ~): \(v.image)") }
-            if v.windowMinutes < 0 { throw BarrierError.message("vault.windowMinutes must be >= 0 (0 = until closed)") }
-            if Paths.isInside(v.imagePath, folder: folder) || Paths.isInside(folder, folder: v.imagePath) {
-                throw BarrierError.message("vault.image must not be inside the protected folder (or vice versa)")
-            }
-        }
     }
 
     public func encoded() throws -> Data {

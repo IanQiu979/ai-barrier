@@ -98,18 +98,22 @@ public enum Doctor {
             out.append(Check(.fail, "daemon", "not loaded in the system domain; `sudo ai-barrier install --system` again"))
         }
         if let data = FileManager.default.contents(atPath: layout.configPath), let sys = try? Config.decode(data) {
-            let folder = sys.folder
-            if !Paths.isDirectory(folder) { out.append(Check(.fail, "protected folder", "missing: \(folder)")) }
-            else if let o = Paths.owner(of: folder), let m = Paths.mode(of: folder) {
-                if Paths.exists(layout.lockStatePath) {
+            let locked = Set(FolderLock.states(path: layout.lockStatePath).map(\.folder))
+            for item in sys.folders {
+                let folder = item.folder
+                let label = sys.folders.count == 1 ? "protected folder" : "protected folder (\(item.name))"
+                if !Paths.isDirectory(folder) { out.append(Check(.fail, label, "missing: \(folder)")) }
+                else if let o = Paths.owner(of: folder), let m = Paths.mode(of: folder) {
+                    if locked.contains(folder) {
                     let ok = o.uid == 0 && m == 0
-                    out.append(Check(ok ? .pass : .fail, "protected folder", ok ? "\(folder) locked by the daemon (root-owned, mode 000): only root can chmod it" : "\(folder) is recorded as locked but is uid \(o.uid) mode \(String(format: "%03o", m))"))
-                } else {
-                    out.append(Check(.pass, "protected folder", String(format: "%@ (uid %d, mode %03o, not locked)", folder, o.uid, m)))
+                        out.append(Check(ok ? .pass : .fail, label, ok ? "\(folder) locked by the daemon (root-owned, mode 000): only root can chmod it" : "\(folder) is recorded as locked but is uid \(o.uid) mode \(String(format: "%03o", m))"))
+                    } else {
+                        out.append(Check(.pass, label, String(format: "%@ (uid %d, mode %03o, not locked)", folder, o.uid, m)))
+                    }
                 }
             }
-            if let user = config, user.folder != folder {
-                out.append(Check(.warn, "config drift", "your config protects \(user.folder) but the daemon's protects \(folder); `sudo ai-barrier install --system` re-copies yours"))
+            if let user = config, user.resolvingHome(account.home) != sys {
+                out.append(Check(.warn, "config drift", "your folder, vault, watcher, tool, or agent-user policy differs from the daemon; `sudo ai-barrier install --system` re-copies yours"))
             }
         } else {
             out.append(Check(.fail, "daemon config", "cannot read/parse \(layout.configPath)"))
@@ -140,47 +144,53 @@ public enum Doctor {
                                    secureEnclave: Bool = VaultKey.secureEnclaveAvailable,
                                    biometry: (usable: Bool, detail: String) = VaultKey.biometryStatus(),
                                    mounted: (String) -> Bool = Vault.isMounted,
-                                   session: () -> VaultSession? = Vault.session,
+                                   session: (String) -> VaultSession? = Vault.session(for:),
                                    tmExcluded: (String) -> Bool = Vault.isExcludedFromTimeMachine) -> [Check] {
-        guard config.isVault, let v = config.vault else { return [] }
+        let vaultFolders = config.folders.filter { $0.isVault && $0.vault != nil }
+        guard !vaultFolders.isEmpty else { return [] }
         var out: [Check] = []
+        for item in vaultFolders {
+        let v = item.vault!
+        let suffix = vaultFolders.count == 1 ? "" : " (\(item.name))"
+        let named = { (base: String) in base + suffix }
         let image = v.imagePath
-        out.append(Paths.isDirectory(image) ? Check(.pass, "vault image", image) : Check(.fail, "vault image", "missing: \(image)"))
+        out.append(Paths.isDirectory(image) ? Check(.pass, named("vault image"), image) : Check(.fail, named("vault image"), "missing: \(image)"))
         if Paths.isDirectory(image) {
-            out.append(tmExcluded(image) ? Check(.pass, "vault backups", "image excluded from Time Machine (back it up by copying the bundle while closed)")
-                                         : Check(.warn, "vault backups", "image is NOT excluded from Time Machine: `tmutil addexclusion \(image)` (or accept ciphertext bands in backups)"))
+            out.append(tmExcluded(image) ? Check(.pass, named("vault backups"), "image excluded from Time Machine (back it up by copying the bundle while closed)")
+                                         : Check(.warn, named("vault backups"), "image is NOT excluded from Time Machine: `tmutil addexclusion \(image)` (or accept ciphertext bands in backups)"))
         }
         let key = try? VaultKey.load(v.keyPath)
-        out.append(key != nil ? Check(.pass, "vault key", "\(v.keyPath) (Secure Enclave-wrapped, presence \(key!.presence))")
-                              : Check(.fail, "vault key", "missing or unreadable: \(v.keyPath); only the recovery key opens the vault"))
-        if !secureEnclave { out.append(Check(.fail, "secure enclave", "not available on this Mac; the vault key cannot be unwrapped here")) }
+        out.append(key != nil ? Check(.pass, named("vault key"), "\(v.keyPath) (Secure Enclave-wrapped, presence \(key!.presence))")
+                              : Check(.fail, named("vault key"), "missing or unreadable: \(v.keyPath); only the recovery key opens the vault"))
+        if !secureEnclave { out.append(Check(.fail, named("secure enclave"), "not available on this Mac; the vault key cannot be unwrapped here")) }
         if v.presence == .biometry {
-            out.append(biometry.usable ? Check(.pass, "touch id", biometry.detail)
-                                       : Check(.fail, "touch id", "\(biometry.detail); `vault open` cannot pass the human check. Enroll a fingerprint, or recreate with --presence biometry-or-password"))
+            out.append(biometry.usable ? Check(.pass, named("touch id"), biometry.detail)
+                                       : Check(.fail, named("touch id"), "\(biometry.detail); `vault open` cannot pass the human check. Enroll a fingerprint, or recreate with --presence biometry-or-password"))
         }
         let real = Paths.realpath(image); let rhome = Paths.realpath(home)
         for d in ["/Documents", "/Desktop", "/Library/Mobile Documents"] where Paths.isInside(real, folder: rhome + d) {
-            out.append(Check(.warn, "vault image location", "under ~\(d): iCloud Drive's Desktop & Documents sync would upload the bands; move it under ~/Library/Application Support"))
+            out.append(Check(.warn, named("vault image location"), "under ~\(d): iCloud Drive's Desktop & Documents sync would upload the bands; move it under ~/Library/Application Support"))
         }
-        let folder = config.folder
+        let folder = item.folder
         if Paths.isInside(Paths.realpath(folder), folder: rhome + "/Documents") {
-            out.append(Check(.info, "vault mount point", "under ~/Documents: Dock-launched GUI apps also need TCC consent for it (a mounted image alone is not a TCC removable volume)"))
+            out.append(Check(.info, named("vault mount point"), "under ~/Documents: Dock-launched GUI apps also need TCC consent for it (a mounted image alone is not a TCC removable volume)"))
         }
         if mounted(folder) {
-            if let s = session(), s.folder == folder {
-                out.append(s.expired() ? Check(.warn, "vault state", "open, but the window ended at \(s.closesAt!); is the watcher/auto-closer running? `ai-barrier vault close`")
-                                       : Check(.info, "vault state", "open" + (s.closesAt.map { " until \($0)" } ?? " until closed")))
+            if let s = session(folder) {
+                out.append(s.expired() ? Check(.warn, named("vault state"), "open, but the window ended at \(s.closesAt!); is the watcher/auto-closer running? `ai-barrier vault close`")
+                                       : Check(.info, named("vault state"), "open" + (s.closesAt.map { " until \($0)" } ?? " until closed")))
             } else {
-                out.append(Check(.warn, "vault state", "mounted but no open session recorded (mounted by hand?); `ai-barrier vault close` ejects it"))
+                out.append(Check(.warn, named("vault state"), "mounted but no open session recorded (mounted by hand?); `ai-barrier vault close` ejects it"))
             }
         } else {
-            out.append(Check(.info, "vault state", "closed (unmounted)"))
+            out.append(Check(.info, named("vault state"), "closed (unmounted)"))
             let stray = Vault.strayEntries(in: folder)
             if !stray.isEmpty {
-                out.append(Check(.fail, "vault mount point", "\(folder) is not empty while the vault is closed: \(stray.count) plaintext entries would be hidden under the mount (move them out or `vault migrate` them)"))
+                out.append(Check(.fail, named("vault mount point"), "\(folder) is not empty while the vault is closed: \(stray.count) plaintext entries would be hidden under the mount (move them out or `vault migrate` them)"))
             } else if let m = Paths.mode(of: folder), m != Vault.sealedMode {
-                out.append(Check(.warn, "vault mount point", String(format: "%@ is mode %03o while closed; `chmod 000` it so nothing is saved there by mistake", folder, m)))
+                out.append(Check(.warn, named("vault mount point"), String(format: "%@ is mode %03o while closed; `chmod 000` it so nothing is saved there by mistake", folder, m)))
             }
+        }
         }
         return out
     }
@@ -214,20 +224,23 @@ public enum Doctor {
                                 : Check(.fail, "sudoers: \((c as NSString).lastPathComponent)", "not permitted (\(r.detail.isEmpty ? "no rule" : r.detail)); `sudo ai-barrier user sudoers`"))
             }
         }
-        let folder = config.folder
         let groups = ACL.groups(of: agent)
-        if config.isVault {
+        for item in config.folders {
+        let folder = item.folder
+        let suffix = config.folders.count == 1 ? "" : " (\(item.name))"
+        if item.isVault {
             if Vault.isMounted(folder) {
                 out.append(ACL.canRead(folder, account: agent, groups: groups)
-                           ? Check(.fail, "vault sealed against agent", "the mounted vault at \(folder) is readable by \(au.name); `chmod 700 \(folder)` while it is open")
-                           : Check(.pass, "vault sealed against agent", "mounted volume is not readable by \(au.name)"))
+                           ? Check(.fail, "vault sealed against agent" + suffix, "the mounted vault at \(folder) is readable by \(au.name); `chmod 700 \(folder)` while it is open")
+                           : Check(.pass, "vault sealed against agent" + suffix, "mounted volume is not readable by \(au.name)"))
             } else {
-                out.append(Check(.pass, "vault sealed against agent", "closed; nothing mounted to read"))
+                out.append(Check(.pass, "vault sealed against agent" + suffix, "closed; nothing mounted to read"))
             }
         } else if Paths.isDirectory(folder) {
             out.append(ACL.canRead(folder, account: agent, groups: groups) || ACL.canTraverse(folder, account: agent, groups: groups)
-                       ? Check(.fail, "folder sealed against agent", "\(folder) is reachable by \(au.name) (mode \(String(format: "%03o", Paths.mode(of: folder) ?? 0)) or an ACE); `chmod 700 \(folder)`")
-                       : Check(.pass, "folder sealed against agent", "\(folder) mode \(String(format: "%03o", Paths.mode(of: folder) ?? 0)): \(au.name) is denied by construction"))
+                       ? Check(.fail, "folder sealed against agent" + suffix, "\(folder) is reachable by \(au.name) (mode \(String(format: "%03o", Paths.mode(of: folder) ?? 0)) or an ACE); `chmod 700 \(folder)`")
+                       : Check(.pass, "folder sealed against agent" + suffix, "\(folder) mode \(String(format: "%03o", Paths.mode(of: folder) ?? 0)): \(au.name) is denied by construction"))
+        }
         }
         if let g = grants, g.user == au.name {
             for d in g.dirs {

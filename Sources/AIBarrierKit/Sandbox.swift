@@ -33,7 +33,25 @@ public enum Sandbox {
 
     /// The profile for a config: folder, plus the vault denies for a `closed-until-human` folder.
     public static func profile(for config: Config) -> String {
-        profile(protecting: config.folder, vault: config.isVault ? config.vault : nil)
+        var paths: [String] = []
+        var hasVault = false
+        for item in config.folders {
+            paths.append(item.folder)
+            let real = Paths.realpath(item.folder)
+            if real != item.folder { paths.append(real) }
+            if item.isVault, let vault = item.vault {
+                hasVault = true
+                paths.append(vault.imagePath)
+                let realImage = Paths.realpath(vault.imagePath)
+                if realImage != vault.imagePath { paths.append(realImage) }
+            }
+        }
+        var lines = ["(version 1)", "(allow default)"]
+        for path in paths {
+            lines.append("(deny file-read* file-write* (subpath \"\(escape(path))\"))")
+        }
+        if hasVault { lines.append("(deny file-read* file-write* (regex #\"^/dev/r?disk[0-9]\"))") }
+        return lines.joined(separator: "\n") + "\n"
     }
 
     static func escape(_ s: String) -> String {

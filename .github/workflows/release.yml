@@ -1,0 +1,92 @@
+name: Prepare release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (for a dry run, omit the leading v)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify runner architecture
+        run: test "$(uname -m)" = "${{ matrix.arch }}"
+      - name: Build, test, and package
+        run: |
+          swift test
+          scripts/package-release.sh --version "${{ steps.version.outputs.value }}" --output dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  assemble:
+    needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Assemble release and tap files
+        shell: bash
+        run: |
+          mkdir dist
+          find artifacts -name '*.tar.gz' -exec cp -n {} dist/ \;
+          (cd dist && shasum -a 256 ./*.tar.gz > checksums.txt)
+          scripts/render-homebrew.sh \
+            --version "${{ steps.version.outputs.value }}" \
+            --dist dist \
+            --output homebrew
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ready
+          path: |
+            dist/
+            homebrew/
+          if-no-files-found: error
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "${GITHUB_REF_NAME}"
+          dist/*.tar.gz dist/checksums.txt
+          homebrew/Formula/ai-barrier.rb homebrew/Casks/ai-barrier.rb
+          --verify-tag --generate-notes

@@ -1,0 +1,18 @@
+class AiBarrier < Formula
+  desc "Keep local AI tools out of protected folders on macOS"
+  homepage "https://github.com/IanQiu979/ai-barrier"
+  url "https://github.com/IanQiu979/ai-barrier/releases/download/v__VERSION__/ai-barrier-__VERSION__-source.tar.gz"
+  sha256 "__SOURCE_SHA256__"
+
+  depends_on :macos => :ventura
+
+  def install
+    system "swift", "build", "-c", "release", "--disable-sandbox", "--product", "ai-barrier"
+    bin_path = Utils.safe_popen_read("swift", "build", "-c", "release", "--show-bin-path").strip
+    bin.install "#{bin_path}/ai-barrier"
+  end
+
+  test do
+    assert_match "ai-barrier", shell_output("#{bin}/ai-barrier help")
+  end
+end

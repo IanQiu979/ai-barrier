@@ -1,0 +1,20 @@
+cask "ai-barrier" do
+  version "__VERSION__"
+  arch arm: "arm64", intel: "x86_64"
+  sha256 arm: "__ARM64_SHA256__", intel: "__X86_64_SHA256__"
+
+  url "https://github.com/IanQiu979/ai-barrier/releases/download/v#{version}/ai-barrier-app-#{version}-darwin-#{arch}.tar.gz"
+  name "AI Barrier"
+  desc "Menu-bar control center for protected folders and local AI tools"
+  homepage "https://github.com/IanQiu979/ai-barrier"
+
+  app "AI Barrier.app"
+  binary "#{appdir}/AI Barrier.app/Contents/MacOS/ai-barrier", target: "ai-barrier"
+
+  caveats <<~EOS
+    AI Barrier is ad-hoc signed and is not notarized yet.
+    On macOS 15 or later, open AI Barrier once, then go to:
+      System Settings → Privacy & Security → Security → Open Anyway
+    Confirm the prompt, then open AI Barrier again.
+  EOS
+end
