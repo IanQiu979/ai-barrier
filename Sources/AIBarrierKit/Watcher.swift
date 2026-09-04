@@ -113,7 +113,7 @@ public final class Watcher {
             for hit in r.hits {
                 switch hit.tool.mode {
                 case .block:
-                    if let agentUid, hit.process.uid == agentUid || !Sandbox.mayRead(pid: hit.process.pid, path: folder) {
+                    if hit.process.uid == agentUid || !Sandbox.mayRead(pid: hit.process.pid, path: folder) {
                         state.contained.append(hit)
                         if contained[hit.tool.id] == nil { contained[hit.tool.id] = hit }
                     } else {

@@ -15,20 +15,8 @@ public enum Sandbox {
     /// APFS container is readable by the same user through `/dev/rdiskN` (docs/FINDINGS.md §15),
     /// a path no AI tool has any business opening.
     public static func profile(protecting folder: String, vault: VaultConfig? = nil) -> String {
-        var paths = [folder]
-        let real = Paths.realpath(folder)
-        if real != folder { paths.append(real) }
-        if let v = vault {
-            paths.append(v.imagePath)
-            let realImage = Paths.realpath(v.imagePath)
-            if realImage != v.imagePath { paths.append(realImage) }
-        }
-        var lines = ["(version 1)", "(allow default)"]
-        for p in paths {
-            lines.append("(deny file-read* file-write* (subpath \"\(escape(p))\"))")
-        }
-        if vault != nil { lines.append("(deny file-read* file-write* (regex #\"^/dev/r?disk[0-9]\"))") }
-        return lines.joined(separator: "\n") + "\n"
+        let (paths, hasVault) = denyPaths(folder: folder, vault: vault)
+        return render(paths: paths, denyRawDisks: hasVault)
     }
 
     /// The profile for a config: folder, plus the vault denies for a `closed-until-human` folder.
@@ -36,21 +24,32 @@ public enum Sandbox {
         var paths: [String] = []
         var hasVault = false
         for item in config.folders {
-            paths.append(item.folder)
-            let real = Paths.realpath(item.folder)
-            if real != item.folder { paths.append(real) }
-            if item.isVault, let vault = item.vault {
-                hasVault = true
-                paths.append(vault.imagePath)
-                let realImage = Paths.realpath(vault.imagePath)
-                if realImage != vault.imagePath { paths.append(realImage) }
-            }
+            let (folderPaths, folderHasVault) = denyPaths(folder: item.folder, vault: item.isVault ? item.vault : nil)
+            paths.append(contentsOf: folderPaths)
+            hasVault = hasVault || folderHasVault
         }
+        return render(paths: paths, denyRawDisks: hasVault)
+    }
+
+    /// Every path a single protected folder contributes to a profile, in both literal and
+    /// symlink-resolved form.
+    static func denyPaths(folder: String, vault: VaultConfig?) -> (paths: [String], hasVault: Bool) {
+        var paths = [folder]
+        let real = Paths.realpath(folder)
+        if real != folder { paths.append(real) }
+        guard let vault = vault else { return (paths, false) }
+        paths.append(vault.imagePath)
+        let realImage = Paths.realpath(vault.imagePath)
+        if realImage != vault.imagePath { paths.append(realImage) }
+        return (paths, true)
+    }
+
+    static func render(paths: [String], denyRawDisks: Bool) -> String {
         var lines = ["(version 1)", "(allow default)"]
         for path in paths {
             lines.append("(deny file-read* file-write* (subpath \"\(escape(path))\"))")
         }
-        if hasVault { lines.append("(deny file-read* file-write* (regex #\"^/dev/r?disk[0-9]\"))") }
+        if denyRawDisks { lines.append("(deny file-read* file-write* (regex #\"^/dev/r?disk[0-9]\"))") }
         return lines.joined(separator: "\n") + "\n"
     }
 

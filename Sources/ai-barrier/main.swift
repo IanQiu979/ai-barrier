@@ -441,10 +441,10 @@ func cmdUnlock(_ o: Options) {
     let item = selectedFolder(cfg, o)
     if item.isVault { fail("\(item.folder) is a vault; it is never chmod-locked. `ai-barrier vault open --folder \(item.folder)` mounts it.") }
     let layout = systemLayout
-    if !Paths.isRoot, FolderLock.state() == nil, Paths.exists(layout.lockStatePath) {
+    if !Paths.isRoot, FolderLock.state(for: item.folder) == nil, Paths.exists(layout.lockStatePath) {
         fail("\(item.folder) is locked by the root daemon (state in \(layout.lockStatePath)); it unlocks when the tool exits, or: sudo \(layout.binaryPath) unlock --folder \(item.folder) --config \(layout.configPath)")
     }
-    if Paths.isRoot, FolderLock.state() == nil, Paths.exists(layout.lockStatePath) { setenv("AI_BARRIER_HOME", layout.stateDir, 1) }
+    if Paths.isRoot, FolderLock.state(for: item.folder) == nil, Paths.exists(layout.lockStatePath) { setenv("AI_BARRIER_HOME", layout.stateDir, 1) }
     do {
         if try FolderLock.unlock(item.folder) { print("unlocked \(item.folder)") } else { print("not locked") }
     } catch { fail("\(error)") }
@@ -1201,7 +1201,7 @@ func usage(exitCode: Int32 = 2) -> Never {
                                        selector required with multiple folders
       user create|remove|sudoers|sync|status
                                        (sudo, except status) a separate standard macOS user for CLI agents: the
-                                       every folder is 700 and yours, so it is denied by construction; shims run tools as it
+                                       folder is 700 and yours, so it is denied by construction; shims run tools as it
       grant <dir> … | revoke <dir> … | revoke --all
                                        ACL entries giving the agent user exactly the project directories it works in
 

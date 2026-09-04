@@ -160,6 +160,45 @@ final class SandboxProfileTests: XCTestCase {
         XCTAssertEqual(ok, 0); XCTAssertEqual(out2, "fine\n")
     }
 
+    /// Every configured folder must actually be denied by the kernel, not merely mentioned in the
+    /// profile text: each folder gets its own probe file, and a sibling outside the config proves
+    /// the profile is not simply denying everything.
+    func testKernelDeniesEveryConfiguredFolder() throws {
+        let root = NSTemporaryDirectory() + "aib-multi-\(getpid())"
+        try? FileManager.default.removeItem(atPath: root)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        var probes: [String] = []
+        for name in ["one", "two", "three"] {
+            let dir = root + "/" + name
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let probe = dir + "/probe.txt"
+            try "secret-\(name)".write(toFile: probe, atomically: true, encoding: .utf8)
+            probes.append(probe)
+        }
+        let open = root + "/open"
+        try FileManager.default.createDirectory(atPath: open, withIntermediateDirectories: true)
+        let openProbe = open + "/probe.txt"
+        try "public".write(toFile: openProbe, atomically: true, encoding: .utf8)
+
+        let cfg = Config(
+            folders: [
+                ProtectedFolder(path: root + "/one"),
+                ProtectedFolder(path: root + "/two"),
+                ProtectedFolder(path: root + "/three"),
+            ],
+            tools: []
+        )
+        let profile = Sandbox.profile(for: cfg)
+        for probe in probes {
+            let (status, out) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/cat", probe])
+            XCTAssertNotEqual(status, 0, "the kernel let a sandboxed process read \(probe)\n\(out)")
+            XCTAssertTrue(out.contains("not permitted"), "\(probe): \(out)")
+        }
+        let (ok, out) = try Sandbox.runCaptured(profile: profile, argv: ["/bin/cat", openProbe])
+        XCTAssertEqual(ok, 0, out)
+        XCTAssertEqual(out, "public")
+    }
+
     func testSandboxOracleOnSelf() {
         // The test runner is not sandboxed and may read its own binary.
         XCTAssertFalse(Sandbox.isSandboxed(pid: getpid()))
