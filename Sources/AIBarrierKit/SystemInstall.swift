@@ -152,8 +152,12 @@ public enum SystemInstall {
 
     public struct Report {
         public var lines: [String] = []
+        /// Things the caller must act on. Recorded instead of thrown when they surface in the
+        /// middle of a teardown that must run to completion.
+        public var problems: [String] = []
         public init() {}
         public mutating func note(_ s: String) { lines.append(s) }
+        public mutating func problem(_ s: String) { problems.append(s); lines.append(s) }
     }
 
     /// Create `p` (and parents) with the given owner/mode. A directory that already exists is left
@@ -284,9 +288,14 @@ public enum SystemInstall {
         }
         if Paths.exists(layout.lockStatePath) {
             setenv("AI_BARRIER_HOME", layout.stateDir, 1)
-            let locked = FolderLock.states()
-            _ = try FolderLock.unlockAll()
-            for state in locked { r.note("unlocked \(state.folder) (owner and mode restored)") }
+            let unlocked = try FolderLock.unlockAllReporting()
+            for state in unlocked.restored { r.note("unlocked \(state.folder) (owner and mode restored)") }
+            // A folder that cannot be restored (unmounted volume, deleted directory) must not
+            // leave the daemon stopped and its files in place: finish the teardown, then say
+            // exactly how to undo that one lock by hand, because the state file is about to go.
+            for failure in unlocked.failures {
+                r.problem("FAILED   could not restore \(failure.message) — undo it by hand: \(failure.recovery)")
+            }
         }
         if let a = account {
             if notifyStatus(layout: layout, uid: a.uid).loaded { _ = Installers.launchctl(["bootout", "gui/\(a.uid)/\(layout.notifyLabel)"]) }

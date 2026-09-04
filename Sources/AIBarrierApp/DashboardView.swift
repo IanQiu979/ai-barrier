@@ -104,7 +104,7 @@ struct DashboardView: View {
                 } label: {
                     Label("Protect a folder", systemImage: "plus")
                 }
-                .menuStyle(.borderlessButton).padding(.top, 12).disabled(!model.configEditable)
+                .menuStyle(.borderlessButton).padding(.top, 12).disabled(!model.configEditable || model.busy)
             }
         }
         .frame(maxWidth: .infinity)

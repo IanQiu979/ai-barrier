@@ -77,7 +77,10 @@ final class AppModel: ObservableObject {
     /// Run blocking work (hdiutil, the Secure Enclave prompt, launchctl) off the main actor and
     /// report its outcome — a recovery key, or the error — back on it.
     private func perform(_ message: String, _ work: @escaping () throws -> String?) {
-        guard !busy else { return }
+        guard !busy else {
+            errorMessage = "\(busyMessage ?? "Another action") is still running; wait for it to finish and try again."
+            return
+        }
         busy = true
         busyMessage = message
         errorMessage = nil

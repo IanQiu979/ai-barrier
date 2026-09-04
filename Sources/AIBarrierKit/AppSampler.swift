@@ -46,6 +46,10 @@ public final class AppSampler: @unchecked Sendable {
             return try? Config.decode(data)
         }
         public var processes: (Int?) -> [ProcessRecord] = ProcessScanner.snapshot
+        /// The uid whose processes the window shows. `nil` would mean every account on the Mac,
+        /// which the dashboard must never scan: `Sandbox.mayRead` knows nothing about the POSIX
+        /// bits that already deny another human's tools.
+        public var currentUid: () -> Int = { Int(getuid()) }
         public var agentUid: (String) -> Int? = { AgentUser.lookup($0).map { Int($0.uid) } }
         public var mayRead: (pid_t, String) -> Bool = Sandbox.mayRead
         public var isLocked: (String) -> Bool = FolderLock.isLocked
@@ -121,11 +125,17 @@ public final class AppSampler: @unchecked Sendable {
                              autostartEnabled: autostart, logPath: logPath)
         }
 
-        var processes = probes.processes(nil)
+        let mine = probes.currentUid()
+        var processes = probes.processes(mine)
         var agentUid: Int?
         if let name = loaded.agentUser?.name, let uid = probes.agentUid(name) {
             agentUid = uid
-            processes.append(contentsOf: probes.processes(uid))
+            if uid != mine {
+                var seen = Set(processes.map(\.pid))
+                for record in probes.processes(uid) where seen.insert(record.pid).inserted {
+                    processes.append(record)
+                }
+            }
         }
         let rootLocks = rootInstalled ? probes.recordedLocks(layout.lockStatePath) : []
         var snapshot = DashboardSnapshot.make(config: loaded, processes: processes,

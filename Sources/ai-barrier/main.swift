@@ -406,6 +406,7 @@ func cmdUninstall(_ o: Options) {
         let r = try SystemInstall.uninstall(layout: layout, account: account)
         r.lines.forEach { print("  " + $0) }
         if account == nil { print("  (no login user known; pass --user <login> to also remove the notify agent)") }
+        if !r.problems.isEmpty { fail("\(r.problems.count) folder\(r.problems.count == 1 ? "" : "s") could not be restored; see above") }
     } catch { fail("\(error)") }
 }
 

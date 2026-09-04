@@ -96,12 +96,41 @@ public enum FolderLock {
     /// uninstall cannot silently leave one folder owned by root or mode 000.
     @discardableResult
     public static func unlockAll() throws -> Int {
+        let result = try unlockAllReporting()
+        if let first = result.failures.first { throw BarrierError.message(first.message) }
+        return result.restored.count
+    }
+
+    public struct UnlockFailure {
+        public let state: LockState
+        public let message: String
+        /// What a human has to run to undo the lock by hand once the state file is gone.
+        public var recovery: String {
+            let mode = String(format: "%03o", state.originalMode)
+            guard let uid = state.originalUid, let gid = state.originalGid else { return "chmod \(mode) \(state.folder)" }
+            return "sudo chown \(uid):\(gid) \(state.folder) && sudo chmod \(mode) \(state.folder)"
+        }
+    }
+
+    public struct UnlockAllResult {
+        public var restored: [LockState] = []
+        public var failures: [UnlockFailure] = []
+    }
+
+    /// Restore as many recorded folders as possible. One folder that cannot be restored (an
+    /// unmounted volume, a deleted directory) must never stop the others from coming back or
+    /// abort a teardown half way; the caller decides how loud each failure is.
+    public static func unlockAllReporting() throws -> UnlockAllResult {
         try StateLock.withFileLock(mutationLockPath) {
-            var count = 0
+            var result = UnlockAllResult()
             for state in states() {
-                if try unlockRecorded(state.folder) { count += 1 }
+                do {
+                    if try unlockRecorded(state.folder) { result.restored.append(state) }
+                } catch {
+                    result.failures.append(UnlockFailure(state: state, message: "\(state.folder): \(error)"))
+                }
             }
-            return count
+            return result
         }
     }
 

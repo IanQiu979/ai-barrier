@@ -160,7 +160,8 @@ final class AppSamplerTests: XCTestCase {
                                                    vault: VaultConfig(image: "/tmp/vault.sparsebundle"))],
                          tools: [tool])
         var p = probes(loadConfig: { cfg })
-        p.processes = { uid in uid == nil ? [ProcessRecord(pid: 9, ppid: 1, uid: 501, name: "Editor", path: "/x/Editor")] : [] }
+        p.currentUid = { 501 }
+        p.processes = { uid in uid == 501 ? [ProcessRecord(pid: 9, ppid: 1, uid: 501, name: "Editor", path: "/x/Editor")] : [] }
         p.mayRead = { _, folder in folder == "/tmp/one" }
         p.isMounted = { $0 == "/tmp/vault" }
         let sample = AppSampler(probes: p).sample()
@@ -177,5 +178,107 @@ final class AppSamplerTests: XCTestCase {
         XCTAssertNil(broken.config)
         XCTAssertTrue(broken.configLoadError?.contains("bad json") ?? false, broken.configLoadError ?? "none")
         XCTAssertEqual(broken.snapshot.accent, .alert)
+    }
+}
+
+final class DashboardScopeTests: XCTestCase {
+    private func baseProbes(_ cfg: Config) -> AppSampler.Probes {
+        var p = AppSampler.Probes(loadConfig: { cfg }, configPath: { "/tmp/nope/config.json" })
+        p.layout = { SystemLayout() }
+        p.rootInstalled = { _ in false }
+        p.userWatcherRunning = { true }
+        p.userWatcherInstalled = { true }
+        p.mayRead = { _, _ in true }
+        p.isLocked = { _ in false }
+        p.isMounted = { _ in false }
+        p.events = { _ in [] }
+        p.appExists = { _ in false }
+        p.now = { Date(timeIntervalSince1970: 0) }
+        return p
+    }
+
+    private let tool = ToolSpec(id: "claude-code", name: "Claude Code", mode: .block, executables: ["claude"])
+
+    /// Regression: the window is the captain's view of their own machine. Scanning every uid made
+    /// another account's unsandboxed tool show up as `Allowed`, because `Sandbox.mayRead` knows
+    /// nothing about the POSIX bits that already deny it.
+    func testOnlyTheCurrentUsersProcessesAreScanned() {
+        let cfg = Config(folders: [ProtectedFolder(path: "/tmp/one")], tools: [tool])
+        var p = baseProbes(cfg)
+        var requested: [Int?] = []
+        p.currentUid = { 501 }
+        p.processes = { uid in
+            requested.append(uid)
+            let all = [ProcessRecord(pid: 11, ppid: 1, uid: 501, name: "claude", path: "/x/claude"),
+                       ProcessRecord(pid: 22, ppid: 1, uid: 502, name: "claude", path: "/x/claude")]
+            return uid == nil ? all : all.filter { $0.uid == uid }
+        }
+        let sample = AppSampler(probes: p).sample()
+        XCTAssertEqual(requested, [501], "a nil uid would walk every pid on the Mac")
+        XCTAssertEqual(sample.snapshot.activity.first?.processes.map(\.pid), [11],
+                       "another account's tool is not the captain's business")
+    }
+
+    func testAgentUserProcessesAreAddedOnceAndOnlyWhenConfigured() {
+        let agentCfg = Config(folders: [ProtectedFolder(path: "/tmp/one")], tools: [tool],
+                              agentUser: AgentUserConfig(name: "ai"))
+        var p = baseProbes(agentCfg)
+        var requested: [Int?] = []
+        let mine = ProcessRecord(pid: 11, ppid: 1, uid: 501, name: "claude", path: "/x/claude")
+        let agent = ProcessRecord(pid: 4242, ppid: 1, uid: 599, name: "claude", path: "/x/claude")
+        p.currentUid = { 501 }
+        p.agentUid = { $0 == "ai" ? 599 : nil }
+        p.processes = { uid in
+            requested.append(uid)
+            return uid == 599 ? [agent] : [mine]
+        }
+        let sample = AppSampler(probes: p).sample()
+        XCTAssertEqual(requested, [501, 599])
+        XCTAssertEqual(sample.snapshot.activity.first?.processes.map(\.pid), [11, 4242])
+        XCTAssertEqual(sample.snapshot.activity.first?.verdict, .allowed, "the captain's own copy can still read")
+
+        // An agent user that resolves to the captain's own uid must not double every row.
+        var same = baseProbes(agentCfg)
+        same.currentUid = { 501 }
+        same.agentUid = { _ in 501 }
+        same.processes = { _ in [mine] }
+        same.mayRead = { _, _ in false }
+        let collapsed = AppSampler(probes: same).sample()
+        XCTAssertEqual(collapsed.snapshot.activity.first?.processes.map(\.pid), [11])
+        XCTAssertEqual(collapsed.snapshot.activity.first?.verdict, .denied)
+    }
+}
+
+final class UnlockAllPartialFailureTests: XCTestCase {
+    /// Regression: `unlockAll` threw on the first folder it could not restore, so a folder whose
+    /// volume had gone away stopped every other folder from coming back — and, in `uninstall`,
+    /// stopped the rest of the teardown.
+    func testOneUnrestorableFolderDoesNotStopTheOthers() throws {
+        let home = NSTemporaryDirectory() + "aib-unlockall-\(getpid())-\(UUID().uuidString)"
+        setenv("AI_BARRIER_HOME", home, 1)
+        defer {
+            unsetenv("AI_BARRIER_HOME")
+            for path in [home + "/gone", home + "/kept"] { chmod(path, 0o700) }
+            try? FileManager.default.removeItem(atPath: home)
+        }
+        try FileManager.default.createDirectory(atPath: Paths.stateDir, withIntermediateDirectories: true)
+        let gone = home + "/gone", kept = home + "/kept"
+        for path in [gone, kept] {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+            chmod(path, 0o700)
+        }
+        try FolderLock.lock(gone, takeOwnership: false)
+        try FolderLock.lock(kept, takeOwnership: false)
+        // The volume the first folder lived on went away while it was locked.
+        chmod(gone, 0o700)
+        try FileManager.default.removeItem(atPath: gone)
+
+        let result = try FolderLock.unlockAllReporting()
+        XCTAssertEqual(result.restored.map(\.folder), [kept], "the reachable folder must still come back")
+        XCTAssertEqual(Paths.mode(of: kept), 0o700)
+        XCTAssertEqual(result.failures.map(\.state.folder), [gone])
+        XCTAssertTrue(result.failures[0].recovery.contains("chmod 700 \(gone)"), result.failures[0].recovery)
+        XCTAssertEqual(FolderLock.states().map(\.folder), [gone], "the unrestorable record is kept, not silently dropped")
+        XCTAssertThrowsError(try FolderLock.unlockAll(), "the throwing helper still reports the failure")
     }
 }
