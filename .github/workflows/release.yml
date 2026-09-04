@@ -9,6 +9,11 @@ on:
       version:
         description: "Release version (for a dry run, omit the leading v)"
         required: true
+      publish:
+        description: "Publish a GitHub Release from this run (leave false to only build artifacts)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -81,12 +86,18 @@ jobs:
             dist/
             homebrew/
           if-no-files-found: error
+      # Tag pushes only ever build and upload artifacts. Publishing is a separate, deliberate
+      # act: re-run this workflow manually against the tag with publish=true.
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh release create "${GITHUB_REF_NAME}"
-          dist/*.tar.gz dist/checksums.txt
-          homebrew/Formula/ai-barrier.rb homebrew/Casks/ai-barrier.rb
-          --verify-tag --generate-notes
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            echo "publish=true requires running this workflow against a tag ref; got ${GITHUB_REF_TYPE} ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/*.tar.gz dist/checksums.txt \
+            homebrew/Formula/ai-barrier.rb homebrew/Casks/ai-barrier.rb \
+            --verify-tag --generate-notes

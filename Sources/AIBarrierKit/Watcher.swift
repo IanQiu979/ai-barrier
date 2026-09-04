@@ -32,6 +32,8 @@ public final class Watcher {
         didSet { if let s = accessSource { ignoredPids.formUnion(s.ownPids) } }
     }
     public var now: () -> Date = Date.init
+    /// Open-handle evidence source; replaceable so tests can count fd enumerations.
+    public var openPaths: (pid_t) -> (cwd: String, open: [String]) = { ProcessScanner.openPaths(pid: $0) }
 
     // Vault mode; overridable so tests can simulate a mounted vault without hdiutil.
     public var vaultIsMounted: (String) -> Bool = Vault.isMounted
@@ -49,6 +51,7 @@ public final class Watcher {
     private var containedTools: Set<String> = []
     private var alertingTools: Set<String> = []
     private var reportedAccess: Set<String> = []
+    private var openPathsCache: [pid_t: (cwd: String, open: [String])] = [:]
     private var lockedByUs: Set<String> = []
     public private(set) var ticks = 0
 
@@ -94,6 +97,7 @@ public final class Watcher {
     @discardableResult
     public func tick() -> TickResult {
         ticks += 1
+        openPathsCache.removeAll(keepingCapacity: true)
         var r = TickResult()
         let procs = snapshot(allUsers ? nil : Int(getuid()))
         r.hits = ToolMatcher.hits(in: procs, tools: config.tools, ignoring: ignoredPids)
@@ -294,11 +298,20 @@ public final class Watcher {
         if fdPaths.count > 4096 { fdPaths.removeAll() }
     }
 
+    /// One file-descriptor enumeration per process per tick: with several protected folders the
+    /// same hit is classified once per folder, and `openPaths` walks every fd the process holds.
+    private func openPathsThisTick(_ pid: pid_t) -> (cwd: String, open: [String]) {
+        if let cached = openPathsCache[pid] { return cached }
+        let paths = openPaths(pid)
+        openPathsCache[pid] = paths
+        return paths
+    }
+
     private func checkAccess(_ h: ToolMatcher.Hit, folder: String) {
         // The kernel reports symlink-resolved paths (/private/tmp/...), so compare against both forms.
         let roots = Set([folder, Paths.realpath(folder)])
         let inside = { (p: String) in roots.contains { Paths.isInside(p, folder: $0) } }
-        let (cwd, open) = ProcessScanner.openPaths(pid: h.process.pid)
+        let (cwd, open) = openPathsThisTick(h.process.pid)
         var evidence: [String] = []
         if inside(cwd) { evidence.append("cwd=\(cwd)") }
         for p in open where inside(p) { evidence.append("open=\(p)") }

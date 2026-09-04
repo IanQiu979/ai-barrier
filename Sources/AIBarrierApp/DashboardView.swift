@@ -37,6 +37,12 @@ struct DashboardView: View {
                 Text("Kernel-backed protection for local AI tools").foregroundStyle(VaultTheme.secondary)
             }
             Spacer()
+            if let working = model.busyMessage {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(working).font(.callout).foregroundStyle(VaultTheme.secondary)
+                }
+            }
             StatePill(text: overallState, color: VaultTheme.color(for: model.snapshot.accent))
         }
     }
@@ -60,7 +66,7 @@ struct DashboardView: View {
                         Picker("Mode for \(tool.name)", selection: Binding(get: { tool.mode }, set: { model.setToolMode(id: tool.id, mode: $0) })) {
                             ForEach(ToolMode.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
                         }
-                        .labelsHidden().pickerStyle(.menu).frame(width: 92).disabled(!model.configEditable)
+                        .labelsHidden().pickerStyle(.menu).frame(width: 92).disabled(!model.configEditable || model.busy)
                     }
                     .padding(.vertical, 7)
                     if tool.id != model.config?.tools.last?.id { Divider().overlay(VaultTheme.border) }
@@ -86,6 +92,7 @@ struct DashboardView: View {
                         if row.folder.isVault {
                             Button(row.state == .open ? "Close" : "Open") { model.toggleVault(row.folder) }
                                 .buttonStyle(.bordered).tint(row.state == .open ? VaultTheme.amber : VaultTheme.teal)
+                                .disabled(model.busy)
                         }
                     }
                     .padding(.vertical, 8)
@@ -130,6 +137,7 @@ struct DashboardView: View {
                             Label(tool.name, systemImage: "lock.open.fill").frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.bordered).tint(VaultTheme.teal)
+                        .disabled(model.busy)
                     }
                 }
             }

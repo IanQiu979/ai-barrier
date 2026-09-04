@@ -13,6 +13,7 @@ struct SettingsView: View {
                 }
                 VaultCard(title: "Startup") {
                     Toggle("Start the watcher when I log in", isOn: Binding(get: { model.autostartEnabled }, set: model.setAutostart))
+                        .disabled(model.busy)
                         .disabled(model.rootInstalled)
                     Text(startupDetail)
                         .font(.caption).foregroundStyle(VaultTheme.secondary)
@@ -41,7 +42,7 @@ struct SettingsView: View {
                                 Picker("Mode for \(tool.name)", selection: Binding(get: { tool.mode }, set: { model.setToolMode(id: tool.id, mode: $0) })) {
                                     ForEach(ToolMode.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
                                 }
-                                .labelsHidden().pickerStyle(.segmented).frame(width: 220).disabled(!model.configEditable)
+                                .labelsHidden().pickerStyle(.segmented).frame(width: 220).disabled(!model.configEditable || model.busy)
                             }
                             .padding(.vertical, 9)
                             if tool.id != model.config?.tools.last?.id { Divider().overlay(VaultTheme.border) }

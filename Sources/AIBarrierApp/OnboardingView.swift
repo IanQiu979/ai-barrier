@@ -83,6 +83,7 @@ struct OnboardingView: View {
             HStack {
                 Spacer()
                 Button("Start protecting") { model.finishOnboarding() }
+                    .disabled(model.busy)
                     .buttonStyle(.borderedProminent).controlSize(.large).tint(VaultTheme.teal)
             }
         }

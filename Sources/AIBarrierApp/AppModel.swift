@@ -17,62 +17,82 @@ final class AppModel: ObservableObject {
     @Published private(set) var userWatcherRunning = false
     @Published private(set) var rootConfigOutOfDate = false
     @Published private(set) var configLoadError: String?
+    /// A privileged or long-running action (vault creation, Touch ID, launchctl) is in flight.
+    @Published private(set) var busy = false
+    @Published private(set) var busyMessage: String?
 
     enum Pane { case dashboard, settings }
 
     let controller: BarrierController
     let userWatcher: UserWatcherController
+    private let sampler: AppSampler
     private var timer: AnyCancellable?
+    private var sampling = false
+    private var currentLogPath: String = Paths.eventLogPath
 
     init(controller: BarrierController = BarrierController(), userWatcher: UserWatcherController = UserWatcherController()) {
         self.controller = controller
         self.userWatcher = userWatcher
-        refresh()
+        var probes = AppSampler.Probes(loadConfig: { try controller.loadConfig() },
+                                       configPath: { controller.configPath })
+        probes.userWatcherRunning = { userWatcher.isRunning }
+        probes.userWatcherInstalled = { userWatcher.isInstalled }
+        self.sampler = AppSampler(probes: probes)
+        // One synchronous sample so the first frame shows real state instead of an empty window.
+        apply(sampler.sample())
         timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect().sink { [weak self] _ in self?.refresh() }
     }
 
     var needsOnboarding: Bool { config == nil && configLoadError == nil }
-    var logPath: String { rootInstalled ? SystemLayout.current.eventLogPath : Paths.eventLogPath }
+    var logPath: String { currentLogPath }
     var configEditable: Bool { !rootInstalled }
 
+    /// Sample on a background executor: `launchctl print` and a full process-table walk must never
+    /// run on the main actor, which draws the window and the menu-bar icon.
     func refresh() {
-        let layout = SystemLayout.current
-        rootInstalled = layout.isInstalled
-        rootRunning = rootInstalled && SystemInstall.daemonStatus(layout: layout).pid != nil
-        userWatcherRunning = !rootInstalled && userWatcher.isRunning
-        do {
-            let loaded = try controller.loadConfig()
-            config = loaded
-            configLoadError = nil
-            var processes = ProcessScanner.snapshot()
-            var agentUid: Int?
-            if let name = loaded.agentUser?.name, let agent = AgentUser.lookup(name) {
-                agentUid = Int(agent.uid)
-                processes.append(contentsOf: ProcessScanner.snapshot(uid: Int(agent.uid)))
+        Task { await refreshNow() }
+    }
+
+    func refreshNow() async {
+        guard !sampling else { return }
+        sampling = true
+        defer { sampling = false }
+        let sampler = self.sampler
+        let sample = await Task.detached(priority: .utility) { sampler.sample() }.value
+        apply(sample)
+    }
+
+    private func apply(_ sample: AppSample) {
+        config = sample.config
+        configLoadError = sample.configLoadError
+        snapshot = sample.snapshot
+        rootInstalled = sample.rootInstalled
+        rootRunning = sample.rootRunning
+        userWatcherRunning = sample.userWatcherRunning
+        rootConfigOutOfDate = sample.rootConfigOutOfDate
+        autostartEnabled = sample.autostartEnabled
+        currentLogPath = sample.logPath
+    }
+
+    /// Run blocking work (hdiutil, the Secure Enclave prompt, launchctl) off the main actor and
+    /// report its outcome — a recovery key, or the error — back on it.
+    private func perform(_ message: String, _ work: @escaping () throws -> String?) {
+        guard !busy else { return }
+        busy = true
+        busyMessage = message
+        errorMessage = nil
+        Task { [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) { Result { try work() } }.value
+            guard let self else { return }
+            switch outcome {
+            case .success(let key): if let key { self.recoveryKey = key }
+            case .failure(let error): self.errorMessage = "\(error)"
             }
-            let rootLocks = rootInstalled ? Set(FolderLock.states(path: layout.lockStatePath).map(\.folder)) : []
-            snapshot = DashboardSnapshot.make(config: loaded, processes: processes,
-                                              isLocked: { rootInstalled ? rootLocks.contains($0) : FolderLock.isLocked($0) },
-                                              events: EventLog.tail(path: logPath, limit: 12), agentUid: agentUid)
-            if (rootInstalled && !rootRunning) || (!rootInstalled && !userWatcherRunning) { snapshot.accent = .alert }
-            if rootInstalled {
-                if let data = FileManager.default.contents(atPath: layout.configPath),
-                   let system = try? Config.decode(data) {
-                    rootConfigOutOfDate = loaded.resolvingHome(Paths.home) != system
-                } else {
-                    rootConfigOutOfDate = true
-                }
-                if rootConfigOutOfDate { snapshot.accent = .alert }
-            } else {
-                rootConfigOutOfDate = false
-            }
-        } catch {
-            config = nil
-            configLoadError = Paths.exists(controller.configPath) ? "The existing config at \(controller.configPath) could not be loaded: \(error)" : nil
-            rootConfigOutOfDate = false
-            if configLoadError != nil { snapshot = DashboardSnapshot(folders: [], activity: [], launchTools: [], events: [], accent: .alert) }
+            self.sampler.invalidateLaunchdState()
+            self.busy = false
+            self.busyMessage = nil
+            await self.refreshNow()
         }
-        autostartEnabled = rootInstalled ? rootRunning : userWatcher.isInstalled
     }
 
     func chooseOnboardingFolder(_ path: String, mode: FolderMode) {
@@ -91,24 +111,33 @@ final class AppModel: ObservableObject {
             try requireEditableConfig()
             try onboarding.finish()
             guard let pending = onboarding.config, let folder = pending.folders.first else { return }
-            if folder.isVault {
-                recoveryKey = try controller.createVault(path: folder.folder, image: folder.vault?.imagePath,
-                                                         presence: folder.vault?.presence ?? .biometry)
-                for tool in pending.tools where tool.mode != .block { try controller.setToolMode(id: tool.id, mode: tool.mode) }
-            } else {
-                try pending.save(path: controller.configPath)
+            let controller = self.controller, userWatcher = self.userWatcher
+            let cli = bundledCLIPath()
+            perform(folder.isVault ? "Creating the vault…" : "Protecting the folder…") {
+                var key: String?
+                if folder.isVault {
+                    key = try controller.createVault(path: folder.folder, image: folder.vault?.imagePath,
+                                                     presence: folder.vault?.presence ?? .biometry)
+                    for tool in pending.tools where tool.mode != .block { try controller.setToolMode(id: tool.id, mode: tool.mode) }
+                } else {
+                    try pending.save(path: controller.configPath)
+                }
+                try userWatcher.enable(configPath: controller.configPath, barrier: cli)
+                return key
             }
-            try userWatcher.enable(configPath: controller.configPath, barrier: bundledCLIPath())
-            refresh()
         } catch { errorMessage = "\(error)" }
     }
 
     func setToolMode(id: String, mode: ToolMode) {
         do {
             try requireEditableConfig()
-            try controller.setToolMode(id: id, mode: mode)
-            try userWatcher.reloadIfInstalled(configPath: controller.configPath, barrier: bundledCLIPath())
-            refresh()
+            let controller = self.controller, userWatcher = self.userWatcher
+            let cli = bundledCLIPath()
+            perform("Updating the watcher…") {
+                try controller.setToolMode(id: id, mode: mode)
+                try userWatcher.reloadIfInstalled(configPath: controller.configPath, barrier: cli)
+                return nil
+            }
         }
         catch { errorMessage = "\(error)" }
     }
@@ -116,39 +145,53 @@ final class AppModel: ObservableObject {
     func addFolder(_ path: String, as mode: FolderMode) {
         do {
             try requireEditableConfig()
-            if mode == .closedUntilHuman {
-                recoveryKey = try controller.createVault(path: path)
-            } else {
-                try controller.addFolder(path: path, mode: mode)
+            let controller = self.controller, userWatcher = self.userWatcher
+            let cli = bundledCLIPath()
+            perform(mode == .closedUntilHuman ? "Creating the vault…" : "Protecting the folder…") {
+                var key: String?
+                if mode == .closedUntilHuman {
+                    key = try controller.createVault(path: path)
+                } else {
+                    try controller.addFolder(path: path, mode: mode)
+                }
+                try userWatcher.reloadIfInstalled(configPath: controller.configPath, barrier: cli)
+                return key
             }
-            try userWatcher.reloadIfInstalled(configPath: controller.configPath, barrier: bundledCLIPath())
-            refresh()
         } catch { errorMessage = "\(error)" }
     }
 
     func toggleVault(_ folder: ProtectedFolder) {
-        do {
-            if Vault.isMounted(folder.folder) { try controller.closeVault(folder: folder.folder) }
-            else { _ = try controller.openVault(folder: folder.folder) }
-            refresh()
-        } catch { errorMessage = "\(error)" }
+        let controller = self.controller
+        let path = folder.folder
+        let closing = Vault.isMounted(path)
+        perform(closing ? "Closing the vault…" : "Waiting for Touch ID…") {
+            if closing { try controller.closeVault(folder: path) }
+            else { _ = try controller.openVault(folder: path) }
+            return nil
+        }
     }
 
     func launch(_ tool: ToolSpec) {
-        do { _ = try controller.launch(toolID: tool.id); refresh() }
-        catch { errorMessage = "\(error)" }
+        let controller = self.controller
+        let id = tool.id
+        perform("Starting \(tool.name) inside the barrier…") {
+            _ = try controller.launch(toolID: id)
+            return nil
+        }
     }
 
     func setAutostart(_ enabled: Bool) {
         do {
             guard !rootInstalled else { throw BarrierError.message("Startup is managed by the hardened root daemon. Reinstall it from Terminal to change its configuration.") }
-            if enabled {
-                guard config != nil else { throw BarrierError.message("protect a folder before enabling autostart") }
-                try userWatcher.enable(configPath: controller.configPath, barrier: bundledCLIPath())
-            } else {
-                try userWatcher.disable()
+            if enabled, config == nil { throw BarrierError.message("protect a folder before enabling autostart") }
+            let userWatcher = self.userWatcher
+            let configPath = controller.configPath
+            let cli = bundledCLIPath()
+            perform(enabled ? "Enabling autostart…" : "Disabling autostart…") {
+                if enabled { try userWatcher.enable(configPath: configPath, barrier: cli) }
+                else { try userWatcher.disable() }
+                return nil
             }
-            refresh()
         } catch { errorMessage = "\(error)"; refresh() }
     }
 

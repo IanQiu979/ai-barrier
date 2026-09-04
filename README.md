@@ -53,9 +53,18 @@ Anyway**. The shell installer defaults to `~/.local/bin` and does not require `s
 
 Maintainers use `scripts/package-release.sh --version <version>` to create architecture-specific
 CLI/app archives plus the source archive and checksums. `scripts/render-homebrew.sh` turns those
-artifacts into a pinned formula and cask. The tag workflow builds arm64 and x86_64, runs tests,
-and prepares a GitHub Release; a manually dispatched workflow only produces downloadable CI
-artifacts and does not publish a release.
+artifacts into a pinned formula and cask. The `Prepare release` workflow never publishes on its
+own: every run — tag push or manual dispatch — only builds arm64 and x86_64, runs the tests, and
+uploads the archives, checksums and rendered tap files as CI artifacts.
+
+Publishing is a separate, deliberate act:
+
+1. Push the `v<version>` tag; the workflow builds and uploads the artifacts.
+2. Download the `release-ready` artifact and inspect the archives, `checksums.txt`, formula and
+   cask.
+3. Re-run the workflow manually (**Run workflow**) with the tag selected as the ref and
+   `publish` set to `true`. Only that run calls `gh release create`, and it refuses to publish
+   from anything other than a tag ref.
 
 ## Quick start
 

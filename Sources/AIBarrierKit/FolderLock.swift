@@ -53,27 +53,34 @@ public enum FolderLock {
     @discardableResult
     public static func lock(_ folder: String, takeOwnership: Bool = Paths.isRoot) throws -> LockState {
         guard Paths.isDirectory(folder) else { throw BarrierError.message("not a directory: \(folder)") }
-        let st: LockState
-        var all = states()
-        if let existing = all.first(where: { $0.folder == folder }) {
-            st = existing
-        } else {
-            guard let mode = Paths.mode(of: folder) else { throw BarrierError.message("cannot stat \(folder)") }
-            let owner = takeOwnership ? Paths.owner(of: folder) : nil
-            st = LockState(folder: folder, originalMode: UInt16(mode), lockedAt: ISO8601DateFormatter().string(from: Date()),
-                           originalUid: owner?.uid, originalGid: owner?.gid)
-            all.append(st)
-            try save(all)
+        return try StateLock.withFileLock(mutationLockPath) {
+            let st: LockState
+            var all = states()
+            if let existing = all.first(where: { $0.folder == folder }) {
+                st = existing
+            } else {
+                guard let mode = Paths.mode(of: folder) else { throw BarrierError.message("cannot stat \(folder)") }
+                let owner = takeOwnership ? Paths.owner(of: folder) : nil
+                st = LockState(folder: folder, originalMode: UInt16(mode), lockedAt: ISO8601DateFormatter().string(from: Date()),
+                               originalUid: owner?.uid, originalGid: owner?.gid)
+                all.append(st)
+                try save(all)
+            }
+            if st.originalUid != nil, chown(folder, 0, 0) != 0 {
+                throw BarrierError.message("chown root failed: \(String(cString: strerror(errno)))")
+            }
+            guard chmod(folder, lockedMode) == 0 else { throw BarrierError.message("chmod failed: \(String(cString: strerror(errno)))") }
+            return st
         }
-        if st.originalUid != nil, chown(folder, 0, 0) != 0 {
-            throw BarrierError.message("chown root failed: \(String(cString: strerror(errno)))")
-        }
-        guard chmod(folder, lockedMode) == 0 else { throw BarrierError.message("chmod failed: \(String(cString: strerror(errno)))") }
-        return st
     }
 
     /// Restore the recorded mode (and owner) and forget the lock. Safe to call when not locked.
     public static func unlock(_ folder: String? = nil) throws -> Bool {
+        try StateLock.withFileLock(mutationLockPath) { try unlockRecorded(folder) }
+    }
+
+    /// The read-modify-write itself; callers hold the state lock.
+    private static func unlockRecorded(_ folder: String?) throws -> Bool {
         var all = states()
         guard let st = folder.flatMap({ requested in all.first { $0.folder == requested } }) ?? (folder == nil ? all.first : nil) else { return false }
         if let u = st.originalUid, let g = st.originalGid, chown(st.folder, uid_t(u), gid_t(g)) != 0 {
@@ -89,12 +96,13 @@ public enum FolderLock {
     /// uninstall cannot silently leave one folder owned by root or mode 000.
     @discardableResult
     public static func unlockAll() throws -> Int {
-        let recorded = states()
-        var count = 0
-        for state in recorded {
-            if try unlock(state.folder) { count += 1 }
+        try StateLock.withFileLock(mutationLockPath) {
+            var count = 0
+            for state in states() {
+                if try unlockRecorded(state.folder) { count += 1 }
+            }
+            return count
         }
-        return count
     }
 
     /// True when the folder is recorded as locked but its mode bits (or, for a root lock, its
@@ -105,6 +113,10 @@ public enum FolderLock {
         if st.originalUid != nil, let o = Paths.owner(of: folder), o.uid != 0 { return true }
         return false
     }
+
+    /// Guards the read-modify-write of the shared lock-state array against the other processes
+    /// that mutate it (the watcher locking one folder while the CLI unlocks another).
+    static var mutationLockPath: String { Paths.stateDir + "/lock.lock" }
 
     private static func save(_ states: [LockState]) throws {
         if states.isEmpty {

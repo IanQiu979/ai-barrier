@@ -28,7 +28,6 @@ public enum Vault {
 
     public static var sessionPath: String { Paths.stateDir + "/vault.json" }
     private static var sessionLockPath: String { Paths.stateDir + "/vault.lock" }
-    private static let inProcessSessionLock = NSLock()
 
     /// 32 random bytes, base64: the image password and, printed once at creation, the recovery key.
     public static func generatePassword() -> String {
@@ -236,14 +235,6 @@ public enum Vault {
     /// Session helpers are separate processes. Serialize their read-modify-write cycles so one
     /// vault closing cannot erase another vault's concurrently-created session.
     private static func withSessionMutationLock<T>(_ body: () throws -> T) throws -> T {
-        inProcessSessionLock.lock()
-        defer { inProcessSessionLock.unlock() }
-        try FileManager.default.createDirectory(atPath: Paths.stateDir, withIntermediateDirectories: true)
-        let fd = open(sessionLockPath, O_CREAT | O_RDWR, 0o600)
-        guard fd >= 0 else { throw BarrierError.message("cannot open vault session lock: \(String(cString: strerror(errno)))") }
-        defer { close(fd) }
-        guard flock(fd, LOCK_EX) == 0 else { throw BarrierError.message("cannot lock vault session state: \(String(cString: strerror(errno)))") }
-        defer { flock(fd, LOCK_UN) }
-        return try body()
+        try StateLock.withFileLock(sessionLockPath, body)
     }
 }
