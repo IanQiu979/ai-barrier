@@ -220,6 +220,9 @@ public final class BarrierController {
         let item = ProtectedFolder(path: folder, mode: .closedUntilHuman,
                                    vault: VaultConfig(image: imagePath, windowMinutes: windowMinutes, presence: presence))
         var config = Paths.exists(configPath) ? try loadConfig() : Config(folders: [], tools: Config.defaultTools())
+        if let owner = config.folders.first(where: { $0.vault?.imagePath == imagePath && $0.folder != folder }) {
+            throw BarrierError.message("\(imagePath) is already the vault of \(owner.folder); \(folder) needs its own image (`vault create --image <path>`)")
+        }
         let previousConfig = FileManager.default.contents(atPath: configPath)
         config.folders.append(item)
         try config.validate()

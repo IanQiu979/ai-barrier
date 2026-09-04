@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// What the barrier does when a recognised tool is seen.
 public enum ToolMode: String, Codable, CaseIterable {
@@ -65,8 +66,25 @@ public struct VaultConfig: Codable, Equatable {
     }
     /// Default image location for a folder: under ~/Library/Application Support, which iCloud Drive's
     /// Desktop & Documents sync never touches (docs/FINDINGS.md §15).
+    ///
+    /// The basename alone is not unique — `~/Projects/Private` and `~/Work/Private` are two
+    /// different folders — so the file name carries a short digest of the whole normalized folder
+    /// path. It is a SHA-256 prefix, not `Hasher`, because the same folder must resolve to the same
+    /// image after a restart, a reinstall or a config rewrite; `Hasher` is seeded per process.
     public static func defaultImagePath(forFolder folder: String, home: String = Paths.home) -> String {
-        home + "/Library/Application Support/ai-barrier/vaults/" + (folder as NSString).lastPathComponent + ".sparsebundle"
+        let normalized = normalizedFolder(folder)
+        let name = (normalized as NSString).lastPathComponent
+        return home + "/Library/Application Support/ai-barrier/vaults/\(name)-\(folderDigest(normalized)).sparsebundle"
+    }
+
+    static func normalizedFolder(_ folder: String) -> String {
+        var path = Paths.expand(folder)
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        return path
+    }
+
+    static func folderDigest(_ normalizedFolder: String) -> String {
+        SHA256.hash(data: Data(normalizedFolder.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -456,7 +474,7 @@ public struct Config: Codable, Equatable {
     public func save(path: String? = nil) throws {
         let p = path ?? Config.defaultPath
         try FileManager.default.createDirectory(atPath: (p as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-        try encoded().write(to: URL(fileURLWithPath: p))
+        try encoded().write(to: URL(fileURLWithPath: p), options: .atomic)
     }
 }
 

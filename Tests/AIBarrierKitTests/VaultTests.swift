@@ -35,7 +35,23 @@ final class VaultConfigTests: XCTestCase {
 
     func testDefaultImagePathAvoidsICloudFolders() {
         let p = VaultConfig.defaultImagePath(forFolder: "/Users/me/Documents/Private", home: "/Users/me")
-        XCTAssertEqual(p, "/Users/me/Library/Application Support/ai-barrier/vaults/Private.sparsebundle")
+        XCTAssertTrue(p.hasPrefix("/Users/me/Library/Application Support/ai-barrier/vaults/Private-"), p)
+        XCTAssertTrue(p.hasSuffix(".sparsebundle"), p)
+    }
+
+    /// The digest is a SHA-256 prefix of the normalized folder path, so the same folder resolves to
+    /// the same image after a restart or a reinstall. A literal expectation is the only way to prove
+    /// that from one process: a per-process seed (`Hasher`) could not reproduce it.
+    func testDefaultImagePathIsStablePerFolderAndDistinctPerSameNamedFolder() {
+        let projects = VaultConfig.defaultImagePath(forFolder: "/Users/me/Projects/Private", home: "/Users/me")
+        let work = VaultConfig.defaultImagePath(forFolder: "/Users/me/Work/Private", home: "/Users/me")
+        XCTAssertNotEqual(projects, work, "two folders named Private must not share one image")
+        XCTAssertEqual(projects, "/Users/me/Library/Application Support/ai-barrier/vaults/Private-07f80f4f.sparsebundle")
+        XCTAssertEqual(work, "/Users/me/Library/Application Support/ai-barrier/vaults/Private-ae8bb283.sparsebundle")
+        XCTAssertEqual(VaultConfig.defaultImagePath(forFolder: "/Users/me/Projects/Private/", home: "/Users/me"), projects,
+                       "a trailing slash is the same folder")
+        XCTAssertEqual(VaultConfig.keyPath(forImage: projects),
+                       "/Users/me/Library/Application Support/ai-barrier/vaults/Private-07f80f4f.vaultkey")
     }
 
     func testProfileForVaultDeniesImageAndRawDisks() {
@@ -360,5 +376,115 @@ final class VaultDoctorTests: XCTestCase {
         XCTAssertEqual(c2.first { $0.name == "vault backups" }?.verdict, .pass)
         XCTAssertEqual(c2.first { $0.name == "vault state" }?.verdict, .warn)
         XCTAssertEqual(c2.first { $0.name == "touch id" }?.verdict, .pass)
+    }
+}
+
+final class DefaultVaultImageOwnershipTests: XCTestCase {
+    private var root = ""
+    private var configPath: String { root + "/config.json" }
+
+    private let operations = BarrierVaultOperations(
+        create: { item, _ in "recovery-key-for-\(item.folder)" },
+        open: { item, _ in VaultSession(folder: item.folder, image: item.vault!.imagePath, closesAt: nil) },
+        close: { _ in }
+    )
+
+    override func setUpWithError() throws {
+        root = NSTemporaryDirectory() + "aib-vault-image-\(getpid())-\(UUID().uuidString)"
+        for name in ["Projects/Private", "Work/Private"] {
+            try FileManager.default.createDirectory(atPath: root + "/" + name, withIntermediateDirectories: true)
+        }
+    }
+
+    override func tearDownWithError() throws {
+        for name in ["Projects/Private", "Work/Private"] { chmod(root + "/" + name, 0o755) }
+        try? FileManager.default.removeItem(atPath: root)
+    }
+
+    /// Regression: the default image was `<basename>.sparsebundle`, so the second folder named
+    /// `Private` collided with the first and `validate()` refused it — with no way to pick another
+    /// image from the window.
+    func testTwoFoldersWithTheSameNameEachGetTheirOwnVault() throws {
+        let controller = BarrierController(configPath: configPath, vaultOperations: operations)
+        try controller.createVault(path: root + "/Projects/Private")
+        try controller.createVault(path: root + "/Work/Private")
+
+        let saved = try Config.load(path: configPath)
+        let images = saved.folders.compactMap { $0.vault?.imagePath }
+        XCTAssertEqual(images.count, 2)
+        XCTAssertEqual(Set(images).count, 2, "each vault folder needs its own image")
+        XCTAssertNoThrow(try saved.validate())
+    }
+
+    func testTheSameFolderKeepsOneImageAcrossConfigReload() throws {
+        let folder = root + "/Projects/Private"
+        let controller = BarrierController(configPath: configPath, vaultOperations: operations)
+        try controller.createVault(path: folder)
+        let first = try Config.load(path: configPath).folders.first?.vault?.imagePath
+
+        // A config rewrite (any other mutation) must not move the image.
+        try Config.load(path: configPath).save(path: configPath)
+        let reloaded = try Config.load(path: configPath).folders.first?.vault?.imagePath
+        XCTAssertEqual(reloaded, first)
+        XCTAssertEqual(reloaded, VaultConfig.defaultImagePath(forFolder: folder),
+                       "a fresh derivation of the same folder resolves to the same image")
+    }
+
+    func testAnImageOwnedByAnotherFolderIsRefusedByName() throws {
+        let owner = root + "/Projects/Private", other = root + "/Work/Private"
+        let controller = BarrierController(configPath: configPath, vaultOperations: operations)
+        try controller.createVault(path: owner)
+        let ownerImage = try XCTUnwrap(Config.load(path: configPath).folders.first?.vault?.imagePath)
+
+        XCTAssertThrowsError(try controller.createVault(path: other, image: ownerImage)) { error in
+            let text = "\(error)"
+            XCTAssertTrue(text.contains(owner), text)
+            XCTAssertTrue(text.contains(other), text)
+        }
+        let after = try Config.load(path: configPath)
+        XCTAssertEqual(after.folders.count, 1, "the second folder must not silently attach to the first vault")
+    }
+}
+
+final class ConfigWriteDurabilityTests: XCTestCase {
+    /// Regression: a non-atomic write truncates the file in place, so the app's 1 s sampler could
+    /// decode a partial config and replace the whole window with the "config needs attention"
+    /// screen. An atomic write replaces the directory entry instead, which is observable as a new
+    /// inode, and a concurrent reader only ever sees a complete document.
+    func testSaveReplacesTheFileAndNeverExposesAPartialConfig() throws {
+        let root = NSTemporaryDirectory() + "aib-config-atomic-\(getpid())-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let path = root + "/config.json"
+        var config = Config(folders: [ProtectedFolder(path: "/tmp/one")], tools: Config.defaultTools())
+        try config.save(path: path)
+
+        func inode(_ p: String) throws -> UInt64 {
+            var st = stat()
+            guard stat(p, &st) == 0 else { throw BarrierError.message("stat failed") }
+            return UInt64(st.st_ino)
+        }
+        let before = try inode(path)
+        config.tools[0].mode = .alert
+        try config.save(path: path)
+        XCTAssertNotEqual(try inode(path), before, "an atomic save swaps in a new file rather than truncating in place")
+
+        var readFailure: String?
+        let stop = DispatchSemaphore(value: 0)
+        let reader = Thread {
+            while stop.wait(timeout: .now()) == .timedOut {
+                do { _ = try Config.load(path: path) }
+                catch { readFailure = "\(error)"; return }
+            }
+        }
+        reader.start()
+        for index in 0..<200 {
+            config.tools[0].mode = index % 2 == 0 ? .block : .alert
+            try config.save(path: path)
+        }
+        stop.signal()
+        while !reader.isFinished { usleep(2_000) }
+        XCTAssertNil(readFailure, "a concurrent reader must never observe a half-written config")
+        XCTAssertEqual(try Config.load(path: path).tools[0].mode, config.tools[0].mode)
     }
 }

@@ -34,18 +34,27 @@ jobs:
       - name: Resolve version
         id: version
         shell: bash
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            value="${GITHUB_REF_NAME#v}"
           else
-            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+            value="$VERSION_INPUT"
           fi
+          if [[ ! "$value" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "refusing to build version '$value': scripts/build-app.sh accepts MAJOR[.MINOR[.PATCH]] only" >&2
+            exit 1
+          fi
+          echo "value=$value" >> "$GITHUB_OUTPUT"
       - name: Verify runner architecture
         run: test "$(uname -m)" = "${{ matrix.arch }}"
       - name: Build, test, and package
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
           swift test
-          scripts/package-release.sh --version "${{ steps.version.outputs.value }}" --output dist
+          scripts/package-release.sh --version "$VERSION" --output dist
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.arch }}
@@ -63,20 +72,29 @@ jobs:
       - name: Resolve version
         id: version
         shell: bash
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
         run: |
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            value="${GITHUB_REF_NAME#v}"
           else
-            echo "value=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+            value="$VERSION_INPUT"
           fi
+          if [[ ! "$value" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "refusing to build version '$value': scripts/build-app.sh accepts MAJOR[.MINOR[.PATCH]] only" >&2
+            exit 1
+          fi
+          echo "value=$value" >> "$GITHUB_OUTPUT"
       - name: Assemble release and tap files
         shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
           mkdir dist
           find artifacts -name '*.tar.gz' -exec cp -n {} dist/ \;
           (cd dist && shasum -a 256 ./*.tar.gz > checksums.txt)
           scripts/render-homebrew.sh \
-            --version "${{ steps.version.outputs.value }}" \
+            --version "$VERSION" \
             --dist dist \
             --output homebrew
       - uses: actions/upload-artifact@v4
