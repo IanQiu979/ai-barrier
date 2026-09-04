@@ -89,22 +89,27 @@ public struct DashboardSnapshot {
         let activity = config.tools.map { tool -> ToolActivity in
             let matching = processes.filter { ToolMatcher.match($0, tools: [tool]) != nil }
             guard !matching.isEmpty else { return ToolActivity(tool: tool, processes: [], verdict: .notRunning) }
+            // Every (process, folder) pair is visited: short-circuiting on the first readable
+            // folder would make the explanation depend on config order and leave a `Closed`
+            // folder the process can still reach unexplained.
             var liftableLocks: Set<String> = []
-            let canReadAnyFolder = matching.contains { process in
-                if let agentUid, process.uid == agentUid { return false }
-                return config.folders.contains { item in
+            var canReadAnyFolder = false
+            for process in matching {
+                if let agentUid, process.uid == agentUid { continue }
+                for item in config.folders {
                     let folder = item.folder
-                    if closedVaults.contains(folder) { return false }
-                    guard mayRead(process.pid, folder) else { return false }
-                    guard lockedFolders.contains(folder) else { return true }
-                    guard process.uid == 0 || process.uid == folderOwner(folder) else { return false }
-                    liftableLocks.insert(folder)
-                    return true
+                    if closedVaults.contains(folder) { continue }
+                    guard mayRead(process.pid, folder) else { continue }
+                    if lockedFolders.contains(folder) {
+                        guard process.uid == 0 || process.uid == folderOwner(folder) else { continue }
+                        liftableLocks.insert(folder)
+                    }
+                    canReadAnyFolder = true
                 }
             }
-            let note = canReadAnyFolder && !liftableLocks.isEmpty
-                ? "the lock on \(liftableLocks.sorted().map { ($0 as NSString).lastPathComponent }.joined(separator: ", ")) does not stop its own owner"
-                : nil
+            let names = liftableLocks.sorted().map { ($0 as NSString).lastPathComponent }
+            let note = names.isEmpty ? nil
+                : "the lock on \(names.joined(separator: ", ")) does not stop its own owner"
             return ToolActivity(tool: tool, processes: matching, verdict: canReadAnyFolder ? .allowed : .denied, note: note)
         }
         let alertKinds: Set<String> = ["unsandboxed-tool", "tool-started", "run-alert", "launch-alert",

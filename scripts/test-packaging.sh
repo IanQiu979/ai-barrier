@@ -2,6 +2,9 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+# The packaging scripts refuse any version but the one the binaries report, so derive it here
+# instead of pinning a literal that the next release bump would break.
+VERSION=$("$ROOT/scripts/barrier-version.sh")
 TEST_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ai-barrier-packaging.XXXXXX")
 cleanup() {
   chmod -R u+w "$TEST_ROOT" 2>/dev/null || true
@@ -10,7 +13,7 @@ cleanup() {
 trap cleanup EXIT
 
 APP="$TEST_ROOT/AI Barrier.app"
-if "$ROOT/scripts/build-app.sh" --configuration debug --output "$TEST_ROOT/Invalid.app" --version 1.0.0-test >/dev/null 2>&1; then
+if "$ROOT/scripts/build-app.sh" --configuration debug --output "$TEST_ROOT/Invalid.app" --version "$VERSION-test" >/dev/null 2>&1; then
   echo "build-app accepted an invalid CFBundleShortVersionString" >&2
   exit 1
 fi
@@ -23,10 +26,10 @@ test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Content
 /usr/bin/codesign --verify --deep --strict "$APP"
 
 DIST="$TEST_ROOT/dist"
-"$ROOT/scripts/package-release.sh" --version 1.0.0 --configuration debug --output "$DIST"
+"$ROOT/scripts/package-release.sh" --version "$VERSION" --configuration debug --output "$DIST"
 ARCH=$(uname -m)
-CLI_ARCHIVE="$DIST/ai-barrier-1.0.0-darwin-$ARCH.tar.gz"
-APP_ARCHIVE="$DIST/ai-barrier-app-1.0.0-darwin-$ARCH.tar.gz"
+CLI_ARCHIVE="$DIST/ai-barrier-$VERSION-darwin-$ARCH.tar.gz"
+APP_ARCHIVE="$DIST/ai-barrier-app-$VERSION-darwin-$ARCH.tar.gz"
 test -f "$CLI_ARCHIVE"
 test -f "$APP_ARCHIVE"
 test -f "$DIST/checksums.txt"
@@ -34,13 +37,13 @@ test -f "$DIST/checksums.txt"
 
 PREFIX="$TEST_ROOT/prefix"
 AI_BARRIER_ARCHIVE_URL="file://$CLI_ARCHIVE" AI_BARRIER_CHECKSUM_URL="file://$DIST/checksums.txt" AI_BARRIER_PREFIX="$PREFIX" \
-  /bin/sh "$ROOT/scripts/install.sh" --version 1.0.0
+  /bin/sh "$ROOT/scripts/install.sh" --version "$VERSION"
 test -x "$PREFIX/bin/ai-barrier"
 "$PREFIX/bin/ai-barrier" help >/dev/null
 
 printf '%064d  %s\n' 0 "$(basename "$CLI_ARCHIVE")" > "$TEST_ROOT/bad-checksums.txt"
 if AI_BARRIER_ARCHIVE_URL="file://$CLI_ARCHIVE" AI_BARRIER_CHECKSUM_URL="file://$TEST_ROOT/bad-checksums.txt" \
-     AI_BARRIER_PREFIX="$TEST_ROOT/bad-prefix" /bin/sh "$ROOT/scripts/install.sh" --version 1.0.0 >/dev/null 2>&1; then
+     AI_BARRIER_PREFIX="$TEST_ROOT/bad-prefix" /bin/sh "$ROOT/scripts/install.sh" --version "$VERSION" >/dev/null 2>&1; then
   echo "installer accepted an invalid checksum" >&2
   exit 1
 fi
@@ -53,9 +56,9 @@ fi
 # so this headless check can exercise the renderer on either kind of Mac.
 OTHER_ARCH=x86_64
 if [ "$ARCH" = x86_64 ]; then OTHER_ARCH=arm64; fi
-cp "$APP_ARCHIVE" "$DIST/ai-barrier-app-1.0.0-darwin-$OTHER_ARCH.tar.gz"
+cp "$APP_ARCHIVE" "$DIST/ai-barrier-app-$VERSION-darwin-$OTHER_ARCH.tar.gz"
 TAP="$TEST_ROOT/tap"
-"$ROOT/scripts/render-homebrew.sh" --version 1.0.0 --dist "$DIST" --output "$TAP"
+"$ROOT/scripts/render-homebrew.sh" --version "$VERSION" --dist "$DIST" --output "$TAP"
 test -f "$TAP/Formula/ai-barrier.rb"
 test -f "$TAP/Casks/ai-barrier.rb"
 ! grep -q '__[A-Z0-9_]*__' "$TAP/Formula/ai-barrier.rb" "$TAP/Casks/ai-barrier.rb"

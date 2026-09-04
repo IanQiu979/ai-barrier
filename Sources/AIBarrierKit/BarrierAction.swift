@@ -45,29 +45,44 @@ final class RecoveryKeyRelay: @unchecked Sendable {
 /// drops the loser, so a recovery key — printed once, ever — is shown first and the error waits
 /// until the human has acknowledged it.
 public struct ActionPresentation: Equatable {
-    public private(set) var recoveryKey: String?
+    private var pendingKeys: [String] = []
     public private(set) var error: String?
     private var deferredError: String?
 
     public init() {}
 
+    /// The key currently awaiting acknowledgement. Keys queue rather than replace each other: one
+    /// is printed once, ever, so a second action can never overwrite an unread one.
+    public var recoveryKey: String? { pendingKeys.first }
+
     public mutating func present(recoveryKey key: String?, error message: String?) {
-        guard let key else {
-            error = message
+        if let key { pendingKeys.append(key) }
+        guard pendingKeys.isEmpty else {
+            error = nil
+            if let message { deferredError = message }
             return
         }
-        recoveryKey = key
-        deferredError = message
-        error = nil
+        error = message
     }
 
     public mutating func acknowledgeRecoveryKey() {
-        recoveryKey = nil
+        if !pendingKeys.isEmpty { pendingKeys.removeFirst() }
+        guard pendingKeys.isEmpty else {
+            error = nil
+            return
+        }
         error = deferredError
         deferredError = nil
     }
 
     public mutating func dismissError() { error = nil }
+
+    /// A new action is starting: an error queued behind an unacknowledged key belongs to the
+    /// finished action and must not surface after it.
+    public mutating func beginAction() {
+        error = nil
+        deferredError = nil
+    }
 }
 
 /// The one place the CLI, the app bundle and `doctor` agree on what "this build" is.

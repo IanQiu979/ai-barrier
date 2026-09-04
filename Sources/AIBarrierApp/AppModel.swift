@@ -88,7 +88,7 @@ final class AppModel: ObservableObject {
         }
         busy = true
         busyMessage = message
-        presentation.dismissError()
+        presentation.beginAction()
         Task { [weak self] in
             let outcome = await Task.detached(priority: .userInitiated) { BarrierAction.run(work) }.value
             guard let self else { return }

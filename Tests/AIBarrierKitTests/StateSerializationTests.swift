@@ -606,3 +606,91 @@ final class ReleaseVersionTests: XCTestCase {
         XCTAssertTrue(drifted.output.contains(BarrierVersion.current), drifted.output)
     }
 }
+
+final class ClosedBadgeNoteOrderTests: XCTestCase {
+    private let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, executables: ["Cursor"])
+    private let open = "/tmp/Notes", locked = "/tmp/Private", alsoLocked = "/tmp/Archive"
+
+    private func activity(folders: [String], locked lockedSet: Set<String>) -> ToolActivity {
+        DashboardSnapshot.make(config: Config(folders: folders.map { ProtectedFolder(path: $0) }, tools: [tool]),
+                               processes: [ProcessRecord(pid: 7, ppid: 1, uid: 501, name: "Cursor", path: "/x/Cursor")],
+                               mayRead: { _, _ in true },
+                               isLocked: { lockedSet.contains($0) },
+                               isMounted: { _ in false },
+                               folderOwner: { _ in 501 },
+                               events: [], appExists: { _ in false },
+                               now: Date(timeIntervalSince1970: 0)).activity[0]
+    }
+
+    /// Regression: the explanation was collected inside a short-circuiting `contains`, so with an
+    /// unlocked folder listed first the locked one rendered `Closed` next to an unexplained
+    /// `Allowed`. The note must not depend on where a folder sits in the config.
+    func testEveryReadableClosedFolderIsNamedWhateverTheConfigOrder() {
+        let lockedFirst = activity(folders: [locked, open], locked: [locked])
+        let lockedLast = activity(folders: [open, locked], locked: [locked])
+        XCTAssertEqual(lockedFirst.verdict, .allowed)
+        XCTAssertEqual(lockedLast.verdict, .allowed)
+        XCTAssertEqual(lockedLast.note, lockedFirst.note, "the note is order-independent")
+        XCTAssertEqual(lockedFirst.note?.contains("Private"), true, lockedFirst.note ?? "no note")
+    }
+
+    func testEveryLiftableLockIsNamedNotJustTheFirst() {
+        let row = activity(folders: [locked, alsoLocked], locked: [locked, alsoLocked])
+        XCTAssertEqual(row.verdict, .allowed)
+        XCTAssertEqual(row.note?.contains("Private"), true, row.note ?? "no note")
+        XCTAssertEqual(row.note?.contains("Archive"), true, row.note ?? "no note")
+    }
+
+    func testNoNoteWhenNothingIsLocked() {
+        XCTAssertNil(activity(folders: [open, locked], locked: []).note)
+    }
+}
+
+final class PresentationQueueTests: XCTestCase {
+    /// Regression: an error raised while a key was still unacknowledged was shown immediately,
+    /// putting the alert and the key sheet on screen in one update — the race this type prevents.
+    func testAnErrorRaisedWhileAKeyIsPendingWaitsItsTurn() {
+        var presentation = ActionPresentation()
+        presentation.present(recoveryKey: "key-1", error: nil)
+        presentation.present(recoveryKey: nil, error: "the watcher could not be started")
+        XCTAssertEqual(presentation.recoveryKey, "key-1")
+        XCTAssertNil(presentation.error, "the key sheet must stay the only modal")
+
+        presentation.acknowledgeRecoveryKey()
+        XCTAssertEqual(presentation.error, "the watcher could not be started")
+    }
+
+    /// Regression: a stale deferred error replaced the freshly shown one on acknowledgement.
+    func testTheNewestDeferredErrorWins() {
+        var presentation = ActionPresentation()
+        presentation.present(recoveryKey: "key-1", error: "stale")
+        presentation.present(recoveryKey: nil, error: "newer")
+        presentation.acknowledgeRecoveryKey()
+        XCTAssertEqual(presentation.error, "newer")
+    }
+
+    func testAKeyIsNeverOverwrittenByAnother() {
+        var presentation = ActionPresentation()
+        presentation.present(recoveryKey: "key-1", error: nil)
+        presentation.present(recoveryKey: "key-2", error: "second action failed")
+        XCTAssertEqual(presentation.recoveryKey, "key-1", "the unread key stays on screen first")
+        XCTAssertNil(presentation.error)
+
+        presentation.acknowledgeRecoveryKey()
+        XCTAssertEqual(presentation.recoveryKey, "key-2", "and the second key is not lost")
+        XCTAssertNil(presentation.error, "still no competing alert")
+
+        presentation.acknowledgeRecoveryKey()
+        XCTAssertNil(presentation.recoveryKey)
+        XCTAssertEqual(presentation.error, "second action failed")
+    }
+
+    func testStartingAnActionDropsAnErrorQueuedBehindAKey() {
+        var presentation = ActionPresentation()
+        presentation.present(recoveryKey: "key-1", error: "belongs to the finished action")
+        presentation.beginAction()
+        presentation.acknowledgeRecoveryKey()
+        XCTAssertNil(presentation.error, "a stale error must not surface after the next action starts")
+        XCTAssertNil(presentation.recoveryKey)
+    }
+}
