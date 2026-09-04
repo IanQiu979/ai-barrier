@@ -76,7 +76,7 @@ final class AppModel: ObservableObject {
 
     /// Run blocking work (hdiutil, the Secure Enclave prompt, launchctl) off the main actor and
     /// report its outcome — a recovery key, or the error — back on it.
-    private func perform(_ message: String, _ work: @escaping () throws -> String?) {
+    private func perform(_ message: String, _ work: @escaping (_ publish: @escaping (String) -> Void) throws -> Void) {
         guard !busy else {
             errorMessage = "\(busyMessage ?? "Another action") is still running; wait for it to finish and try again."
             return
@@ -85,12 +85,12 @@ final class AppModel: ObservableObject {
         busyMessage = message
         errorMessage = nil
         Task { [weak self] in
-            let outcome = await Task.detached(priority: .userInitiated) { Result { try work() } }.value
+            let outcome = await Task.detached(priority: .userInitiated) { BarrierAction.run(work) }.value
             guard let self else { return }
-            switch outcome {
-            case .success(let key): if let key { self.recoveryKey = key }
-            case .failure(let error): self.errorMessage = "\(error)"
-            }
+            // The key first, always: a vault that exists must never lose its only way back, even
+            // when a later step (enabling the watcher, applying tool modes) failed.
+            if let key = outcome.recoveryKey { self.recoveryKey = key }
+            if let error = outcome.error { self.errorMessage = "\(error)" }
             self.sampler.invalidateLaunchdState()
             self.busy = false
             self.busyMessage = nil
@@ -116,17 +116,15 @@ final class AppModel: ObservableObject {
             guard let pending = onboarding.config, let folder = pending.folders.first else { return }
             let controller = self.controller, userWatcher = self.userWatcher
             let cli = bundledCLIPath()
-            perform(folder.isVault ? "Creating the vault…" : "Protecting the folder…") {
-                var key: String?
+            perform(folder.isVault ? "Creating the vault…" : "Protecting the folder…") { publish in
                 if folder.isVault {
-                    key = try controller.createVault(path: folder.folder, image: folder.vault?.imagePath,
-                                                     presence: folder.vault?.presence ?? .biometry)
+                    publish(try controller.createVault(path: folder.folder, image: folder.vault?.imagePath,
+                                                       presence: folder.vault?.presence ?? .biometry))
                     for tool in pending.tools where tool.mode != .block { try controller.setToolMode(id: tool.id, mode: tool.mode) }
                 } else {
                     try pending.save(path: controller.configPath)
                 }
                 try userWatcher.enable(configPath: controller.configPath, barrier: cli)
-                return key
             }
         } catch { errorMessage = "\(error)" }
     }
@@ -136,10 +134,9 @@ final class AppModel: ObservableObject {
             try requireEditableConfig()
             let controller = self.controller, userWatcher = self.userWatcher
             let cli = bundledCLIPath()
-            perform("Updating the watcher…") {
+            perform("Updating the watcher…") { _ in
                 try controller.setToolMode(id: id, mode: mode)
                 try userWatcher.reloadIfInstalled(configPath: controller.configPath, barrier: cli)
-                return nil
             }
         }
         catch { errorMessage = "\(error)" }
@@ -150,15 +147,13 @@ final class AppModel: ObservableObject {
             try requireEditableConfig()
             let controller = self.controller, userWatcher = self.userWatcher
             let cli = bundledCLIPath()
-            perform(mode == .closedUntilHuman ? "Creating the vault…" : "Protecting the folder…") {
-                var key: String?
+            perform(mode == .closedUntilHuman ? "Creating the vault…" : "Protecting the folder…") { publish in
                 if mode == .closedUntilHuman {
-                    key = try controller.createVault(path: path)
+                    publish(try controller.createVault(path: path))
                 } else {
                     try controller.addFolder(path: path, mode: mode)
                 }
                 try userWatcher.reloadIfInstalled(configPath: controller.configPath, barrier: cli)
-                return key
             }
         } catch { errorMessage = "\(error)" }
     }
@@ -167,19 +162,17 @@ final class AppModel: ObservableObject {
         let controller = self.controller
         let path = folder.folder
         let closing = Vault.isMounted(path)
-        perform(closing ? "Closing the vault…" : "Waiting for Touch ID…") {
+        perform(closing ? "Closing the vault…" : "Waiting for Touch ID…") { _ in
             if closing { try controller.closeVault(folder: path) }
             else { _ = try controller.openVault(folder: path) }
-            return nil
         }
     }
 
     func launch(_ tool: ToolSpec) {
         let controller = self.controller
         let id = tool.id
-        perform("Starting \(tool.name) inside the barrier…") {
+        perform("Starting \(tool.name) inside the barrier…") { _ in
             _ = try controller.launch(toolID: id)
-            return nil
         }
     }
 
@@ -190,10 +183,9 @@ final class AppModel: ObservableObject {
             let userWatcher = self.userWatcher
             let configPath = controller.configPath
             let cli = bundledCLIPath()
-            perform(enabled ? "Enabling autostart…" : "Disabling autostart…") {
+            perform(enabled ? "Enabling autostart…" : "Disabling autostart…") { _ in
                 if enabled { try userWatcher.enable(configPath: configPath, barrier: cli) }
                 else { try userWatcher.disable() }
-                return nil
             }
         } catch { errorMessage = "\(error)"; refresh() }
     }

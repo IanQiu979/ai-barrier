@@ -335,7 +335,6 @@ func cmdWatch(_ o: Options) {
     var ignore: Set<pid_t> = []
     for s in (o.values["ignore-pid"] ?? "").split(separator: ",") { if let p = Int32(s) { ignore.insert(p) } }
     let sink = EventSink(notify: cfg.watcher.notify && !o.flags.contains("no-notify"))
-    for item in missing { sink.emit(Event(kind: "folder-missing", detail: "\(item.folder) is unavailable; it remains configured and will be protected when it mounts")) }
     let killTargets = cfg.tools.filter { $0.mode == .block && Watcher.effectiveAction(for: $0, config: cfg) == .kill }.map { $0.id }
     if !killTargets.isEmpty {
         FileHandle.standardError.write("""
@@ -1212,6 +1211,7 @@ func usage(exitCode: Int32 = 2) -> Never {
 
 let opts = parse(Array(CommandLine.arguments.dropFirst()))
 if opts.flags.contains("help") { usage(exitCode: 0) }
+if opts.flags.contains("version") { print(BarrierVersion.current); exit(0) }
 switch opts.positional.first ?? "" {
 case "init": cmdInit(opts)
 case "status": cmdStatus(opts)
@@ -1234,6 +1234,7 @@ case "install": cmdInstall(opts)
 case "uninstall": cmdUninstall(opts)
 case "doctor": cmdDoctor(opts)
 case "notify-agent": cmdNotifyAgent(opts)
+case "version": print(BarrierVersion.current)
 case "help", "-h": usage(exitCode: 0)
 default: usage()
 }

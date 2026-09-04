@@ -363,4 +363,97 @@ final class CommandLineHelpTests: XCTestCase {
         let unknown = try run(["definitely-not-a-command"])
         XCTAssertNotEqual(unknown.status, 0, "an unknown command must still fail")
     }
+
+    /// `doctor` compares this string against the app-bundled copy's, so both spellings must work
+    /// and print exactly the version and nothing else.
+    func testVersionPrintsTheBuildVersion() throws {
+        for spelling in [["version"], ["--version"]] {
+            let result = try run(spelling)
+            XCTAssertEqual(result.status, 0, result.output)
+            XCTAssertEqual(result.output.trimmingCharacters(in: .whitespacesAndNewlines), BarrierVersion.current)
+        }
+    }
+}
+
+final class RecoveryKeyPreservationTests: XCTestCase {
+    /// Regression: a vault's recovery key is shown once. Wrapping the whole action in a
+    /// `Result` meant a throw *after* `createVault` succeeded — `launchd refused to stop the
+    /// existing AI Barrier watcher` is the real one — discarded the key with the error.
+    func testAKeyPublishedBeforeAFailureSurvivesTheFailure() {
+        let outcome = BarrierAction.run { publish in
+            publish("recovery-key-1234")
+            throw BarrierError.message("launchd refused to stop the existing AI Barrier watcher")
+        }
+        XCTAssertEqual(outcome.recoveryKey, "recovery-key-1234", "the vault exists; its only way back must survive")
+        XCTAssertEqual("\(outcome.error!)", "launchd refused to stop the existing AI Barrier watcher",
+                       "and the failure is still reported")
+    }
+
+    func testOutcomeCarriesOnlyWhatHappened() {
+        let clean = BarrierAction.run { publish in publish("key-only") }
+        XCTAssertEqual(clean.recoveryKey, "key-only")
+        XCTAssertNil(clean.error)
+
+        let failedEarly = BarrierAction.run { _ in throw BarrierError.message("nothing was created") }
+        XCTAssertNil(failedEarly.recoveryKey)
+        XCTAssertNotNil(failedEarly.error)
+
+        let quiet = BarrierAction.run { _ in }
+        XCTAssertNil(quiet.recoveryKey)
+        XCTAssertNil(quiet.error)
+    }
+}
+
+final class DoctorCLIVersionTests: XCTestCase {
+    private func checks(path: String, present: Set<String>, versions: [String: String]) -> [Doctor.Check] {
+        Doctor.cliVersionChecks(path: path,
+                                appPaths: ["/Applications/AI Barrier.app/Contents/MacOS/ai-barrier"],
+                                isExecutable: { present.contains($0) },
+                                version: { versions[$0] })
+    }
+
+    private let app = "/Applications/AI Barrier.app/Contents/MacOS/ai-barrier"
+
+    func testMismatchedInstallsAreReportedWithBothPathsAndVersions() {
+        let result = checks(path: "/opt/homebrew/bin:/usr/bin",
+                            present: ["/opt/homebrew/bin/ai-barrier", app],
+                            versions: ["/opt/homebrew/bin/ai-barrier": "1.0.0", app: "1.2.0"])
+        let mismatch = result.first { $0.name == "cli versions differ" }
+        XCTAssertEqual(mismatch?.verdict, .warn)
+        for fragment in ["1.0.0", "1.2.0", "/opt/homebrew/bin/ai-barrier", app] {
+            XCTAssertTrue(mismatch?.detail.contains(fragment) ?? false, mismatch?.detail ?? "no mismatch check")
+        }
+        XCTAssertTrue(result.contains { $0.name == "cli on PATH" && $0.detail.contains("/opt/homebrew/bin/ai-barrier") })
+        XCTAssertTrue(result.contains { $0.name == "app-bundled cli" && $0.detail.contains("1.2.0") })
+        XCTAssertNil(result.first { $0.name == "cli versions agree" })
+    }
+
+    func testMatchingInstallsPass() {
+        let result = checks(path: "/usr/local/bin",
+                            present: ["/usr/local/bin/ai-barrier", app],
+                            versions: ["/usr/local/bin/ai-barrier": "1.0.0", app: "1.0.0"])
+        XCTAssertEqual(result.first { $0.name == "cli versions agree" }?.verdict, .pass)
+        XCTAssertNil(result.first { $0.name == "cli versions differ" })
+    }
+
+    func testWithoutAnAppOrWithoutAPathCLIThereIsNothingToCompare() {
+        let cliOnly = checks(path: "/usr/local/bin", present: ["/usr/local/bin/ai-barrier"],
+                             versions: ["/usr/local/bin/ai-barrier": "1.0.0"])
+        XCTAssertEqual(cliOnly.first { $0.name == "app-bundled cli" }?.verdict, .info)
+        XCTAssertNil(cliOnly.first { $0.name.hasPrefix("cli versions") })
+
+        let appOnly = checks(path: "/usr/local/bin", present: [app], versions: [app: "1.0.0"])
+        XCTAssertEqual(appOnly.first { $0.name == "cli on PATH" }?.verdict, .warn)
+        XCTAssertNil(appOnly.first { $0.name == "cli versions differ" })
+    }
+
+    /// The two installs really are independent processes: read the version by running the binary.
+    func testVersionIsReadByRunningTheBinary() throws {
+        let binary = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("ai-barrier").path
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binary), "ai-barrier is not built beside the tests")
+        XCTAssertEqual(Doctor.cliVersion(of: binary), BarrierVersion.current)
+        XCTAssertNil(Doctor.cliVersion(of: "/bin/echo"), "a binary that echoes something that is not a version reports nothing")
+        XCTAssertNil(Doctor.cliVersion(of: "/usr/bin/false"), "a binary that fails reports nothing")
+        XCTAssertNil(Doctor.cliVersion(of: binary + "-does-not-exist"))
+    }
 }

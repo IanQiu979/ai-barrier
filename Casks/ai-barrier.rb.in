@@ -9,9 +9,12 @@ cask "ai-barrier" do
   homepage "https://github.com/IanQiu979/ai-barrier"
 
   app "AI Barrier.app"
-  binary "#{appdir}/AI Barrier.app/Contents/MacOS/ai-barrier", target: "ai-barrier"
 
   caveats <<~EOS
+    The app carries its own copy of the ai-barrier CLI and uses it internally.
+    For an `ai-barrier` command on your PATH, install the formula as well:
+      brew install IanQiu979/tap/ai-barrier
+
     AI Barrier is ad-hoc signed and is not notarized yet.
     On macOS 15 or later, open AI Barrier once, then go to:
       System Settings → Privacy & Security → Security → Open Anyway

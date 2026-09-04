@@ -26,11 +26,69 @@ public enum Doctor {
     }
 
     /// Which directory `which cmd` would pick on this PATH, skipping nothing.
-    static func firstOnPath(_ cmd: String, path: String) -> String? {
+    static func firstOnPath(_ cmd: String, path: String,
+                            isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }) -> String? {
         for dir in path.split(separator: ":").map(String.init) {
-            if FileManager.default.isExecutableFile(atPath: dir + "/" + cmd) { return dir + "/" + cmd }
+            if isExecutable(dir + "/" + cmd) { return dir + "/" + cmd }
         }
         return nil
+    }
+
+    /// Where an installed AI Barrier app keeps its own copy of the CLI. The cask installs the app
+    /// only, so these two copies are independent installs that can drift apart.
+    public static func appCLIPaths(home: String = Paths.home) -> [String] {
+        ["/Applications/AI Barrier.app/Contents/MacOS/ai-barrier",
+         home + "/Applications/AI Barrier.app/Contents/MacOS/ai-barrier"]
+    }
+
+    /// Ask a copy of the CLI what it is. Nil when it cannot be run or says nothing useful.
+    public static func cliVersion(of binary: String) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: binary)
+        p.arguments = ["version"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        guard let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              text.range(of: "^[0-9]+(\\.[0-9]+)*(-[0-9A-Za-z.-]+)?$", options: .regularExpression) != nil else { return nil }
+        return text
+    }
+
+    /// The CLI on PATH and the CLI inside an installed app are two separate installs (formula and
+    /// cask). Report both, and say so loudly when they disagree — `doctor` never repairs either.
+    public static func cliVersionChecks(path: String = ProcessInfo.processInfo.environment["PATH"] ?? "",
+                                        appPaths: [String] = Doctor.appCLIPaths(),
+                                        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) },
+                                        version: (String) -> String? = Doctor.cliVersion(of:)) -> [Check] {
+        var out: [Check] = []
+        let onPath = firstOnPath("ai-barrier", path: path, isExecutable: isExecutable)
+        let pathVersion = onPath.flatMap(version)
+        if let onPath {
+            out.append(Check(pathVersion == nil ? .warn : .info, "cli on PATH",
+                             "\(onPath) (\(pathVersion ?? "version unavailable"))"))
+        } else {
+            out.append(Check(.warn, "cli on PATH", "no ai-barrier on PATH; `brew install IanQiu979/tap/ai-barrier`"))
+        }
+
+        guard let appBinary = appPaths.first(where: isExecutable) else {
+            out.append(Check(.info, "app-bundled cli", "no AI Barrier app installed"))
+            return out
+        }
+        let appVersion = version(appBinary)
+        out.append(Check(appVersion == nil ? .warn : .info, "app-bundled cli",
+                         "\(appBinary) (\(appVersion ?? "version unavailable"))"))
+        guard let pathVersion, let appVersion else { return out }
+        if pathVersion == appVersion {
+            out.append(Check(.pass, "cli versions agree", "both installs are \(pathVersion)"))
+        } else {
+            out.append(Check(.warn, "cli versions differ",
+                             "PATH \(pathVersion) (\(onPath ?? "?")) vs app \(appVersion) (\(appBinary)); update whichever is behind — `brew upgrade ai-barrier` / `brew upgrade --cask ai-barrier`. Doctor changes neither."))
+        }
+        return out
     }
 
     /// Shim checks: the shim dir must be on PATH, and for every shimmed command the shim must be
@@ -276,6 +334,7 @@ public enum Doctor {
         } else {
             out.append(Check(.warn, "config", "no user config; `ai-barrier init --folder <path>`"))
         }
+        out += cliVersionChecks()
         return out
     }
 }

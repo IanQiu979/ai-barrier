@@ -47,9 +47,15 @@ brew install --cask IanQiu979/tap/ai-barrier
 curl -fsSL https://raw.githubusercontent.com/IanQiu979/ai-barrier/main/scripts/install.sh | sh
 ```
 
-The formula builds the CLI from source. The cask installs the ad-hoc-signed app and bundled CLI;
-on macOS 15+, approve its first launch in **System Settings → Privacy & Security → Security → Open
-Anyway**. The shell installer defaults to `~/.local/bin` and does not require `sudo`.
+The formula builds the CLI from source and is the only package that puts `ai-barrier` on your
+PATH. The cask installs just the ad-hoc-signed app, which uses its own bundled copy of the CLI
+internally; the two can be installed together in either order, and removing one leaves the other
+working. On macOS 15+, approve the app's first launch in **System Settings → Privacy & Security →
+Security → Open Anyway**. The shell installer defaults to `~/.local/bin` and does not require
+`sudo`.
+
+`ai-barrier doctor` reports the version and path of the CLI on your PATH and of any app-bundled
+CLI, and warns when they differ so you can update the one that is behind.
 
 Maintainers use `scripts/package-release.sh --version <version>` to create architecture-specific
 CLI/app archives plus the source archive and checksums. `scripts/render-homebrew.sh` turns those
