@@ -38,7 +38,7 @@ public final class Watcher {
     public var openPaths: (pid_t) -> (cwd: String, open: [String]) = { ProcessScanner.openPaths(pid: $0) }
     /// M4: production injects version-based LaunchServices takeover reconciliation. It is a no-op
     /// by default so unit users of Watcher never touch the live registration database.
-    public var takeoverReconciler: () throws -> [Installers.TakeoverRepair] = { [] }
+    public var takeoverReconciler: () throws -> Installers.TakeoverReconciliation = { .init() }
 
     // Vault mode; overridable so tests can simulate a mounted vault without hdiutil.
     public var vaultIsMounted: (String) -> Bool = Vault.isMounted
@@ -50,6 +50,7 @@ public final class Watcher {
     private var lastAccess: [String: Date] = [:]         // cooldown per (tool, path, verb, denied)
     private var reportedSourceFailure = false
     private var reportedTakeoverFailure = false
+    private var reportedTakeoverFailures: Set<String> = []
     private var unattributed = 0
 
     private var knownPids: Set<pid_t> = []
@@ -106,12 +107,19 @@ public final class Watcher {
         ticks += 1
         openPathsCache.removeAll(keepingCapacity: true)
         do {
-            let repairs = try takeoverReconciler()
+            let result = try takeoverReconciler()
             reportedTakeoverFailure = false
-            for repair in repairs {
+            for repair in result.repairs {
                 sink.emit(Event(kind: "takeover-restored", tool: repair.toolId,
                                 detail: "re-registered \(repair.name) takeover after app update \(repair.oldVersion) → \(repair.newVersion)"))
             }
+            // Latch per tool, not per tick: a tool that keeps failing is reported once, and a tool
+            // that starts failing later is still reported even while another one is stuck.
+            for failure in result.failures where !reportedTakeoverFailures.contains(failure.toolId) {
+                sink.emit(Event(kind: "error", tool: failure.toolId,
+                                detail: "takeover repair failed for \(failure.name): \(failure.message)"))
+            }
+            reportedTakeoverFailures = Set(result.failures.map { $0.toolId })
         } catch where !reportedTakeoverFailure {
             reportedTakeoverFailure = true
             sink.emit(Event(kind: "error", detail: "takeover repair failed: \(error)"))

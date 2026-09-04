@@ -456,7 +456,7 @@ final class InstallerTests: XCTestCase {
         let bundle = try Installers.installLauncher(tool: tool, barrier: "/opt/ai-barrier", dir: dir)
         XCTAssertEqual(bundle, dir + "/Fake (AI Barrier).app")
         let exe = try String(contentsOfFile: bundle + "/Contents/MacOS/launch")
-        XCTAssertTrue(exe.contains("exec '/opt/ai-barrier' launch fake"), exe)
+        XCTAssertTrue(exe.contains("exec '/opt/ai-barrier' launch fake -- \"$@\""), exe)
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: bundle + "/Contents/MacOS/launch"))
         let info = try plist(bundle + "/Contents/Info.plist")
         XCTAssertEqual(info["CFBundleIdentifier"] as? String, "dev.ai-barrier.launcher.fake")
@@ -469,10 +469,10 @@ final class InstallerTests: XCTestCase {
     func testLauncherScriptBakesInNonDefaultConfig() {
         let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: "/Applications/Cursor.app")
         let plain = Installers.launcherScript(tool: tool, barrier: "/opt/ai-barrier")
-        XCTAssertEqual(plain, "#!/bin/sh\n# AI Barrier launcher: starts Cursor inside the barrier.\nexec '/opt/ai-barrier' launch cursor\n")
+        XCTAssertEqual(plain, "#!/bin/sh\n# AI Barrier launcher: starts Cursor inside the barrier.\nexec '/opt/ai-barrier' launch cursor -- \"$@\"\n")
         let custom = Installers.launcherScript(tool: tool, barrier: "/opt/ai barrier", configPath: "/tmp/it's/cfg.json", homeOverride: "/tmp/home")
         XCTAssertTrue(custom.contains("export AI_BARRIER_HOME='/tmp/home'"))
-        XCTAssertTrue(custom.contains("exec '/opt/ai barrier' launch cursor --config '/tmp/it'\\''s/cfg.json'"), custom)
+        XCTAssertTrue(custom.contains("exec '/opt/ai barrier' launch cursor --config '/tmp/it'\\''s/cfg.json' -- \"$@\""), custom)
     }
 
     func testTakeoverInstallAndRestoreRoundTrip() throws {
@@ -503,12 +503,14 @@ final class InstallerTests: XCTestCase {
         XCTAssertEqual((info["CFBundleURLTypes"] as? [[String: Any]])?.first?["CFBundleURLSchemes"] as? [String], ["fake"])
         XCTAssertTrue(try String(contentsOfFile: wrapper + "/Contents/MacOS/launch").contains("launch fake"))
 
-        XCTAssertTrue(try Installers.restoreTakeover(tool: tool, dir: dir, runner: runner))
+        XCTAssertEqual(try Installers.restoreTakeover(tool: tool, dir: dir, runner: runner), .restored)
         XCTAssertEqual(Array(calls.suffix(2)), [["-u", wrapper], ["-f", original]])
         XCTAssertFalse(wrapperExistedWhenOriginalWasRegistered, "deleting the same-name wrapper after original registration invalidates name lookup")
         XCTAssertFalse(Paths.exists(wrapper))
         XCTAssertTrue(Paths.exists(original))
-        XCTAssertFalse(try Installers.restoreTakeover(tool: tool, dir: dir, runner: runner))
+        calls.removeAll()
+        XCTAssertEqual(try Installers.restoreTakeover(tool: tool, dir: dir, runner: runner), .recovered)
+        XCTAssertEqual(calls, [["-f", original]], "with no wrapper left, restore still asserts the original registration")
     }
 
     func testTakeoverInstallRollsBackWhenWrapperRegistrationFails() throws {
@@ -612,14 +614,136 @@ final class InstallerTests: XCTestCase {
         calls.removeAll()
 
         try makeFakeApp(original, version: "2")
-        let repairs = try Installers.reconcileTakeovers(config: cfg, dir: dir, runner: runner)
-        XCTAssertEqual(repairs, [.init(toolId: "fake", name: "Fake", oldVersion: "1", newVersion: "2")])
+        let result = Installers.reconcileTakeovers(config: cfg, dir: dir, runner: runner)
+        XCTAssertEqual(result.repairs, [.init(toolId: "fake", name: "Fake", oldVersion: "1", newVersion: "2")])
+        XCTAssertTrue(result.failures.isEmpty)
         XCTAssertEqual(calls, [["-u", original], ["-f", wrapper]])
         XCTAssertEqual(try plist(wrapper + "/Contents/Info.plist")[Installers.takeoverOriginalVersionKey] as? String, "2")
 
         calls.removeAll()
-        XCTAssertTrue(try Installers.reconcileTakeovers(config: cfg, dir: dir, runner: runner).isEmpty)
+        XCTAssertTrue(Installers.reconcileTakeovers(config: cfg, dir: dir, runner: runner).isEmpty)
         XCTAssertTrue(calls.isEmpty, "unchanged versions must not churn LaunchServices")
+    }
+
+    func testReconcileKeepsRepairingLaterToolsAfterOneToolFails() throws {
+        let dir = NSTemporaryDirectory() + "aib-takeover-isolate-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let brokenOriginal = dir + "/Original/Fake.app"
+        let healthyOriginal = dir + "/Original/Other.app"
+        try makeFakeApp(brokenOriginal, version: "1")
+        try makeFakeApp(healthyOriginal, version: "1")
+        let broken = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: brokenOriginal)
+        let healthy = ToolSpec(id: "other", name: "Other", mode: .block, appPath: healthyOriginal)
+        let cfg = Config(protectedFolder: "/tmp/protected", tools: [broken, healthy])
+        let brokenWrapper = try Installers.installTakeover(tool: broken, barrier: "/opt/ai-barrier", dir: dir,
+                                                          runner: { _ in .init(status: 0, output: "") })
+        let healthyWrapper = try Installers.installTakeover(tool: healthy, barrier: "/opt/ai-barrier", dir: dir,
+                                                            runner: { _ in .init(status: 0, output: "") })
+        var calls: [[String]] = []
+        let runner: LaunchServices.Runner = { args in
+            calls.append(args)
+            return .init(status: args == ["-f", brokenWrapper] ? 5 : 0,
+                         output: args == ["-f", brokenWrapper] ? "wrapper registration refused" : "")
+        }
+
+        try makeFakeApp(brokenOriginal, version: "2")
+        try makeFakeApp(healthyOriginal, version: "2")
+        let result = Installers.reconcileTakeovers(config: cfg, dir: dir, runner: runner)
+
+        XCTAssertEqual(result.repairs, [.init(toolId: "other", name: "Other", oldVersion: "1", newVersion: "2")],
+                       "a failing tool must not starve the tools after it")
+        XCTAssertEqual(result.failures.map { $0.toolId }, ["fake"])
+        XCTAssertTrue(result.failures[0].message.contains("wrapper registration refused"), result.failures[0].message)
+        XCTAssertEqual(calls, [["-u", brokenOriginal], ["-f", brokenWrapper], ["-f", brokenOriginal],
+                               ["-u", healthyOriginal], ["-f", healthyWrapper]])
+        XCTAssertEqual(try plist(healthyWrapper + "/Contents/Info.plist")[Installers.takeoverOriginalVersionKey] as? String, "2")
+        XCTAssertEqual(try plist(brokenWrapper + "/Contents/Info.plist")[Installers.takeoverOriginalVersionKey] as? String, "1",
+                       "a failed repair keeps its recorded version so the next tick retries it")
+
+        calls.removeAll()
+        let retry = Installers.reconcileTakeovers(config: cfg, dir: dir, runner: { _ in .init(status: 0, output: "") })
+        XCTAssertEqual(retry.repairs, [.init(toolId: "fake", name: "Fake", oldVersion: "1", newVersion: "2")])
+        XCTAssertTrue(retry.failures.isEmpty)
+    }
+
+    func testRestoreRecoversTheOriginalWhenTheWrapperWasRemovedExternally() throws {
+        let dir = NSTemporaryDirectory() + "aib-restore-recover-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+                                                     runner: { _ in .init(status: 0, output: "") })
+        // Dragged to the Trash by hand: the original is still unregistered from the install above.
+        try FileManager.default.removeItem(atPath: wrapper)
+        var calls: [[String]] = []
+
+        XCTAssertEqual(try Installers.restoreTakeover(tool: tool, dir: dir, runner: { args in
+            calls.append(args)
+            return .init(status: 0, output: "")
+        }), .recovered)
+        XCTAssertEqual(calls, [["-f", original]], "a missing wrapper must still leave the display name resolvable")
+        XCTAssertTrue(Paths.isDirectory(original))
+    }
+
+    func testRestoreOfAnUninstalledToolTouchesNothing() throws {
+        let dir = NSTemporaryDirectory() + "aib-restore-absent-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: dir + "/Original/Fake.app")
+        var called = false
+        XCTAssertEqual(try Installers.restoreTakeover(tool: tool, dir: dir, runner: { _ in
+            called = true
+            return .init(status: 0, output: "")
+        }), Installers.RestoreOutcome.none)
+        XCTAssertFalse(called)
+    }
+
+    func testRestoreRefusesToDeleteAnUnrelatedSameNameApp() throws {
+        let dir = NSTemporaryDirectory() + "aib-restore-collision-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let unrelated = dir + "/Fake.app"
+        try makeFakeApp(unrelated)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        var called = false
+
+        XCTAssertThrowsError(try Installers.restoreTakeover(tool: tool, dir: dir, runner: { _ in
+            called = true
+            return .init(status: 0, output: "")
+        }))
+        XCTAssertFalse(called, "an app we did not install must not be unregistered")
+        XCTAssertTrue(Paths.isDirectory(unrelated), "an app we did not install must not be deleted")
+    }
+
+    /// The wrapper's executable is a generated shell contract between LaunchServices and
+    /// `ai-barrier launch`: run it and assert what the barrier binary actually receives.
+    func testLauncherScriptForwardsDocumentArgumentsToTheBarrier() throws {
+        let dir = NSTemporaryDirectory() + "aib-launcher-argv-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let recorded = dir + "/argv"
+        let recorder = dir + "/ai barrier"
+        try "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '\(recorded)'\n"
+            .write(toFile: recorder, atomically: true, encoding: .utf8)
+        chmod(recorder, 0o755)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: dir + "/Fake.app")
+        let script = dir + "/launch"
+        try Installers.launcherScript(tool: tool, barrier: recorder, configPath: "/tmp/cfg.json")
+            .write(toFile: script, atomically: true, encoding: .utf8)
+        chmod(script, 0o755)
+
+        let document = dir + "/My Report.txt"
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: script)
+        process.arguments = [document, "fake://open/x", "-not-a-flag"]
+        try process.run()
+        process.waitUntilExit()
+
+        XCTAssertEqual(process.terminationStatus, 0)
+        XCTAssertEqual(try String(contentsOfFile: recorded).split(separator: "\n").map(String.init),
+                       ["launch", "fake", "--config", "/tmp/cfg.json", "--", document, "fake://open/x", "-not-a-flag"],
+                       "Open With document paths and URLs must reach the launched app verbatim, after the -- boundary")
     }
 
     func testParseLaunchctlPrint() {
@@ -693,7 +817,7 @@ final class TakeoverWatcherTests: XCTestCase {
         let watcher = Watcher(config: cfg, sink: sink)
         watcher.snapshot = { _ in [] }
         watcher.takeoverReconciler = {
-            [.init(toolId: "cursor", name: "Cursor", oldVersion: "1", newVersion: "2")]
+            .init(repairs: [.init(toolId: "cursor", name: "Cursor", oldVersion: "1", newVersion: "2")])
         }
         watcher.tick()
         XCTAssertEqual(events.first { $0.kind == "takeover-restored" }?.tool, "cursor")
@@ -703,5 +827,39 @@ final class TakeoverWatcherTests: XCTestCase {
         watcher.tick()
         XCTAssertTrue(events.contains { $0.kind == "error" && $0.detail.contains("takeover repair failed") })
         XCTAssertEqual(watcher.ticks, 2, "repair failure must not stop normal enforcement ticks")
+    }
+
+    func testWatcherReportsEachFailingTakeoverOnceAndNeverHidesANewOne() throws {
+        let folder = NSTemporaryDirectory() + "aib-takeover-watch-multi-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let cfg = Config(protectedFolder: folder, tools: [])
+        let sink = EventSink(notify: false)
+        sink.quiet = true
+        var events: [Event] = []
+        sink.onEmit = { events.append($0) }
+        let watcher = Watcher(config: cfg, sink: sink)
+        watcher.snapshot = { _ in [] }
+        func errors() -> [String?] { events.filter { $0.kind == "error" }.map { $0.tool } }
+
+        let cursor = Installers.TakeoverFailure(toolId: "cursor", name: "Cursor", message: "registration refused")
+        let windsurf = Installers.TakeoverFailure(toolId: "windsurf", name: "Windsurf", message: "registration refused")
+        watcher.takeoverReconciler = { .init(failures: [cursor]) }
+        watcher.tick()
+        watcher.tick()
+        XCTAssertEqual(errors(), ["cursor"], "a stuck tool is reported once, not every poll")
+
+        watcher.takeoverReconciler = { .init(failures: [cursor, windsurf]) }
+        watcher.tick()
+        XCTAssertEqual(errors(), ["cursor", "windsurf"], "a newly failing tool must be reported even while another stays stuck")
+
+        watcher.takeoverReconciler = {
+            .init(repairs: [.init(toolId: "cursor", name: "Cursor", oldVersion: "1", newVersion: "2")], failures: [windsurf])
+        }
+        watcher.tick()
+        watcher.takeoverReconciler = { .init(failures: [cursor, windsurf]) }
+        watcher.tick()
+        XCTAssertEqual(errors(), ["cursor", "windsurf", "cursor"], "a tool that recovers and fails again is reported again")
+        XCTAssertEqual(events.filter { $0.kind == "takeover-restored" }.count, 1)
     }
 }

@@ -84,12 +84,18 @@ public enum Installers {
 
     /// The wrapper's executable. A Dock launch carries no shell environment, so a non-default
     /// config path / state dir must be baked in here (mirrors the LaunchAgent).
+    ///
+    /// Everything LaunchServices hands the wrapper is forwarded to the app after `--`: an Open With
+    /// or URL launch arrives as argv on the wrapper's executable, and dropping it would start the
+    /// tool with no document. `--` keeps a document path that begins with a dash out of the
+    /// barrier's own option parsing.
     public static func launcherScript(tool: ToolSpec, barrier: String, configPath: String? = nil, homeOverride: String? = nil) -> String {
         let q = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
         var lines = ["#!/bin/sh", "# AI Barrier launcher: starts \(tool.name) inside the barrier."]
         if let h = homeOverride, !h.isEmpty { lines.append("export AI_BARRIER_HOME=\(q(h))") }
         var cmd = "exec \(q(barrier)) launch \(tool.id)"
         if let c = configPath, !c.isEmpty { cmd += " --config \(q(c))" }
+        cmd += " -- \"$@\""
         lines.append(cmd)
         return lines.joined(separator: "\n") + "\n"
     }
@@ -190,14 +196,28 @@ public enum Installers {
         return wrapper
     }
 
+    public enum RestoreOutcome: Equatable {
+        /// The wrapper was removed and the original re-registered.
+        case restored
+        /// No wrapper was present, so the original was force-registered: takeover state is two-sided
+        /// and a wrapper deleted out of band would otherwise leave the original unregistered forever.
+        case recovered
+        /// Nothing to restore: the tool's app is not on this Mac.
+        case none
+    }
+
     /// Undo a takeover. The wrapper remains installed and is re-registered if restoring the
     /// original fails, so a transient LaunchServices error never leaves the display name dead.
     @discardableResult
     public static func restoreTakeover(tool: ToolSpec, dir: String = launchersDir(),
-                                       runner: LaunchServices.Runner = LaunchServices.run) throws -> Bool {
+                                       runner: LaunchServices.Runner = LaunchServices.run) throws -> RestoreOutcome {
         guard let original = tool.appPath else { throw BarrierError.message("\(tool.id) has no appPath") }
         let wrapper = takeoverLauncherPath(for: tool, dir: dir)
-        guard Paths.exists(wrapper) else { return false }
+        guard Paths.exists(wrapper) else {
+            guard Paths.isDirectory(original) else { return .none }
+            try LaunchServices.require(["-f", original], runner: runner)
+            return .recovered
+        }
         guard isTakeover(tool: tool, dir: dir) else { throw BarrierError.message("refusing to remove unrelated app at \(wrapper)") }
         try LaunchServices.require(["-u", wrapper], runner: runner)
         let backup = dir + "/.\(tool.id)-ai-barrier-restore-\(UUID().uuidString).app"
@@ -212,7 +232,7 @@ public enum Installers {
             throw error
         }
         try FileManager.default.removeItem(atPath: backup)
-        return true
+        return .restored
     }
 
     public static func isTakeover(tool: ToolSpec, dir: String = launchersDir()) -> Bool {
@@ -241,12 +261,40 @@ public enum Installers {
         }
     }
 
+    public struct TakeoverFailure: Equatable {
+        public var toolId: String
+        public var name: String
+        public var message: String
+
+        public init(toolId: String, name: String, message: String) {
+            self.toolId = toolId
+            self.name = name
+            self.message = message
+        }
+    }
+
+    public struct TakeoverReconciliation: Equatable {
+        public var repairs: [TakeoverRepair]
+        public var failures: [TakeoverFailure]
+
+        public init(repairs: [TakeoverRepair] = [], failures: [TakeoverFailure] = []) {
+            self.repairs = repairs
+            self.failures = failures
+        }
+
+        public var isEmpty: Bool { repairs.isEmpty && failures.isEmpty }
+    }
+
     /// Reassert installed takeovers after the original app bundle changes version. App updaters
     /// and later LaunchServices discovery can make the original a candidate again; the recorded
     /// version makes this repair event-driven without churning the registration database per tick.
+    ///
+    /// Failures are per tool, never thrown: one tool whose registration keeps failing must not
+    /// starve the tools after it in the catalog. A failed tool keeps its recorded version, so the
+    /// next tick retries it.
     public static func reconcileTakeovers(config: Config, dir: String = launchersDir(),
-                                          runner: LaunchServices.Runner = LaunchServices.run) throws -> [TakeoverRepair] {
-        var repairs: [TakeoverRepair] = []
+                                          runner: LaunchServices.Runner = LaunchServices.run) -> TakeoverReconciliation {
+        var result = TakeoverReconciliation()
         for tool in config.tools where tool.appPath != nil && isTakeover(tool: tool, dir: dir) {
             let wrapper = takeoverLauncherPath(for: tool, dir: dir)
             guard let original = tool.appPath,
@@ -255,20 +303,24 @@ public enum Installers {
                   let recorded = info[takeoverOriginalVersionKey] as? String,
                   current != recorded else { continue }
             do {
-                try LaunchServices.require(["-u", original], runner: runner)
-                try LaunchServices.require(["-f", wrapper], runner: runner)
+                do {
+                    try LaunchServices.require(["-u", original], runner: runner)
+                    try LaunchServices.require(["-f", wrapper], runner: runner)
+                } catch {
+                    _ = runner(["-f", original])
+                    throw error
+                }
+                // Persist only after the wrapper is registered. If this write fails, the next watcher
+                // tick safely repeats the idempotent repair rather than forgetting unfinished work.
+                info[takeoverOriginalVersionKey] = current
+                let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                try data.write(to: URL(fileURLWithPath: wrapper + "/Contents/Info.plist"), options: .atomic)
+                result.repairs.append(TakeoverRepair(toolId: tool.id, name: tool.name, oldVersion: recorded, newVersion: current))
             } catch {
-                _ = runner(["-f", original])
-                throw error
+                result.failures.append(TakeoverFailure(toolId: tool.id, name: tool.name, message: "\(error)"))
             }
-            // Persist only after the wrapper is registered. If this write fails, the next watcher
-            // tick safely repeats the idempotent repair rather than forgetting unfinished work.
-            info[takeoverOriginalVersionKey] = current
-            let data = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
-            try data.write(to: URL(fileURLWithPath: wrapper + "/Contents/Info.plist"), options: .atomic)
-            repairs.append(TakeoverRepair(toolId: tool.id, name: tool.name, oldVersion: recorded, newVersion: current))
         }
-        return repairs
+        return result
     }
 
     static func appInfo(_ app: String) -> [String: Any]? {

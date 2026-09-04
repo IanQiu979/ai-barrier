@@ -133,8 +133,24 @@ done
 ok 'open -a name path entered the barrier; main and every helper were kernel-denied'
 stop_probes
 
+say 'Open With: a document opened by display name reaches the app through the takeover'
+rm -f "$ROOT"/verdict-* "$ROOT"/argv-*
+DOC="$ROOT/M4 Open With.txt"
+printf '%s\n' 'document body' > "$DOC"
+open -g -a "$NAME" "$DOC"
+i=0
+while test ! -e "$ROOT/argv-ProbeMain" && test "$i" -lt 200; do sleep 0.02; i=$((i + 1)); done
+test -e "$ROOT/argv-ProbeMain" || bad 'document open by name did not start the takeover wrapper'
+printf '%s\n' "$DOC" > "$ROOT/expected-argv"
+cmp -s "$ROOT/expected-argv" "$ROOT/argv-ProbeMain" || {
+    printf 'expected: %s\ngot: %s\n' "$DOC" "$(cat "$ROOT/argv-ProbeMain")" >&2
+    bad 'takeover wrapper did not forward the document path to the app'
+}
+ok 'Open With document path arrived at the barriered app unchanged'
+stop_probes
+
 say 'Undo takeover and prove the original registration is active'
-find "$ROOT" -maxdepth 1 -type f -name 'verdict-*' -delete
+rm -f "$ROOT"/verdict-* "$ROOT"/argv-*
 AI_BARRIER_HOME="$STATE" "$BIN" launcher restore "$TOOL" --config "$CFG"
 test ! -e "$WRAPPER" || bad "restore left the takeover wrapper installed"
 "$LSR" -dump | rg -F "$APP" >/dev/null || bad "restore did not register the scratch original"
@@ -157,7 +173,7 @@ pgrep -f "$APP/Contents/MacOS/Probe" >/dev/null 2>&1 && bad 'scratch helper proc
 ok 'no scratch registration, helper process, wrapper, or Cursor copy remains'
 
 say 'Real Cursor safety check'
-open -Ra Cursor
+open -Rga Cursor
 "$LSR" -dump | rg -q '^path: +/Applications/Cursor\.app' || bad 'real Cursor registration missing'
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Cursor.app/Contents/Info.plist)
 ok "real /Applications/Cursor.app remains registered and untouched at version $version"

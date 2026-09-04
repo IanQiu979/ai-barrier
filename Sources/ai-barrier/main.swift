@@ -357,7 +357,7 @@ func cmdWatch(_ o: Options) {
     }()
     if let home = takeoverHome {
         let launcherDir = Installers.launchersDir(home: home)
-        w.takeoverReconciler = { try Installers.reconcileTakeovers(config: cfg, dir: launcherDir) }
+        w.takeoverReconciler = { Installers.reconcileTakeovers(config: cfg, dir: launcherDir) }
     } else {
         sink.emit(Event(kind: "error", detail: "cannot determine the captain's home; GUI takeover update repair is disabled until the watcher restarts with the protected folder owned by the captain"))
     }
@@ -531,9 +531,14 @@ func cmdLauncher(_ o: Options) {
     case "restore":
         for t in tools {
             do {
-                print((try Installers.restoreTakeover(tool: t))
-                      ? "restored \(t.name): wrapper removed; original registered at \(t.appPath ?? "?")"
-                      : "no takeover for \(t.id)")
+                switch try Installers.restoreTakeover(tool: t) {
+                case .restored:
+                    print("restored \(t.name): wrapper removed; original registered at \(t.appPath ?? "?")")
+                case .recovered:
+                    print("no takeover wrapper for \(t.id); re-registered the original at \(t.appPath ?? "?") so the name resolves again")
+                case .none:
+                    print("no takeover for \(t.id)")
+                }
             } catch { fail("\(error)") }
         }
     default:

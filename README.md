@@ -25,8 +25,9 @@ The enforcement question is answered and both answers are shipped.
   directories it works in. CLI tools only; GUI apps stay on the sandbox + vault.
 * **Every GUI launch path** (M4): `ai-barrier launcher install --takeover` makes the barrier's
   wrapper the LaunchServices result for the app's real name, so Spotlight, `open -a`, and Open
-  With enter the sandbox too. `launcher restore` is the tested undo; the watcher reasserts an
-  installed takeover after the original app's bundle version changes.
+  With enter the sandbox too, with the document or URL the launch carried forwarded to the app.
+  `launcher restore` is the tested undo; the watcher reasserts an installed takeover after the
+  original app's bundle version changes.
 * File permissions/ACLs alone **cannot** do this per *process* on macOS, only per *user*; see
   [docs/FINDINGS.md](docs/FINDINGS.md) for the evidence and the limitations of each layer.
 
@@ -110,10 +111,12 @@ Then:
 
 * `claude …` from any shell now starts inside the barrier (the shim re-enters `ai-barrier run`).
 * Open Cursor / ChatGPT / Claude from the Dock, Spotlight, `open -a`, or Open With. LaunchServices
-  resolves the real display name to a local wrapper that execs `ai-barrier launch <id>`. If the
-  plain app is already running, the wrapper refuses with a banner instead of silently handing off
-  to the unsandboxed instance. Run `ai-barrier launcher restore [tool-id...]` to remove takeover
-  wrappers and immediately restore the original app registrations.
+  resolves the real display name to a local wrapper that execs `ai-barrier launch <id>`, passing on
+  whatever document or URL you opened. If the plain app is already running, the wrapper refuses with
+  a banner instead of silently handing off to the unsandboxed instance. Run
+  `ai-barrier launcher restore [tool-id...]` to remove takeover wrappers and immediately restore the
+  original app registrations; if a wrapper was deleted by hand, restore re-registers the original so
+  the name still resolves.
 * Anything still started outside the barrier (for example, another agent invoking the original
   bundle by its absolute path) is caught by the watcher, which launchd keeps running.
 
