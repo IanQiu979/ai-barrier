@@ -32,6 +32,8 @@ public final class Watcher {
         didSet { if let s = accessSource { ignoredPids.formUnion(s.ownPids) } }
     }
     public var now: () -> Date = Date.init
+    /// Is a configured folder present right now? Replaceable so tests need no real volume.
+    public var folderExists: (String) -> Bool = { Paths.isDirectory($0) }
     /// Open-handle evidence source; replaceable so tests can count fd enumerations.
     public var openPaths: (pid_t) -> (cwd: String, open: [String]) = { ProcessScanner.openPaths(pid: $0) }
 
@@ -52,6 +54,7 @@ public final class Watcher {
     private var alertingTools: Set<String> = []
     private var reportedAccess: Set<String> = []
     private var openPathsCache: [pid_t: (cwd: String, open: [String])] = [:]
+    private var reportedMissingFolders: Set<String> = []
     private var lockedByUs: Set<String> = []
     public private(set) var ticks = 0
 
@@ -109,6 +112,18 @@ public final class Watcher {
 
         for item in config.folders {
             let folder = item.folder
+            // An unmounted external volume stays configured (the CLI says so) but there is nothing
+            // to classify or lock until it appears; reacting anyway logs a `lock failed` error per
+            // poll and pins the menu bar red.
+            guard folderExists(folder) else {
+                if reportedMissingFolders.insert(folder).inserted {
+                    sink.emit(Event(kind: "folder-missing", detail: "\(folder) is unavailable; it remains configured and will be protected when it mounts"))
+                }
+                continue
+            }
+            if reportedMissingFolders.remove(folder) != nil {
+                sink.emit(Event(kind: "folder-available", detail: "\(folder) is available again; protection resumed"))
+            }
             let vault = item.isVault
             var state = FolderTickResult(hits: r.hits)
             var offending: [String: ToolMatcher.Hit] = [:]

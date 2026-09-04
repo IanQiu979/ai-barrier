@@ -1211,6 +1211,7 @@ func usage(exitCode: Int32 = 2) -> Never {
 }
 
 let opts = parse(Array(CommandLine.arguments.dropFirst()))
+if opts.flags.contains("help") { usage(exitCode: 0) }
 switch opts.positional.first ?? "" {
 case "init": cmdInit(opts)
 case "status": cmdStatus(opts)
@@ -1233,6 +1234,6 @@ case "install": cmdInstall(opts)
 case "uninstall": cmdUninstall(opts)
 case "doctor": cmdDoctor(opts)
 case "notify-agent": cmdNotifyAgent(opts)
-case "help", "--help", "-h": usage(exitCode: 0)
+case "help", "-h": usage(exitCode: 0)
 default: usage()
 }

@@ -85,9 +85,9 @@ final class WatcherOpenPathsTests: XCTestCase {
         let home = NSTemporaryDirectory() + "aib-openpaths-\(getpid())"
         setenv("AI_BARRIER_HOME", home, 1)
         defer { unsetenv("AI_BARRIER_HOME"); try? FileManager.default.removeItem(atPath: home) }
-        var cfg = Config(folders: [ProtectedFolder(path: "/tmp/one"),
-                                   ProtectedFolder(path: "/tmp/two"),
-                                   ProtectedFolder(path: "/tmp/three")],
+        let roots = ["one", "two", "three"].map { home + "/" + $0 }
+        for root in roots { try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true) }
+        var cfg = Config(folders: roots.map { ProtectedFolder(path: $0) },
                          tools: [ToolSpec(id: "watched", name: "Watched", mode: .alert, executables: ["snoop"])])
         cfg.watcher.notify = false
         let sink = EventSink(notify: false); sink.quiet = true; sink.postsBanners = false
@@ -97,17 +97,18 @@ final class WatcherOpenPathsTests: XCTestCase {
         w.ignoredPids = []
         w.snapshot = { _ in [ProcessRecord(pid: 4242, ppid: 1, uid: Int(getuid()), name: "snoop", path: "/x/snoop")] }
         var enumerations: [pid_t] = []
+        let cwd = roots[1] + "/work", openFile = roots[2] + "/notes.txt"
         w.openPaths = { pid in
             enumerations.append(pid)
-            return (cwd: "/tmp/two/work", open: ["/tmp/three/notes.txt"])
+            return (cwd: cwd, open: [openFile])
         }
 
         w.tick()
         XCTAssertEqual(enumerations, [4242], "three folders must not mean three fd walks")
         let detected = events.filter { $0.kind == "access-detected" }
         XCTAssertEqual(detected.count, 2, "the cached evidence is still tested against every folder")
-        XCTAssertTrue(detected.contains { $0.detail.contains("cwd=/tmp/two/work") })
-        XCTAssertTrue(detected.contains { $0.detail.contains("open=/tmp/three/notes.txt") })
+        XCTAssertTrue(detected.contains { $0.detail.contains("cwd=" + cwd) })
+        XCTAssertTrue(detected.contains { $0.detail.contains("open=" + openFile) })
 
         w.tick()
         XCTAssertEqual(enumerations, [4242, 4242], "the cache lives for one tick, not forever")
@@ -280,5 +281,86 @@ final class UnlockAllPartialFailureTests: XCTestCase {
         XCTAssertTrue(result.failures[0].recovery.contains("chmod 700 \(gone)"), result.failures[0].recovery)
         XCTAssertEqual(FolderLock.states().map(\.folder), [gone], "the unrestorable record is kept, not silently dropped")
         XCTAssertThrowsError(try FolderLock.unlockAll(), "the throwing helper still reports the failure")
+    }
+}
+
+final class WatcherUnavailableFolderTests: XCTestCase {
+    /// Regression: an unmounted external volume stayed in `folders`, so every tick tried to lock it,
+    /// `FolderLock.lock` threw `not a directory`, and the watcher logged an uncooled `error` event
+    /// ten times a second — which also pins the menu-bar accent red.
+    func testAnAbsentFolderIsInertUntilItAppears() throws {
+        let home = NSTemporaryDirectory() + "aib-absent-\(getpid())-\(UUID().uuidString)"
+        setenv("AI_BARRIER_HOME", home, 1)
+        let present = home + "/present", later = home + "/later"
+        try FileManager.default.createDirectory(atPath: present, withIntermediateDirectories: true)
+        chmod(present, 0o700)
+        defer {
+            unsetenv("AI_BARRIER_HOME")
+            for path in [present, later] { chmod(path, 0o700) }
+            try? FileManager.default.removeItem(atPath: home)
+        }
+
+        var cfg = Config(folders: [ProtectedFolder(path: present), ProtectedFolder(path: later)],
+                         tools: [ToolSpec(id: "mine", name: "Mine", mode: .block, executables: ["offender"])])
+        cfg.watcher.notify = false
+        cfg.watcher.blockAction = .lock
+        let sink = EventSink(notify: false); sink.quiet = true; sink.postsBanners = false
+        var events: [Event] = []
+        sink.onEmit = { events.append($0) }
+        let w = Watcher(config: cfg, sink: sink)
+        w.ignoredPids = []
+        // A real unsandboxed pid: the kernel oracle says it may read either path, present or not.
+        w.snapshot = { _ in [ProcessRecord(pid: getpid(), ppid: 1, uid: Int(getuid()), name: "offender", path: "/x/offender")] }
+
+        for _ in 0..<3 { w.tick() }
+
+        XCTAssertTrue(events.filter { $0.kind == "error" }.isEmpty,
+                      events.filter { $0.kind == "error" }.map(\.detail).joined(separator: "; "))
+        XCTAssertEqual(events.filter { $0.kind == "folder-missing" }.count, 1,
+                       "an unavailable folder is reported once, not once per poll")
+        XCTAssertTrue(FolderLock.isLocked(present), "the folder that is here must still be protected")
+        XCTAssertFalse(FolderLock.isLocked(later))
+        XCTAssertEqual(Set(w.tick().folderStates.keys), [present], "only the available folder is classified")
+        XCTAssertEqual(w.config.folders.map(\.folder), [present, later], "the absent folder stays configured")
+
+        // The volume mounts.
+        try FileManager.default.createDirectory(atPath: later, withIntermediateDirectories: true)
+        chmod(later, 0o700)
+        events.removeAll()
+        let resumed = w.tick()
+        XCTAssertEqual(events.first { $0.kind == "folder-available" }?.detail.contains(later), true)
+        XCTAssertEqual(Set(resumed.folderStates.keys), [present, later])
+        XCTAssertTrue(FolderLock.isLocked(later), "protection resumes as soon as the folder appears")
+
+        XCTAssertEqual(try FolderLock.unlockAll(), 2)
+    }
+}
+
+final class CommandLineHelpTests: XCTestCase {
+    private func run(_ arguments: [String]) throws -> (status: Int32, output: String) {
+        let binary = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("ai-barrier")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binary.path), "ai-barrier is not built beside the tests")
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
+
+    /// Regression: `--help` fell through to the unknown-command branch and exited 2, because the
+    /// parser turns every `--flag` into a flag and the switch only ever saw an empty positional.
+    func testEveryHelpSpellingExitsZeroAndPrintsTheUsage() throws {
+        for spelling in [["help"], ["-h"], ["--help"]] {
+            let result = try run(spelling)
+            XCTAssertEqual(result.status, 0, "ai-barrier \(spelling.joined()) exited \(result.status)\n\(result.output)")
+            XCTAssertTrue(result.output.contains("usage: ai-barrier"), result.output)
+        }
+        let unknown = try run(["definitely-not-a-command"])
+        XCTAssertNotEqual(unknown.status, 0, "an unknown command must still fail")
     }
 }
