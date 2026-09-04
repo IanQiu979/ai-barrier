@@ -526,7 +526,7 @@ func cmdLauncher(_ o: Options) {
             } catch { record(t, error) }
         }
         if made.isEmpty {
-            print("nothing to wrap: no configured tool with an appPath is installed")
+            if failures.isEmpty { print("nothing to wrap: no configured tool with an appPath is installed") }
             finish()
             return
         }

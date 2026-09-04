@@ -568,6 +568,59 @@ final class InstallerTests: XCTestCase {
         XCTAssertNil(Installers.takeoverRecord(toolId: "fake", stateDir: state))
     }
 
+    /// Two faults: the takeover fails *and* rolling the original's registration back fails. The
+    /// display name is now dead, so the record has to survive for `restore` to fix it.
+    func testFailedRollbackKeepsTheEvidenceRestoreNeedsAndSaysSo() throws {
+        let dir = NSTemporaryDirectory() + "aib-rollback-fail-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let state = dir + "/state"
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        let wrapper = dir + "/Fake.app"
+        let broken: LaunchServices.Runner = { args in
+            args == ["-f", wrapper] || args == ["-f", original]
+                ? .init(status: 6, output: "registration refused")
+                : .init(status: 0, output: "")
+        }
+
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+                                                            stateDir: state, runner: broken)) { error in
+            let message = "\(error)"
+            XCTAssertTrue(message.contains("still unregistered"), message)
+            XCTAssertTrue(message.contains("launcher restore fake"), message)
+        }
+        XCTAssertFalse(Paths.exists(wrapper))
+        XCTAssertEqual(Installers.takeoverRecord(toolId: "fake", stateDir: state)?.originalPath, original,
+                       "a failed rollback must not erase the only evidence restore can recover from")
+
+        var calls: [[String]] = []
+        XCTAssertEqual(try Installers.restoreTakeover(tool: tool, dir: dir, stateDir: state, runner: { args in
+            calls.append(args)
+            return .init(status: 0, output: "")
+        }), .recovered)
+        XCTAssertEqual(calls, [["-f", original]], "restore brings the display name back")
+        XCTAssertNil(Installers.takeoverRecord(toolId: "fake", stateDir: state))
+    }
+
+    func testSuccessfulRollbackLeavesNoTakeoverRecordBehind() throws {
+        let dir = NSTemporaryDirectory() + "aib-rollback-clean-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let state = dir + "/state"
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        let wrapper = dir + "/Fake.app"
+
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+                                                            stateDir: state,
+                                                            runner: { args in
+            .init(status: args == ["-f", wrapper] ? 6 : 0, output: "")
+        }))
+        XCTAssertNil(Installers.takeoverRecord(toolId: "fake", stateDir: state),
+                     "a clean rollback leaves nothing for restore to act on")
+    }
+
     func testTakeoverRestoreRollsBackFileAndRegistrationWhenOriginalRegistrationFails() throws {
         let dir = NSTemporaryDirectory() + "aib-restore-fail-\(getpid())"
         defer { try? FileManager.default.removeItem(atPath: dir) }
@@ -632,6 +685,36 @@ final class InstallerTests: XCTestCase {
         _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state",
                                            runner: { _ in .init(status: 0, output: "") })
         XCTAssertTrue(Doctor.launcherChecks(config: cfg, dir: dir).isEmpty)
+    }
+
+    /// `Paths.home` is `NSHomeDirectory()`, so under `sudo` it is root's home. Doctor must inspect
+    /// the captain's `~/Applications`, or the system-mode takeover warning silently never fires.
+    func testDoctorReadsTheCaptainsLauncherDirectoryNotTheInvokingUsers() throws {
+        let dir = NSTemporaryDirectory() + "aib-doctor-home-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let home = dir + "/captain"
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        let cfg = Config(protectedFolder: dir + "/protected", tools: [tool])
+        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier",
+                                           dir: Installers.launchersDir(home: home), stateDir: dir + "/state",
+                                           runner: { _ in .init(status: 0, output: "") })
+        let layout = SystemLayout.harness(root: dir + "/system")
+        try FileManager.default.createDirectory(atPath: (layout.daemonPlistPath as NSString).deletingLastPathComponent,
+                                                withIntermediateDirectories: true)
+        try "daemon".write(toFile: layout.daemonPlistPath, atomically: true, encoding: .utf8)
+        XCTAssertTrue(layout.isInstalled)
+        let account = Account(name: "captain", uid: getuid(), gid: getgid(), home: home)
+
+        let checks = Doctor.run(config: cfg, layout: layout, account: account)
+
+        let warning = checks.first { $0.name == "takeover update repair" }
+        XCTAssertNotNil(warning, "the root daemon's inability to repair takeovers must be reported")
+        XCTAssertEqual(warning?.verdict, .warn)
+        XCTAssertTrue(warning?.detail.contains(Installers.systemModeReconcileLimitation) ?? false, warning?.detail ?? "")
+        XCTAssertNil(checks.first { $0.name == "GUI tools without a Dock launcher" },
+                     "a tool wrapped in the captain's home is not missing a launcher")
     }
 
     func testReconcileTakeoverAfterOriginalBundleVersionChanges() throws {

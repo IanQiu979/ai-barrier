@@ -25,10 +25,16 @@ claims_of() {
         cur == want && /^claimed (UTIs|schemes):/ { print }
     '
 }
+# Exact scheme match, not a substring: `vscode-cursor:` must not read as `cursor:`.
 scheme_owners() {
     "$LSR" -dump | awk -v scheme="$1" '
         /^path:[[:space:]]/ { line = $0; sub(/^path:[[:space:]]*/, "", line); sub(/ \(0x[0-9a-f]+\)$/, "", line); cur = line }
-        /^claimed schemes:/ && index($0, scheme) { print cur }
+        /^claimed schemes:/ {
+            value = $0
+            sub(/^claimed schemes:[[:space:]]*/, "", value)
+            n = split(value, parts, ", ")
+            for (i = 1; i <= n; i++) if (parts[i] == scheme) print cur
+        }
     ' | sort -u
 }
 ok() { printf 'ok: %s\n' "$*"; }
@@ -96,8 +102,11 @@ for key in CFBundleURLTypes UTExportedTypeDeclarations UTImportedTypeDeclaration
 done
 CURSOR_CLAIMS_BEFORE=$(claims_of /Applications/Cursor.app)
 test -n "$CURSOR_CLAIMS_BEFORE" || bad 'could not read the real Cursor claims baseline'
+# Whoever legitimately owns cursor: before this run must still own it, unchanged, throughout.
+CURSOR_SCHEME_BEFORE=$(scheme_owners 'cursor:')
+printf '%s\n' "$CURSOR_SCHEME_BEFORE" | grep -qx /Applications/Cursor.app || bad 'real Cursor does not own the cursor: scheme before the run'
 "$LSR" -f "$APP"
-test "$(scheme_owners 'cursor:')" = /Applications/Cursor.app || bad 'a scratch bundle is competing for the cursor: scheme'
+test "$(scheme_owners 'cursor:')" = "$CURSOR_SCHEME_BEFORE" || bad 'registering the scratch clone changed who owns the cursor: scheme'
 claims_of "$APP" | grep -q '^claimed schemes:' && bad 'scratch clone claims a URL scheme'
 ok "scratch copy registered as $NAME; it claims no URL scheme and real Cursor still owns cursor:"
 
@@ -135,7 +144,7 @@ cmp -s "$ROOT/original-doctypes.plist" "$ROOT/wrapper-doctypes.plist" || bad 'ta
 for key in CFBundleURLTypes UTExportedTypeDeclarations UTImportedTypeDeclarations; do
     /usr/libexec/PlistBuddy -c "Print :$key" "$WRAPPER/Contents/Info.plist" >/dev/null 2>&1 && bad "takeover wrapper declares $key"
 done
-test "$(scheme_owners 'cursor:')" = /Applications/Cursor.app || bad 'the takeover wrapper is competing for the cursor: scheme'
+test "$(scheme_owners 'cursor:')" = "$CURSOR_SCHEME_BEFORE" || bad 'the takeover wrapper changed who owns the cursor: scheme'
 claims_of "$WRAPPER" | grep -q '^claimed schemes:' && bad 'takeover wrapper claims a URL scheme'
 ok 'takeover preserved the original document associations used by Open With and claims no URL scheme'
 open -g -a "$NAME"
@@ -204,7 +213,7 @@ open -Rga Cursor
 "$LSR" -dump | grep -qE '^path: +/Applications/Cursor\.app' || bad 'real Cursor registration missing'
 test "$(claims_of /Applications/Cursor.app)" = "$CURSOR_CLAIMS_BEFORE" \
     || bad 'the real Cursor claimed UTIs or schemes changed during this run'
-test "$(scheme_owners 'cursor:')" = /Applications/Cursor.app || bad 'real Cursor no longer owns the cursor: scheme'
+test "$(scheme_owners 'cursor:')" = "$CURSOR_SCHEME_BEFORE" || bad 'cursor: scheme ownership changed during this run'
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Cursor.app/Contents/Info.plist)
 ok "real /Applications/Cursor.app remains registered and untouched at version $version"
 df -h .

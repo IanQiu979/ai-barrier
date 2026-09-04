@@ -238,7 +238,18 @@ public enum Installers {
             // observation and invalidate the name lookup we just handed back.
             _ = runner(["-u", wrapper])
             try? FileManager.default.removeItem(atPath: wrapper)
-            _ = runner(["-f", original])
+            let rollback = runner(["-f", original])
+            guard rollback.status == 0 else {
+                // The name is now unresolvable. A record is the only thing `restore` can recover
+                // from, so leave one behind and say what has to happen next.
+                try? writeTakeoverRecord(TakeoverRecord(toolId: tool.id, name: tool.name,
+                                                        originalPath: original, wrapperPath: wrapper),
+                                         stateDir: stateDir)
+                let detail = rollback.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                throw BarrierError.message("\(error); rolling back also failed: \(original) is still unregistered "
+                    + "(lsregister -f exited \(rollback.status)\(detail.isEmpty ? "" : ": \(detail)")). "
+                    + "\(tool.name) will not open by name until `ai-barrier launcher restore \(tool.id)` succeeds")
+            }
             removeTakeoverRecord(toolId: tool.id, stateDir: stateDir)
             throw error
         }

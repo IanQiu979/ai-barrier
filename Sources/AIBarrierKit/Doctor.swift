@@ -345,7 +345,8 @@ public enum Doctor {
             out += vaultChecks(config: c)
             out += agentUserChecks(config: c, account: account, grants: Grants.load(path: Grants.path(stateDir: Paths.stateDir(home: account.home))))
             out += shimChecks(config: c)
-            out += launcherChecks(config: c, systemDaemonInstalled: layout.isInstalled)
+            out += launcherChecks(config: c, dir: Installers.launchersDir(home: account.home),
+                                  systemDaemonInstalled: layout.isInstalled)
         } else {
             out.append(Check(.warn, "config", "no user config; `ai-barrier init --folder <path>`"))
         }
