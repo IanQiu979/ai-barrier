@@ -2,7 +2,7 @@ CC ?= cc
 CFLAGS ?= -O2 -g
 CPPFLAGS += -D_GNU_SOURCE -Ilinux/include
 WARNINGS = -Wall -Wextra -Werror -Wformat=2 -Wshadow -Wconversion
-LINUX_SOURCES = linux/main.c linux/config.c linux/proc.c
+LINUX_SOURCES = linux/main.c linux/config.c linux/proc.c linux/landlock.c
 
 .PHONY: all linux linux-static clean test test-config-proc test-landlock test-watcher test-fanotify test-user test-packaging
 

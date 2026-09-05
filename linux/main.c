@@ -7,8 +7,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+extern char **environ;
+
 static void usage(FILE *f) {
-    fprintf(f, "AI Barrier %s (Linux)\nusage: ai-barrier <init|status|version> [options]\n", AIB_VERSION);
+    fprintf(f, "AI Barrier %s (Linux)\nusage: ai-barrier <init|status|run|version> [options]\n", AIB_VERSION);
 }
 
 static const char *value(int argc, char **argv, const char *name) {
@@ -19,6 +21,11 @@ static const char *value(int argc, char **argv, const char *name) {
 static bool flag(int argc, char **argv, const char *name) {
     for (int i = 2; i < argc; i++) if (!strcmp(argv[i], name)) return true;
     return false;
+}
+
+static int passthrough(int argc, char **argv) {
+    for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--")) return i + 1;
+    return argc;
 }
 
 static int load(int argc, char **argv, struct aib_config *cfg, char *path, size_t n) {
@@ -56,7 +63,53 @@ static int cmd_status(int argc, char **argv) {
         if (t) printf("tool=%s pid=%ld uid=%u exe=%s\n", t->id, (long)procs[i].pid, procs[i].uid, procs[i].exe);
     }
     free(procs);
+    int abi = aib_landlock_abi();
+    printf("landlock=%s", abi > 0 ? "available" : "unavailable");
+    if (abi > 0) printf(" abi=%d", abi);
+    putchar('\n');
     return 0;
+}
+
+static int resolve_command(const char *name, char *out, size_t n) {
+    char resolved[PATH_MAX];
+    if (strchr(name, '/')) {
+        if (access(name, X_OK)) return -1;
+        if (!realpath(name, resolved) || strlen(resolved) >= n) return -1;
+        memcpy(out, resolved, strlen(resolved) + 1);
+        return 0;
+    }
+    const char *path = getenv("PATH"); if (!path) path = "/usr/local/bin:/usr/bin:/bin";
+    char *copy = strdup(path), *save = NULL;
+    if (!copy) return -1;
+    for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
+        char p[PATH_MAX];
+        if (snprintf(p, sizeof p, "%s/%s", d, name) >= (int)sizeof p) continue;
+        if (!access(p, X_OK) && realpath(p, resolved) && strlen(resolved) < n) {
+            memcpy(out, resolved, strlen(resolved) + 1); free(copy); return 0;
+        }
+    }
+    free(copy); return -1;
+}
+
+static int cmd_run(int argc, char **argv) {
+    struct aib_config cfg; char path[PATH_MAX], err[512];
+    if (load(argc, argv, &cfg, path, sizeof path)) return 1;
+    int pi = passthrough(argc, argv);
+    if (pi == argc) { fprintf(stderr, "ai-barrier: run requires -- <command> [args]\n"); return 2; }
+    char real[PATH_MAX];
+    if (resolve_command(argv[pi], real, sizeof real)) { fprintf(stderr, "ai-barrier: command not found: %s\n", argv[pi]); return 1; }
+    const char *tool_id = value(argc, argv, "--tool");
+    const struct aib_tool *tool = NULL;
+    if (tool_id) for (size_t i = 0; i < cfg.tool_count; i++) if (!strcmp(tool_id, cfg.tools[i].id)) tool = &cfg.tools[i];
+    if (tool_id && !tool) { fprintf(stderr, "ai-barrier: unknown tool %s\n", tool_id); return 1; }
+    enum aib_mode mode = tool ? tool->mode : AIB_BLOCK;
+    if (mode == AIB_BLOCK && aib_landlock_apply(&cfg, err, sizeof err)) {
+        fprintf(stderr, "ai-barrier: Landlock refused launch: %s\n", err); return 1;
+    }
+    setenv("AI_BARRIER", mode == AIB_BLOCK ? "landlock" : "0", 1);
+    argv[pi] = real;
+    execve(real, &argv[pi], environ);
+    fprintf(stderr, "ai-barrier: exec %s: %s\n", real, strerror(errno)); return 1;
 }
 
 int main(int argc, char **argv) {
@@ -65,5 +118,6 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "help") || !strcmp(argv[1], "--help")) { usage(stdout); return 0; }
     if (!strcmp(argv[1], "init")) return cmd_init(argc, argv);
     if (!strcmp(argv[1], "status")) return cmd_status(argc, argv);
+    if (!strcmp(argv[1], "run")) return cmd_run(argc, argv);
     usage(stderr); return 2;
 }
