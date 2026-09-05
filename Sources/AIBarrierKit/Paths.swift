@@ -27,6 +27,11 @@ public enum Paths {
     /// Retirement handshake state. `browser uninstall` writes it *before* deregistering the native
     /// host, so the extension can still be told to drop its fail-closed state.
     public static var browserRetirementPath: String { stateDir + "/browser-retired.json" }
+    /// The retirement record for a given account, resolved exactly like the manifest the same host
+    /// reads. Deriving it any other way diverges under a custom `AI_BARRIER_HOME`.
+    public static func browserRetirementPath(home: String) -> String {
+        (browserManifestPath(home: home) as NSString).deletingLastPathComponent + "/browser-retired.json"
+    }
 
     public static func expand(_ p: String, home: String = Paths.home) -> String {
         var s = p

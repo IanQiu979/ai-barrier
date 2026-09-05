@@ -223,6 +223,71 @@ final class M6BrowserProtectionTests: XCTestCase {
                         "the host records that the extension was actually told")
     }
 
+    /// review5-1: a retirement record makes the host answer "retired" forever, so it can never be
+    /// left in place while everything else reports healthy.
+    func testDoctorFailsWhileARetirementIsPendingWithTheHostStillRegistered() throws {
+        let root = try scratch("retirement-doctor")
+        let layout = SystemLayout.harness(root: root)
+        let account = Account(name: "captain", uid: getuid(), gid: getgid(), home: root + "/Users/captain")
+        let stateDir = account.home + "/.ai-barrier"
+        try FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        try BrowserHashManifest().save(path: stateDir + "/browser-manifest.json")
+        _ = try BrowserNativeHost.install(binary: root + "/ai-barrier", stateDir: stateDir, home: account.home)
+        XCTAssertFalse(Doctor.browserChecks(layout: layout, account: account, lookup: { _ in account })
+            .contains { $0.name == "browser retirement" }, "nothing is retired yet")
+
+        try BrowserRetirement(retiredAt: Date()).save(path: Paths.browserRetirementPath(home: account.home))
+        let pending = Doctor.browserChecks(layout: layout, account: account, lookup: { _ in account })
+        XCTAssertTrue(pending.contains { $0.verdict == .fail && $0.name == "browser retirement" },
+                      "an announced-but-unfinished retirement must not read as healthy: \(pending.map(\.line))")
+
+        // Finishing the teardown is a legitimate end state, not a failure.
+        _ = BrowserNativeHost.deregister(stateDir: stateDir, home: account.home)
+        let finished = Doctor.browserChecks(layout: layout, account: account, lookup: { _ in account })
+        XCTAssertFalse(finished.contains { $0.verdict == .fail && $0.name == "browser retirement" })
+        XCTAssertTrue(finished.contains { $0.verdict == .info && $0.name == "browser retirement" })
+    }
+
+    func testClearingARetirementDeletesTheRecordSoTheHostStopsAnsweringRetired() throws {
+        let root = try scratch("retirement-clear")
+        let binary = productsDirectory.appendingPathComponent("ai-barrier").path
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binary), "CLI not built")
+        let stateDir = root + "/state"
+        let folder = root + "/Private"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        try Data("protected\n".utf8).write(to: URL(fileURLWithPath: folder + "/a.txt"))
+        try BrowserProtection.refresh(config: Config(folders: [ProtectedFolder(path: folder)], tools: []),
+                                      path: stateDir + "/browser-manifest.json")
+        let record = stateDir + "/browser-retired.json"
+        try BrowserRetirement(retiredAt: Date()).save(path: record)
+        XCTAssertEqual(try nativeHostReply(binary: binary, stateDir: stateDir)["retired"] as? Bool, true)
+
+        BrowserRetirement.clear(path: record)
+
+        XCTAssertFalse(Paths.exists(record), "clearing must delete the record, not just ignore it")
+        let reply = try nativeHostReply(binary: binary, stateDir: stateDir)
+        XCTAssertNil(reply["retired"])
+        XCTAssertEqual(reply["blockedHashes"] as? [String], [try BrowserProtection.sha256(file: folder + "/a.txt")])
+    }
+
+    /// review5-2: the record the daemon writes and the one the host reads must be the same file.
+    func testRetirementPathFollowsTheSameStateDirAsTheManifestUnderACustomHome() throws {
+        let root = try scratch("retirement-path")
+        let home = root + "/Users/captain"
+        let custom = root + "/scratch-state"
+        XCTAssertEqual(Paths.browserRetirementPath(home: home), home + "/.ai-barrier/browser-retired.json")
+        XCTAssertEqual((Paths.browserRetirementPath(home: home) as NSString).deletingLastPathComponent,
+                       (Paths.browserManifestPath(home: home) as NSString).deletingLastPathComponent)
+
+        setenv("AI_BARRIER_HOME", custom, 1)
+        addTeardownBlock { unsetenv("AI_BARRIER_HOME") }
+
+        XCTAssertEqual(Paths.browserRetirementPath, custom + "/browser-retired.json")
+        XCTAssertEqual((Paths.browserRetirementPath as NSString).deletingLastPathComponent,
+                       (Paths.browserManifestPath as NSString).deletingLastPathComponent,
+                       "the host reads both out of one state dir; the writer must not diverge")
+    }
+
     func testDeregisterRemovesBothTheDeclarationAndTheWrapperItPointsAt() throws {
         let root = try scratch("deregister")
         let stateDir = root + "/state"

@@ -439,6 +439,17 @@ public enum Doctor {
         let host = BrowserNativeHost.manifestPath(home: account.home)
         let installed = BrowserNativeHost.installedManifestPath(home: account.home, contents: contents)
         let hostReads = installed ?? Paths.stateDir(home: account.home) + "/browser-manifest.json"
+        // A retirement record makes the native host answer "retired", which clears the extension's
+        // durable state and stops every upload being classified. While the host is still
+        // registered that is upload blocking silently switched off, not a healthy install.
+        let retirementPath = (hostReads as NSString).deletingLastPathComponent + "/browser-retired.json"
+        if let retirement = contents(retirementPath).flatMap({ try? JSONDecoder().decode(BrowserRetirement.self, from: $0) }) {
+            if exists(host) {
+                out.append(Check(.fail, "browser retirement", "\(retirementPath) tells the extension AI Barrier was uninstalled (announced \(retirement.retiredAt)), so it blocks nothing — while the native host is still registered. Run `ai-barrier browser install --extension <BrowserExtension>` to cancel it, or `ai-barrier browser uninstall` to finish removing the host."))
+            } else {
+                out.append(Check(.info, "browser retirement", "AI Barrier's browser boundary was retired (\(retirement.retiredAt)); `ai-barrier browser install --extension <BrowserExtension>` turns it back on"))
+            }
+        }
         if let installed {
             out.append(Check(.pass, "browser native host", "\(host) (reads \(installed))"))
         } else {

@@ -195,6 +195,16 @@ options_snapshot=$(axi snapshot | tr -d '\000')
 printf '%s\n' "$options_snapshot" | rg -q 'Imported 1 blocked hashes' || { echo "options page did not report the imported manifest:"; printf '%s\n' "$options_snapshot"; exit 1; }
 echo "  [PASS] offline manifest import remains available as a fallback"
 
+# The options-page reset is the only recovery when the binary is already gone, and it is the one
+# control that turns upload blocking off — so drive it for real. `confirm` is stubbed because a
+# headless page has nobody to answer the dialog; the phrase gate and the handler are the real
+# subjects here. This runs last: after it, this profile no longer blocks anything.
+assert_eval "RESET_REFUSED_WITHOUT_PHRASE" "async () => {await chrome.storage.local.set({everConfigured:true,blockedHashes:['$PROTECTED_HASH']});window.confirm=()=>true;const input=document.getElementById('reset-phrase'),button=document.getElementById('reset');input.value='not the phrase';input.dispatchEvent(new Event('input',{bubbles:true}));button.click();await new Promise(r=>setTimeout(r,300));const after=await chrome.storage.local.get(['everConfigured','blockedHashes']);return after.everConfigured===true&&Array.isArray(after.blockedHashes)?'RESET_REFUSED_WITHOUT_PHRASE':JSON.stringify(after)}"
+echo "  [PASS] options-page reset refuses without the typed confirmation phrase"
+
+assert_eval "RESET_CLEARED_PROTECTION" "async () => {window.confirm=()=>true;const input=document.getElementById('reset-phrase'),button=document.getElementById('reset');input.value=AIBarrierCore.RESET_PHRASE;input.dispatchEvent(new Event('input',{bubbles:true}));if(button.disabled)return 'button still disabled after typing the phrase';button.click();await new Promise(r=>setTimeout(r,500));const after=await chrome.storage.local.get(['everConfigured','blockedHashes','protectionLog']);const logged=(after.protectionLog||[]).some(e=>e.event==='manual-reset');return after.everConfigured===undefined&&after.blockedHashes===undefined&&logged?'RESET_CLEARED_PROTECTION':JSON.stringify(after)}"
+echo "  [PASS] options-page reset cleared the durable state and recorded it in the protection log"
+
 available_kb=$(df -Pk "$ROOT" | awk 'NR==2 {print $4}')
 [ "$available_kb" -gt "$minimum_kb" ] || { echo "disk floor breached during acceptance"; exit 1; }
-echo "M6 browser acceptance passed: 11 checks"
+echo "M6 browser acceptance passed: 13 checks"

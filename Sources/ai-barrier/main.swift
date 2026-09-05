@@ -186,6 +186,9 @@ func cmdBrowser(_ o: Options) {
         do {
             let manifest = try BrowserProtection.refresh(config: loadConfig(o))
             print("hashed \(manifest.allHashes.count) protected file content\(manifest.allHashes.count == 1 ? "" : "s"); \(manifest.blockedHashes.count) blocked, \(manifest.allowedHashes.count) explicitly granted")
+            if BrowserRetirement.load() != nil {
+                FileHandle.standardError.write(Data("WARNING: a retirement is pending, so the extension is told to stop blocking and none of these hashes reach Chrome.\n         Run `ai-barrier browser install --extension <BrowserExtension>` to cancel it, or `ai-barrier browser uninstall` to finish.\n".utf8))
+            }
             print(Paths.browserManifestPath)
         } catch { fail("\(error)") }
     case "status":
@@ -591,6 +594,10 @@ func cmdInstall(_ o: Options) {
     if Installers.isEphemeralBinary(source) { warnIfEphemeralBinary() }
     var report: SystemInstall.Report
     do {
+        // Installing the barrier again is the opposite of retiring it: a record left by an earlier
+        // `uninstall --system` would otherwise keep the host answering "retired" forever, with the
+        // daemon dutifully writing a manifest nothing reads.
+        BrowserRetirement.clear(path: Paths.browserRetirementPath(home: account.home))
         report = try SystemInstall.installFiles(config: cfg, layout: layout, sourceBinary: source, captain: account.name)
         SystemInstall.retireUserAgent(account: account, report: &report)
         let np = try SystemInstall.installNotifyAgent(layout: layout, account: account)
@@ -618,8 +625,7 @@ func cmdUninstall(_ o: Options) {
         let r = try SystemInstall.uninstall(layout: layout, account: account)
         r.lines.forEach { print("  " + $0) }
         if let account {
-            let retirement = Paths.browserManifestPath(home: account.home)
-                .replacingOccurrences(of: "browser-manifest.json", with: "browser-retired.json")
+            let retirement = Paths.browserRetirementPath(home: account.home)
             if Paths.exists(BrowserNativeHost.manifestPath(home: account.home)), BrowserRetirement.load(path: retirement) == nil {
                 if (try? BrowserRetirement(retiredAt: Date()).save(path: retirement)) != nil {
                     chown(retirement, account.uid, account.gid)
