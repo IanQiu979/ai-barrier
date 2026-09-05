@@ -9,10 +9,51 @@
     });
   }
 
+  // A file the browser cannot hand us as bytes (a very large selection Chrome refuses to allocate,
+  // a file that vanished between selection and read) is a *hashing* failure, not a lost native
+  // host. Both still fail closed where the barrier was configured, but they must not be reported
+  // as the same thing: "reinstall the native host" is useless advice for an unreadable file.
+  class FileHashError extends Error {
+    constructor(file, cause) {
+      super(`could not read ${file?.name || 'the selected file'} to check it (${cause?.message || cause})`);
+      this.name = 'FileHashError';
+      this.fileName = file?.name;
+      this.cause = cause;
+    }
+  }
+
+  function isHashFailure(error) {
+    return error?.name === 'FileHashError';
+  }
+
   async function sha256File(file) {
-    const bytes = await file.arrayBuffer();
-    const digest = await root.crypto.subtle.digest('SHA-256', bytes);
+    let digest;
+    try {
+      const bytes = await file.arrayBuffer();
+      digest = await root.crypto.subtle.digest('SHA-256', bytes);
+    } catch (error) {
+      throw new FileHashError(file, error);
+    }
     return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  // The configured domain list lives in chrome.storage, which is asynchronous, while a change/drop
+  // event is not: seeding from the defaults and awaiting the real list inside the handler lets an
+  // upload on a *custom* configured domain finish propagating before the await resumes, so the
+  // page already holds the File by the time preventDefault() runs. The gate therefore reports
+  // 'pending' until the stored list has been read, and the caller holds the event until then.
+  function createDomainGate({ hostname, defaults, load, onError }) {
+    let state = 'pending';
+    const settle = (domains) => {
+      state = domainMatches(hostname, Array.isArray(domains) ? domains : defaults) ? 'active' : 'inactive';
+    };
+    const ready = Promise.resolve().then(load).then((stored) => {
+      settle(stored?.domains);
+    }).catch((error) => {
+      if (onError) onError(error);
+      settle(defaults);
+    });
+    return { status: () => state, ready };
   }
 
   async function classifyFiles(files, blockedHashes) {
@@ -64,8 +105,8 @@
     return [...log, { at: new Date().toISOString(), ...entry }].slice(-LOG_LIMIT);
   }
 
-  const api = { domainMatches, sha256File, classifyFiles, resolveProtectionState, uploadDisposition,
-                appendProtectionLog, RESET_PHRASE, LOG_LIMIT };
+  const api = { domainMatches, createDomainGate, sha256File, classifyFiles, FileHashError, isHashFailure,
+                resolveProtectionState, uploadDisposition, appendProtectionLog, RESET_PHRASE, LOG_LIMIT };
   root.AIBarrierCore = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

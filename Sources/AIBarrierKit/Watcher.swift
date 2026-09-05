@@ -76,6 +76,14 @@ public final class Watcher {
     private var lockedByUs: Set<String> = []
     private var lastBrowserManifestRefresh: Date?
     private var browserManifestFailureReported = false
+    /// Hashing a protected tree reads every byte of it. Doing that on the tick thread stalls
+    /// offender detection — and therefore the lock/kill reaction — for as long as the scan takes,
+    /// exactly as a blocking resolver would stall `NetworkNoticeMonitor`.
+    private let browserRefreshQueue = DispatchQueue(label: "dev.ai-barrier.browser-manifest")
+    private let browserRefreshGroup = DispatchGroup()
+    private let browserRefreshLock = NSLock()
+    private var browserRefreshRunning = false
+    private var pendingBrowserRefreshResult: Result<Void, Error>?
     /// Reused across refreshes so an unchanged protected file is stat'd, not re-hashed, every cadence.
     private let browserHashCache = BrowserHashCache()
     public private(set) var ticks = 0
@@ -337,18 +345,51 @@ public final class Watcher {
         return r
     }
 
+    /// Join a refresh already in flight. Tests use it so the asynchronous path is the one being
+    /// exercised rather than a synchronous stand-in.
+    public func waitForPendingBrowserRefresh() { browserRefreshGroup.wait() }
+
     private func refreshBrowserManifestIfNeeded() {
+        reportBrowserRefreshResult()
         let instant = now()
         if let last = lastBrowserManifestRefresh,
            instant.timeIntervalSince(last) < browserManifestInterval { return }
+        browserRefreshLock.lock()
+        // A scan slower than the cadence must not queue up behind itself.
+        guard !browserRefreshRunning else { browserRefreshLock.unlock(); return }
+        browserRefreshRunning = true
+        browserRefreshLock.unlock()
         lastBrowserManifestRefresh = instant
-        do {
-            try browserManifestRefresh()
+        let refresh = browserManifestRefresh
+        browserRefreshGroup.enter()
+        browserRefreshQueue.async { [browserRefreshLock, browserRefreshGroup] in
+            let result: Result<Void, Error>
+            do { try refresh(); result = .success(()) } catch { result = .failure(error) }
+            browserRefreshLock.lock()
+            self.pendingBrowserRefreshResult = result
+            self.browserRefreshRunning = false
+            browserRefreshLock.unlock()
+            browserRefreshGroup.leave()
+        }
+    }
+
+    /// Consume the last finished refresh on the tick thread, so the latch that keeps one failing
+    /// refresh from emitting an event every poll stays single-threaded.
+    private func reportBrowserRefreshResult() {
+        browserRefreshLock.lock()
+        let result = pendingBrowserRefreshResult
+        pendingBrowserRefreshResult = nil
+        browserRefreshLock.unlock()
+        switch result {
+        case .success:
             browserManifestFailureReported = false
-        } catch where !browserManifestFailureReported {
+        case .failure(let error):
+            guard !browserManifestFailureReported else { return }
             browserManifestFailureReported = true
             sink.emit(Event(kind: "browser-manifest-error", detail: "could not refresh protected file hashes: \(error)"))
-        } catch {}
+        case nil:
+            break
+        }
     }
 
     /// Root mode: every traced syscall on a path inside the folder becomes one `access` event per

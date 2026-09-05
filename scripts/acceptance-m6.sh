@@ -26,7 +26,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "Running the BrowserExtension unit tests"
-node --test "$ROOT/BrowserExtension/tests/core.test.js"
+node --test "$ROOT/BrowserExtension/tests/core.test.js" "$ROOT/BrowserExtension/tests/content-script.test.js"
 echo "  [PASS] extension core unit tests"
 
 echo "Building AI Barrier"

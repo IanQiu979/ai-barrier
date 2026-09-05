@@ -181,12 +181,16 @@ func cmdSpotlight(_ o: Options) {
 
 func cmdBrowser(_ o: Options) {
     let action = o.positional.dropFirst().first ?? ""
+    // The retirement record has to live where the *installed* native host reads it: its wrapper
+    // bakes in the AI_BARRIER_HOME it was installed with, which a later CLI run need not share.
+    let hostDirectory = o.values["native-host-dir"].map { Paths.expand($0) }
+    let retirementPath = BrowserNativeHost.installedRetirementPath(directory: hostDirectory)
     switch action {
     case "refresh":
         do {
             let manifest = try BrowserProtection.refresh(config: loadConfig(o))
             print("hashed \(manifest.allHashes.count) protected file content\(manifest.allHashes.count == 1 ? "" : "s"); \(manifest.blockedHashes.count) blocked, \(manifest.allowedHashes.count) explicitly granted")
-            if BrowserRetirement.load() != nil {
+            if BrowserRetirement.load(path: retirementPath) != nil {
                 FileHandle.standardError.write(Data("WARNING: a retirement is pending, so the extension is told to stop blocking and none of these hashes reach Chrome.\n         Run `ai-barrier browser install --extension <BrowserExtension>` to cancel it, or `ai-barrier browser uninstall` to finish.\n".utf8))
             }
             print(Paths.browserManifestPath)
@@ -200,7 +204,7 @@ func cmdBrowser(_ o: Options) {
             print("  explicit grants   \(manifest.allowedHashes.count)")
             let native = BrowserNativeHost.manifestPath()
             print("  native host       \(Paths.exists(native) ? native : "not installed — `ai-barrier browser install --extension <BrowserExtension>`")")
-            if let retirement = BrowserRetirement.load() {
+            if let retirement = BrowserRetirement.load(path: retirementPath) {
                 print("  retirement        announced \(retirement.retiredAt)")
                 if retirement.acknowledgedAt == nil {
                     print("                    not yet picked up — open a configured AI page in every Chrome profile running the extension, then `ai-barrier browser uninstall`")
@@ -237,9 +241,12 @@ func cmdBrowser(_ o: Options) {
         }
         warnIfEphemeralBinary()
         do {
-            BrowserRetirement.clear()
+            // Clear the record the currently installed host reads *and* the one the host installed
+            // now will read; a reinstall that moves state dirs must not leave either behind.
+            BrowserRetirement.clear(path: retirementPath)
             let native = try BrowserNativeHost.install(binary: Installers.selfPath(),
-                                                       directory: o.values["native-host-dir"].map { Paths.expand($0) })
+                                                       directory: hostDirectory)
+            BrowserRetirement.clear(path: BrowserNativeHost.installedRetirementPath(directory: hostDirectory))
             print("installed native messaging host: \(native)")
             print("unpacked extension only (nothing was published):")
             print("  1. open chrome://extensions")
@@ -249,12 +256,12 @@ func cmdBrowser(_ o: Options) {
         } catch { fail("\(error)") }
     case "uninstall":
         guard !Paths.isRoot else { fail("retire the Chrome native host as the login user, not root") }
-        let hostDir = o.values["native-host-dir"].map { Paths.expand($0) }
+        let hostDir = hostDirectory
         let declaration = hostDir.map { $0 + "/\(BrowserNativeHost.name).json" } ?? BrowserNativeHost.manifestPath()
         let purge = o.flags.contains("purge")
-        let existing = BrowserRetirement.load()
+        let existing = BrowserRetirement.load(path: retirementPath)
         if existing == nil && !purge && Paths.exists(declaration) {
-            do { try BrowserRetirement(retiredAt: Date()).save() } catch { fail("\(error)") }
+            do { try BrowserRetirement(retiredAt: Date()).save(path: retirementPath) } catch { fail("\(error)") }
             print("announced retirement to the AI Barrier extension; the native host stays registered until it is picked up.")
             print("  1. open a configured AI page (or the extension's options page) once in EVERY Chrome profile that runs the extension,")
             print("     so each one clears its blocking state — the durable flag is per profile, this host declaration is shared")
@@ -266,7 +273,7 @@ func cmdBrowser(_ o: Options) {
                 return
             }
             let removed = BrowserNativeHost.deregister(home: Paths.home, directory: hostDir)
-            BrowserRetirement.clear()
+            BrowserRetirement.clear(path: retirementPath)
             if removed.isEmpty { print("no Chrome native messaging host was registered") }
             removed.forEach { print("removed \($0)") }
             if purge && existing?.acknowledgedAt == nil {
@@ -608,7 +615,8 @@ func cmdInstall(_ o: Options) {
         // Installing the barrier again is the opposite of retiring it: a record left by an earlier
         // `uninstall --system` would otherwise keep the host answering "retired" forever, with the
         // daemon dutifully writing a manifest nothing reads.
-        BrowserRetirement.clear(path: Paths.browserRetirementPath(home: account.home))
+        BrowserRetirement.clear(path: BrowserNativeHost.installedRetirementPath(
+            home: account.home, fallback: Paths.browserRetirementPath(home: account.home)))
         report = try SystemInstall.installFiles(config: cfg, layout: layout, sourceBinary: source, captain: account.name)
         SystemInstall.retireUserAgent(account: account, report: &report)
         let np = try SystemInstall.installNotifyAgent(layout: layout, account: account)
@@ -636,7 +644,8 @@ func cmdUninstall(_ o: Options) {
     // declaration are both still intact: after `SystemInstall.uninstall` the wrapper may point at
     // a deleted binary, and an announcement nothing can serve strands the extension fail-closed.
     if let account {
-        let retirement = Paths.browserRetirementPath(home: account.home)
+        let retirement = BrowserNativeHost.installedRetirementPath(
+            home: account.home, fallback: Paths.browserRetirementPath(home: account.home))
         if Paths.exists(BrowserNativeHost.manifestPath(home: account.home)), BrowserRetirement.load(path: retirement) == nil {
             let hostBinary = BrowserNativeHost.installedBinary(home: account.home)
             if let hostBinary, !Paths.exists(hostBinary) {

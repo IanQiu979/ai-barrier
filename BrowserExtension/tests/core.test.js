@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { domainMatches, sha256File, classifyFiles, resolveProtectionState, uploadDisposition, appendProtectionLog, LOG_LIMIT } = require('../core.js');
+const { domainMatches, createDomainGate, sha256File, classifyFiles, isHashFailure, resolveProtectionState, uploadDisposition, appendProtectionLog, LOG_LIMIT } = require('../core.js');
 
 function file(name, contents) {
   const bytes = new TextEncoder().encode(contents);
@@ -148,4 +148,53 @@ test('the protection log keeps entries in order and stays bounded', () => {
 
   assert.equal(many.length, LOG_LIMIT);
   assert.equal(many[many.length - 1].detail, String(LOG_LIMIT + 9));
+});
+
+test('the domain gate is pending until the stored list is read, so nothing is judged on defaults', async () => {
+  let release;
+  const stored = new Promise((resolve) => { release = () => resolve({ domains: ['ai.internal.example'] }); });
+  const gate = createDomainGate({
+    hostname: 'ai.internal.example',
+    defaults: ['chatgpt.com'],
+    load: () => stored
+  });
+
+  assert.equal(gate.status(), 'pending', 'a custom domain cannot be answered from the defaults');
+  release();
+  await gate.ready;
+  assert.equal(gate.status(), 'active');
+});
+
+test('the domain gate falls back to the defaults when storage fails', async () => {
+  const errors = [];
+  const gate = createDomainGate({
+    hostname: 'chatgpt.com',
+    defaults: ['chatgpt.com'],
+    load: async () => { throw new Error('storage unavailable'); },
+    onError: (error) => errors.push(String(error))
+  });
+
+  await gate.ready;
+  assert.equal(gate.status(), 'active');
+  assert.equal(errors.length, 1);
+
+  const unrelated = createDomainGate({ hostname: 'example.com', defaults: ['chatgpt.com'], load: async () => ({}) });
+  await unrelated.ready;
+  assert.equal(unrelated.status(), 'inactive');
+});
+
+test('a file the browser cannot hand over as bytes is a hash failure, not an unreachable host', async () => {
+  const unreadable = { name: 'huge.bin', arrayBuffer: async () => { throw new Error('Array buffer allocation failed'); } };
+
+  await assert.rejects(() => classifyFiles([unreadable], new Set()), (error) => {
+    assert.equal(isHashFailure(error), true);
+    assert.equal(error.fileName, 'huge.bin');
+    assert.match(error.message, /huge\.bin/);
+    assert.match(error.message, /Array buffer allocation failed/);
+    return true;
+  });
+
+  const ordinary = new Error('native host disconnected');
+  assert.equal(isHashFailure(ordinary), false);
+  assert.equal(typeof await sha256File(file('ok.txt', 'bytes\n')), 'string');
 });

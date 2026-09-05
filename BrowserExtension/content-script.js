@@ -2,12 +2,11 @@
   'use strict';
 
   const defaults = ['chatgpt.com', 'claude.ai', 'gemini.google.com', 'copilot.microsoft.com', 'perplexity.ai'];
-  let active = AIBarrierCore.domainMatches(location.hostname, defaults);
-  const domainsReady = chrome.storage.local.get(['domains']).then((stored) => {
-    const domains = Array.isArray(stored.domains) ? stored.domains : defaults;
-    active = AIBarrierCore.domainMatches(location.hostname, domains);
-  }).catch((error) => {
-    console.error('[AI Barrier] could not load domain settings; using defaults', error);
+  const gate = AIBarrierCore.createDomainGate({
+    hostname: location.hostname,
+    defaults,
+    load: () => chrome.storage.local.get(['domains']),
+    onError: (error) => console.error('[AI Barrier] could not load domain settings; using defaults', error)
   });
 
   const replayed = new WeakSet();
@@ -46,10 +45,7 @@
 
   async function inspect(event) {
     if (replayed.has(event)) return;
-    if (!active) {
-      await domainsReady;
-      if (!active) return;
-    }
+    if (gate.status() === 'inactive') return;
     const input = event.type === 'change' && event.target instanceof HTMLInputElement && event.target.type === 'file'
       ? event.target : null;
     const files = input ? Array.from(input.files || []) : Array.from(event.dataTransfer?.files || []);
@@ -60,6 +56,16 @@
     event.preventDefault();
     event.stopImmediatePropagation();
     if (input) input.value = '';
+    // A configured *custom* domain is only known once storage has been read, and awaiting that
+    // after the event propagates is too late; hold first, then let an unrelated page have its
+    // upload back untouched.
+    if (gate.status() === 'pending') {
+      await gate.ready;
+      if (gate.status() !== 'active') {
+        if (input) replayChange(input, files); else replayDrop(event.target, files);
+        return;
+      }
+    }
     try {
       const state = await chrome.runtime.sendMessage({ type: 'getProtectionState' });
       const disposition = AIBarrierCore.uploadDisposition(state);
@@ -92,8 +98,12 @@
       } catch (storageError) {
         stored = {};
       }
+      // A file that could not be hashed still fails closed where the barrier was configured, but
+      // it is reported as what it is rather than as a missing native host.
       if (stored.everConfigured) {
-        banner(`AI Barrier blocked this upload: protection was configured on this machine but is now unreachable (${error}).`);
+        banner(AIBarrierCore.isHashFailure(error)
+          ? `AI Barrier blocked this upload: ${error.message}, so it could not be checked against protected content.`
+          : `AI Barrier blocked this upload: protection was configured on this machine but is now unreachable (${error}).`);
         return;
       }
       banner(`AI Barrier could not hash this upload (${error}). The file was not classified.`, true);

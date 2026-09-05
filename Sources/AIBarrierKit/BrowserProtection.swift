@@ -130,12 +130,15 @@ public enum BrowserProtection {
             var failures: [String] = []
             for item in config.folders {
                 let id = folderID(for: item.folder)
+                // A source AI Barrier cannot look at right now keeps whatever it is already known
+                // to hold, and a source it has never looked at stays *absent*: an empty array is
+                // the "nothing to protect" answer and would report full coverage to `doctor`.
                 if item.isVault && !isMounted(item.folder) {
-                    folders[id] = old.folderHashes[id] ?? []
+                    if let known = old.folderHashes[id] { folders[id] = known }
                     continue
                 }
                 guard Paths.isDirectory(item.folder) else {
-                    folders[id] = old.folderHashes[id] ?? []
+                    if let known = old.folderHashes[id] { folders[id] = known }
                     continue
                 }
                 let scan = scan(folder: item.folder, cache: cache)
@@ -360,21 +363,37 @@ public enum BrowserNativeHost {
         return nil
     }
 
-    private static func wrapperScript(home: String, contents: (String) -> Data?) -> String? {
-        guard let declaration = contents(manifestPath(home: home)),
+    private static func wrapperScript(home: String, directory: String? = nil,
+                                      contents: (String) -> Data?) -> String? {
+        let declarationPath = (directory.map { $0 + "/\(name).json" }) ?? manifestPath(home: home)
+        guard let declaration = contents(declarationPath),
               let object = try? JSONSerialization.jsonObject(with: declaration) as? [String: Any],
               let wrapperPath = object["path"] as? String else { return nil }
         return contents(wrapperPath).map { String(decoding: $0, as: UTF8.self) }
     }
 
-    public static func installedManifestPath(home: String = Paths.home,
+    public static func installedManifestPath(home: String = Paths.home, directory: String? = nil,
                                              contents: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String? {
-        guard let wrapper = wrapperScript(home: home, contents: contents) else { return nil }
+        guard let wrapper = wrapperScript(home: home, directory: directory, contents: contents) else { return nil }
         for line in wrapper.split(whereSeparator: \.isNewline) where line.hasPrefix("export AI_BARRIER_HOME=") {
             let value = line.dropFirst("export AI_BARRIER_HOME=".count).trimmingCharacters(in: CharacterSet(charactersIn: "'"))
             if !value.isEmpty { return Paths.expand(value, home: home) + "/browser-manifest.json" }
         }
         return Paths.browserManifestPath(home: home)
+    }
+
+    /// Where the *installed* host looks for a retirement record. The wrapper bakes in the
+    /// `AI_BARRIER_HOME` it was installed with, so a later CLI run with a different (or no)
+    /// environment must still write the record the host actually reads, or the retirement is
+    /// announced to a file nothing consults and the handshake can never complete. With no host
+    /// registered there is nothing to announce to, so the caller's own state dir is the answer.
+    public static func installedRetirementPath(home: String = Paths.home, directory: String? = nil,
+                                               fallback: String = Paths.browserRetirementPath,
+                                               contents: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String {
+        guard let manifest = installedManifestPath(home: home, directory: directory, contents: contents) else {
+            return fallback
+        }
+        return (manifest as NSString).deletingLastPathComponent + "/browser-retired.json"
     }
 
     public static func manifestData(hostPath: String) throws -> Data {

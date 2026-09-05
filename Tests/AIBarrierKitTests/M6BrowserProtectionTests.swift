@@ -125,9 +125,12 @@ final class M6BrowserProtectionTests: XCTestCase {
         watcher.browserManifestInterval = 10
 
         watcher.tick()
+        watcher.waitForPendingBrowserRefresh()
         watcher.tick()
+        watcher.waitForPendingBrowserRefresh()
         instant = Date(timeIntervalSince1970: 111)
         watcher.tick()
+        watcher.waitForPendingBrowserRefresh()
 
         XCTAssertEqual(refreshes, 2)
     }
@@ -435,6 +438,157 @@ final class M6BrowserProtectionTests: XCTestCase {
     }
 
     /// Speaks Chrome's stdio framing to the real `browser native-host` command and decodes its reply.
+    /// review7-1: a source that has never been scanned because it was unavailable must stay absent
+    /// from the manifest — an empty array is the "nothing to protect" answer and reports full
+    /// coverage — and it must not become sticky once the source is back but unreadable.
+    func testUnavailableNeverScannedSourcesAreAbsentRatherThanEmpty() throws {
+        let root = try scratch("unavailable-never-scanned")
+        let vaultFolder = root + "/Vault"
+        let unmountedVolume = root + "/Volumes/Archive"
+        let manifestPath = root + "/browser-manifest.json"
+        try FileManager.default.createDirectory(atPath: vaultFolder, withIntermediateDirectories: true)
+        let vault = ProtectedFolder(path: vaultFolder, mode: .closedUntilHuman,
+                                    vault: VaultConfig(image: root + "/Vault.sparsebundle"))
+        let volume = ProtectedFolder(path: unmountedVolume)
+        let config = Config(folders: [vault, volume], tools: [])
+
+        _ = try BrowserProtection.refresh(config: config, path: manifestPath, isMounted: { _ in false })
+
+        var manifest = try BrowserHashManifest.load(path: manifestPath)
+        XCTAssertNil(manifest.folderHashes[BrowserProtection.folderID(for: vaultFolder)],
+                     "a closed vault nobody ever hashed must not be recorded as holding nothing")
+        XCTAssertNil(manifest.folderHashes[BrowserProtection.folderID(for: unmountedVolume)],
+                     "an absent folder nobody ever hashed must not be recorded as holding nothing")
+
+        // Sticky check: the vault is back but unreadable. A remembered empty array would have been
+        // treated as "known hashes" and frozen the folder as covered-but-empty forever.
+        try Data("protected\n".utf8).write(to: URL(fileURLWithPath: vaultFolder + "/a.txt"))
+        XCTAssertEqual(chmod(vaultFolder, 0), 0)
+        addTeardownBlock { chmod(vaultFolder, 0o755) }
+        XCTAssertThrowsError(try BrowserProtection.refresh(config: config, path: manifestPath,
+                                                           isMounted: { _ in true }))
+        manifest = try BrowserHashManifest.load(path: manifestPath)
+        XCTAssertNil(manifest.folderHashes[BrowserProtection.folderID(for: vaultFolder)])
+
+        // Doctor must name both rather than reporting a fully covered install.
+        let account = Account(name: "captain", uid: getuid(), gid: getgid(), home: root + "/Users/captain")
+        let stateDir = account.home + "/.ai-barrier"
+        try FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(atPath: manifestPath, toPath: stateDir + "/browser-manifest.json")
+        setenv("AI_BARRIER_HOME", stateDir, 1)
+        addTeardownBlock { unsetenv("AI_BARRIER_HOME") }
+        _ = try BrowserNativeHost.install(binary: root + "/ai-barrier", stateDir: stateDir, home: account.home)
+        let checks = Doctor.browserChecks(layout: SystemLayout.harness(root: root), account: account,
+                                          lookup: { _ in account }, config: config)
+        let coverage = try XCTUnwrap(checks.first { $0.name == "browser coverage" },
+                                     checks.map(\.line).joined(separator: "\n"))
+        XCTAssertEqual(coverage.verdict, .warn)
+        XCTAssertTrue(coverage.detail.contains(vault.name) && coverage.detail.contains(volume.name),
+                      "both never-scanned sources must be named: \(coverage.line)")
+    }
+
+    /// review7-2: hashing the protected tree must not run on the enforcement tick thread; a slow
+    /// scan would stall offender detection (and the lock/kill reaction) for its whole duration.
+    func testTickDoesNotWaitForTheBrowserManifestRefresh() throws {
+        let config = Config(folders: [ProtectedFolder(path: "/tmp/missing-m6-folder")], tools: [])
+        let sink = EventSink(notify: false)
+        sink.quiet = true
+        let watcher = Watcher(config: config, sink: sink)
+        watcher.snapshot = { _ in [] }
+        watcher.folderExists = { _ in false }
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        watcher.browserManifestRefresh = { started.signal(); release.wait() }
+
+        let ticked = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async { watcher.tick(); ticked.signal() }
+
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success, "the refresh never started")
+        XCTAssertEqual(ticked.wait(timeout: .now() + 5), .success,
+                       "tick must return while the manifest refresh is still hashing")
+        release.signal()
+        watcher.waitForPendingBrowserRefresh()
+    }
+
+    func testABackgroundRefreshFailureIsStillReportedOnceOnALaterTick() {
+        let config = Config(folders: [ProtectedFolder(path: "/tmp/missing-m6-folder")], tools: [])
+        let sink = EventSink(notify: false)
+        sink.quiet = true
+        var events: [Event] = []
+        sink.onEmit = { events.append($0) }
+        let watcher = Watcher(config: config, sink: sink)
+        watcher.snapshot = { _ in [] }
+        watcher.folderExists = { _ in false }
+        var instant = Date(timeIntervalSince1970: 100)
+        watcher.now = { instant }
+        watcher.browserManifestInterval = 10
+        watcher.browserManifestRefresh = { throw BarrierError.message("folder is locked") }
+
+        watcher.tick()
+        watcher.waitForPendingBrowserRefresh()
+        instant = instant.addingTimeInterval(11)
+        watcher.tick()
+        watcher.waitForPendingBrowserRefresh()
+        instant = instant.addingTimeInterval(11)
+        watcher.tick()
+        watcher.waitForPendingBrowserRefresh()
+
+        XCTAssertEqual(events.filter { $0.kind == "browser-manifest-error" }.count, 1,
+                       "one failing refresh must be reported once, not every cadence")
+    }
+
+    /// review7-3: `browser uninstall` must announce the retirement where the *installed* native
+    /// host reads it. The host wrapper bakes in the AI_BARRIER_HOME it was installed with; a later
+    /// CLI run with a different environment that writes its own state dir announces a retirement
+    /// nothing ever serves, and the handshake can then never complete.
+    func testUninstallAnnouncesRetirementWhereTheInstalledHostReadsIt() throws {
+        let root = try scratch("retirement-installed-home")
+        let binary = productsDirectory.appendingPathComponent("ai-barrier").path
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binary), "CLI not built")
+        let hostHome = root + "/host-state"
+        let ambient = root + "/other-state"
+        let hostDir = root + "/native-hosts"
+
+        setenv("AI_BARRIER_HOME", hostHome, 1)
+        let declaration = try BrowserNativeHost.install(binary: binary, stateDir: hostHome,
+                                                       home: root, directory: hostDir)
+        unsetenv("AI_BARRIER_HOME")
+        try BrowserProtection.refresh(config: Config(folders: [], tools: []),
+                                      path: hostHome + "/browser-manifest.json")
+
+        let announced = try runCLI(binary: binary, arguments: ["browser", "uninstall", "--native-host-dir", hostDir],
+                                   home: ambient)
+
+        XCTAssertNotNil(BrowserRetirement.load(path: hostHome + "/browser-retired.json"),
+                        "the record must land in the state dir baked into the host wrapper: \(announced)")
+        XCTAssertFalse(Paths.exists(ambient + "/browser-retired.json"),
+                       "the caller's own state dir is not what the host reads")
+        XCTAssertTrue(Paths.exists(declaration), "the host stays registered until the extension answers")
+
+        // The registered host serves the retirement, which is what unlocks deregistering it.
+        XCTAssertEqual(try nativeHostReply(binary: binary, stateDir: hostHome)["retired"] as? Bool, true)
+        _ = try runCLI(binary: binary, arguments: ["browser", "uninstall", "--native-host-dir", hostDir],
+                       home: ambient)
+        XCTAssertFalse(Paths.exists(declaration), "an acknowledged retirement finishes the teardown")
+    }
+
+    @discardableResult
+    private func runCLI(binary: String, arguments: [String], home: String) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment
+        environment["AI_BARRIER_HOME"] = home
+        process.environment = environment
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        let raw = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return String(decoding: raw, as: UTF8.self)
+    }
+
     private func nativeHostReply(binary: String, stateDir: String) throws -> [String: Any] {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: binary)
