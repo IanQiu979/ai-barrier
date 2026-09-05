@@ -10,7 +10,7 @@
 extern char **environ;
 
 static void usage(FILE *f) {
-    fprintf(f, "AI Barrier %s (Linux)\nusage: ai-barrier <init|status|run|version> [options]\n", AIB_VERSION);
+    fprintf(f, "AI Barrier %s (Linux)\nusage: ai-barrier <init|status|run|watch|version> [options]\n", AIB_VERSION);
 }
 
 static const char *value(int argc, char **argv, const char *name) {
@@ -67,6 +67,7 @@ static int cmd_status(int argc, char **argv) {
     printf("landlock=%s", abi > 0 ? "available" : "unavailable");
     if (abi > 0) printf(" abi=%d", abi);
     putchar('\n');
+    printf("fanotify=%s\n", geteuid() == 0 ? "root-command-available" : "requires-root");
     return 0;
 }
 
@@ -119,5 +120,14 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "init")) return cmd_init(argc, argv);
     if (!strcmp(argv[1], "status")) return cmd_status(argc, argv);
     if (!strcmp(argv[1], "run")) return cmd_run(argc, argv);
+    if (!strcmp(argv[1], "watch")) {
+        struct aib_config cfg; char path[PATH_MAX], err[512];
+        if (load(argc, argv, &cfg, path, sizeof path)) return 1;
+        int rc = flag(argc, argv, "--system")
+            ? aib_fanotify_loop(&cfg, flag(argc, argv, "--once"), err, sizeof err)
+            : aib_watch_poll(&cfg, flag(argc, argv, "--once"), err, sizeof err);
+        if (rc) fprintf(stderr, "ai-barrier: %s\n", err);
+        return rc ? 1 : 0;
+    }
     usage(stderr); return 2;
 }
