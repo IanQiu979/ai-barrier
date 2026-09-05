@@ -705,3 +705,300 @@ point while open).
 2. If the home exposure (§16.1) is unwanted: an `ai` user in its own primary group instead of
    `staff` closes the 750 home entirely; `grant` would then also add traverse entries to `~` and
    `~/Developer`. Not built; one flag and a `dseditgroup` away.
+
+## M4 (2026-09-05): every GUI launch path
+
+The two mechanism spikes were run before implementation. Both stayed inside the captain's hard
+boundary: LaunchServices registration was changed only for throwaway dummy bundles, and Cursor's
+updater was exercised only against APFS-cloned scratch copies of `Cursor.app`. The real
+`/Applications/Cursor.app` was never unregistered, launched, updated or modified.
+
+### 18.1 LaunchServices does prefer the wrapper after takeover, and undo restores the original
+
+Two bundles named `AI Barrier M4 Probe 982b1a.app` were created in a scratch directory. Each had a
+different bundle identifier and an `LSBackgroundOnly` Mach-O executable that wrote either `real`
+or `wrapper` to a marker and exited. This kept the probe headless. The exact registration and
+launch sequence was:
+
+```sh
+LSR=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+"$LSR" -f "$REAL"
+open -g -a 'AI Barrier M4 Probe 982b1a'
+
+"$LSR" -u "$REAL"
+"$LSR" -f "$WRAPPER"
+open -g -a 'AI Barrier M4 Probe 982b1a'
+
+"$LSR" -u "$WRAPPER"
+"$LSR" -f "$REAL"
+open -g -a 'AI Barrier M4 Probe 982b1a'
+```
+
+Real output (the marker names which bundle LaunchServices executed):
+
+```text
+CONTROL LAUNCHED: real
+TAKEOVER LAUNCHED: wrapper
+UNDO LAUNCHED: real
+POST-CLEANUP MATCHES:
+```
+
+Before the first launch, `lsregister -dump` showed the control at its exact scratch path with
+`name` and `displayName` both `AI Barrier M4 Probe 982b1a`; after final unregister, the dump had no
+matching path or identifier. **Answer: yes.** Explicitly unregistering the original and
+force-registering a distinct bundle under the original display name makes `open -a <name>` choose
+the wrapper. Reversing those operations restores the original. Spotlight and Open With use the
+same LaunchServices registration database; the headless `open -a` probe exercises that selection
+without taking focus.
+
+The shipping takeover wrapper also copies the original's `CFBundleDocumentTypes`,
+`CFBundleURLTypes`, and imported/exported UTI declarations. The display-name swap is sufficient
+for Spotlight and `open -a`, but those declarations are what keep the wrapper registered for the
+original's Open With document roles and URL launches. The ordinary suffixed Dock wrapper does not
+copy them, avoiding duplicate Open With entries when takeover is not requested.
+
+A `scheme://` launch is not argv: it arrives as a GetURL Apple Event
+(`kInternetEventClass`/`kAEGetURL`), which is why the original shell wrapper could register a URL
+role but could not service it. The shipping wrapper now contains the compiled
+`ai-barrier-launcher` helper. It forwards argv/open-file document paths, installs a GetURL handler,
+and sends both through `ai-barrier launch <id> -- …`; it runs with a prohibited activation policy
+and never takes focus. Because GetURL is delivered separately from the launch itself, an
+argument-free start waits briefly before it is treated as Spotlight, and a GetURL that arrives
+after that fallback is forwarded as a second `ai-barrier launch` instead of being discarded. The
+same binary in the suffixed Dock wrapper (`takeover: false`, no URL or document claim) takes the
+other branch and `execve`s `ai-barrier launch`, keeping the single-pid chain of §11. The helper is packaged beside `ai-barrier`, and launcher installation fails
+loudly if that sibling binary is missing, so the URL claim and its receiver cannot ship separately.
+
+`scripts/acceptance-m4.sh` strips Cursor's real URL and UTI declarations from its clone, adds the
+unique `aibm4-982b1a:` fixture scheme, and launches that scheme through LaunchServices with
+`open -g`, not by handing the helper a URL string. The probe received the exact URL inside the
+sandbox, document forwarding still matched byte-for-byte, and Cursor's claims stayed unchanged:
+
+```text
+ok: actual URL-scheme launch reached the compiled helper and barrier unchanged
+ok: Open With document path arrived at the barriered app unchanged
+ok: real /Applications/Cursor.app remains registered and untouched at version 3.18.25
+```
+
+Another fixture fact still matters: LaunchServices registered a shell-script app bundle but did
+not execute its script. LaunchServices acceptance fixtures need a real Mach-O executable.
+
+### 18.2 Cursor's own updater did not re-register the replaced scratch bundle
+
+Cursor 3.18.25 ships Squirrel's real `ShipIt` executable at
+`Cursor.app/Contents/Frameworks/Squirrel.framework/Resources/ShipIt`. Two clone-on-write copies of
+the 847 MB app were made with `cp -cR`: an unregistered target and a same-signed update source.
+`ShipItState.plist` is JSON despite its suffix; it named only the scratch URLs and set
+`launchAfterInstallation` false. The probe then ran:
+
+```sh
+"$LSR" -u "$SCRATCH_TARGET"
+"$LSR" -u "$SCRATCH_UPDATE"
+"$LSR" -dump | rg -F "$SCRATCH_TARGET"       # no output
+"$SHIPIT" dev.ai-barrier.m4.shipit.probe "$STATE"
+"$LSR" -dump | rg -F "$SCRATCH_TARGET"       # no output
+```
+
+Real updater output, abbreviated only to the relevant operations:
+
+```text
+Detected this as an install request
+Beginning installation
+Moving bundle from .../target/Cursor.app/ to .../T/dev.ai-barrier.m4.shipit.probe.../Cursor.app
+Moving bundle from .../T/dev.ai-barrier.m4.shipit.probe.../Cursor.app to .../target/Cursor.app/
+Installation completed successfully
+AFTER SHIPIT (scratch target registration):
+TARGET VERSION: 3.18.25
+UPDATE SOURCE EXISTS: no
+```
+
+The exact scratch target path was absent from `lsregister -dump` both before and after the
+successful installation. **Answer: no, not on this measured Squirrel replacement path.** ShipIt
+does not itself register the replacement. M4 still records the installed bundle version and has
+the watcher reassert takeover when that version changes, because filesystem discovery or a future
+updater revision can add the real app back later.
+
+After both spikes, `open -Ra Cursor` succeeded and `lsregister -dump` still showed
+`/Applications/Cursor.app`, identifier `com.todesktop.230313mzl4w4u92`, version `3.18.25`. No
+scratch registration or updater directory remained, and free disk space stayed at 16 GiB.
+
+### 18.3 Name lookup only covers LaunchServices application domains
+
+The first undo acceptance fixture put its scratch original below `/private/tmp`. Restore correctly
+put that exact path back in `lsregister -dump`, but `open -a` could not resolve its display name.
+The location-vs-cache counterfactual was:
+
+```sh
+open -g "$APP"                       # restored /private/tmp bundle, by path
+open -g -a "$NAME"                  # immediately, after 2s, and after 5s
+"$LSR" -f "$APP"
+open -g -a "$NAME"                  # after forced re-registration
+"$LSR" -u "$APP"
+mv "$APP" "$HOME/Applications/$NAME.app"
+"$LSR" -f "$HOME/Applications/$NAME.app"
+open -g -a "$NAME"
+```
+
+Real output:
+
+```text
+ok: restored original launches by path
+Unable to find application named 'Cursor M4 Scratch 982b1a'
+ok: name lookup still fails from /private/tmp after 0s
+Unable to find application named 'Cursor M4 Scratch 982b1a'
+ok: name lookup still fails from /private/tmp after 2s
+Unable to find application named 'Cursor M4 Scratch 982b1a'
+ok: name lookup still fails from /private/tmp after 5s
+Unable to find application named 'Cursor M4 Scratch 982b1a'
+ok: name lookup still fails from /private/tmp after lsregister -f
+ok: same restored original becomes name-resolvable from ~/Applications
+```
+
+This is a location-domain constraint, not asynchronous cache lag and not an undo defect:
+`lsregister -dump` can contain an explicitly registered bundle outside the application domains
+without making it resolvable by `open -a <name>`. Name-based acceptance fixtures must live below
+an application domain such as `~/Applications`; merely force-registering a `/private/tmp` app is
+not sufficient. `scripts/acceptance-m4.sh` therefore keeps both its scratch original (in a
+dedicated subdirectory) and takeover wrapper in the user application domain, while all config,
+state, verdict, and protected-folder data remain under its exact `/private/tmp` scratch root.
+
+### 18.4 The LaunchServices database is per user, so the root daemon cannot repair takeovers
+
+`lsregister` operates on the registration database of the user it runs as, and each uid gets its
+own `confstr(_CS_DARWIN_USER_CACHE_DIR)` tree, mode 700:
+
+```sh
+$ id -un; getconf DARWIN_USER_CACHE_DIR
+Guestyyyyyyyy
+/var/folders/62/t6ydhgg91f3df0jm3k2r0fh80000gp/C/
+$ ls -ld /var/folders/*/*/C | head -3
+drwx------@ 460 Guestyyyyyyyy staff 14720 Sep  4 22:29 /var/folders/62/t6ydhgg91f3df0jm3k2r0fh80000gp/C
+drwx------  380 ianqiulillelund staff 12160 Jul 14 09:39 /var/folders/rl/4v3m4v0d17900205cgwrrd7c0000gn/C
+drwx------   73 root wheel 2336 Sep  4 17:52 /var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C
+$ "$LSR" -dump | grep -c '^path:'
+1137
+```
+
+`install --system` supersedes the per-user LaunchAgent with a root LaunchDaemon, so a takeover
+reasserted from `watch --system` would be applied in root's context, not the captain's. This was
+**not** spiked against the live database — deliberately, since the only way to test it is to mutate
+the captain's real registrations as root. Rather than perform a repair we cannot show reaches the
+captain's Spotlight and `open -a`, and then record it as done by advancing the wrapper's stored
+`CFBundleVersion`, `Installers.reconcileTakeovers` refuses outright when `geteuid() == 0`: it makes
+no `lsregister` call, writes no version, and returns `unsupported`. The watcher states this once as
+a `takeover-repair-unavailable` event, `doctor` raises a `WARN` for every taken-over tool while the
+daemon is installed, and `status` prints the same line. On a system-mode install the captain
+reasserts a takeover after an app update with `ai-barrier launcher install --takeover`. Automatic
+repair is per-user-watcher only; no cross-user privilege mechanism (`launchctl asuser`, `sudo -u`,
+a per-user helper) was added to fake it.
+
+Takeover is also two-sided — a wrapper on disk *and* the original unregistered — and the wrapper
+cannot be the only evidence, because losing it is exactly the case that needs repair. Each
+installed takeover writes `<state dir>/takeovers/<tool>.json`; `restore` force-registers a missing
+wrapper's original only when that record names the same bundle, and otherwise touches no
+registration at all. Without it, a bare `ai-barrier launcher restore` on a Mac that never ran
+`--takeover` would put every catalogued GUI app through `lsregister -f`.
+
+Reinstall is staged beside the live wrapper. Only after the new bundle is complete is the existing
+wrapper moved aside and the replacement registered. If any later step fails, the new bundle is
+unregistered and removed, the previous wrapper is restored and re-registered, and its takeover
+record is never removed. A post-update remedy therefore fails loudly without silently exposing the
+original app.
+
+### 18.5 Recognising the barrier's own wrapper: what it takes, and three things that fail
+
+A takeover wrapper is installed as `~/Applications/<Tool>.app`, so its helper's executable path
+contains the tool's own `pathPatterns` (`/Cursor.app/`). Matching it would report the barrier's
+wrapper as the tool running outside the barrier and apply the block action to the launch it is
+routing *into* the barrier. Three candidate identities were tried and rejected in turn:
+
+1. **"The bundle sits in `~/Applications`."** Fails in the mode that matters most: `watch --system`
+   runs as root, `Paths.home` is then `/var/root`, and the daemon scans every user's processes, so
+   the captain's wrappers stop being recognised exactly where the damage is done as root.
+2. **"The executable is byte-identical to the helper recorded in the wrapper's plist."** The
+   wrapper's copy is made once at install time and nothing re-stages it, so upgrading `ai-barrier`
+   — overwriting `~/.local/bin/ai-barrier-launcher`, or moving it in the Homebrew Cellar — stops
+   every wrapper on the machine from being recognised, and the next Spotlight launch is answered by
+   locking the folder.
+3. **"The executable contains the helper's marker string."** Not an identity at all: a string in a
+   file says nothing about what the file is. Any tool wanting out of the barrier could paste the
+   constant into its own binary, wear the plist keys, and stop being monitored.
+
+What ships is a claim plus a proof. The claim — marker keys, `AIBarrierToolID`, and a matching
+`dev.ai-barrier.launcher.<tool>` bundle identifier — is only what a bundle *says*, and anyone can
+copy it. The proof is **both** of the following, never either alone:
+
+* one of our own install records in the state dir names this exact bundle path. Every wrapper we
+  create is written to `<state dir>/launchers/<tool>.json` (a takeover also leaves its own record) —
+  Dock launcher as much as takeover wrapper, since both are copies of the same helper made once. The
+  root daemon is handed the captain's state dir, since its own is root's; **and**
+* the executable's bytes are what that record proves we put there: byte-for-byte the
+  `ai-barrier-launcher` beside the `ai-barrier` **running the check** (the ordinary case — nothing
+  changed since install), or the sha256 the record captured at install time (the upgrade case —
+  `ai-barrier` moved on and Homebrew may have deleted the old helper's Cellar path, but this
+  wrapper's bytes have not changed).
+
+Neither half is proof by itself, which is why the rule is AND. A record alone would need no forgery
+at all: write access to a path our own record already advertises is enough to overwrite the
+executable in place and stop being monitored, record untouched. Matching bytes alone are equally
+insufficient — a byte-identical copy of the real helper parked at a path we never recorded must not
+verify either. Both adversarial cases are covered by tests in `Tests/AIBarrierKitTests`.
+
+A bundle that claims and cannot prove is *not* excluded: it stays monitored, so impersonation buys
+nothing. `ai-barrier doctor` reports the **takeover** wrapper in that state ("launcher wrapper
+identity"), because that is the bundle the matcher can mis-read as the tool running loose; an
+unprovable Dock launcher is not reported, since its executable matches no catalog `pathPattern` and
+`execve`s away immediately, and a wrapper installed before records existed would otherwise nag on
+every run. An ordinary app the user installed at the same path — `~/Applications/Zed.app`, which
+Zed's own installer offers — makes no claim at all and is ignored entirely.
+
+The same upgrade breaks something worse if left alone: `selfPath()` resolves symlinks, so a Homebrew
+install bakes `…/Cellar/ai-barrier/<version>/bin/ai-barrier` into the wrapper and `brew upgrade`
+deletes exactly that directory. For a taken-over app the wrapper is the only way left to open it by
+name — `lsregister -u` removed the original's — and the failure would surface only on the stderr of
+an `LSUIElement` process nobody reads. The wrapper therefore treats the recorded path as a starting
+point and re-resolves at launch: back up the Cellar to the prefix `bin/ai-barrier` symlink Homebrew
+maintains across versions, then `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, then PATH.
+`ai-barrier doctor` FAILs ("launcher can reach ai-barrier") when none of them resolves.
+
+`ai-barrier-launcher --identity` prints the build marker. That is a diagnostic for a human holding a
+binary; nothing in the matcher or doctor decides anything from it, and it is an explicit lone
+argument rather than an environment variable precisely so a LaunchServices launch can never trip it.
+
+The real upgrade path for this is code-signing identity: once a later milestone ships Developer ID
+signing (today's binaries are unsigned or ad-hoc signed, so there is no stable signing identity to
+check), the wrapper can be identified by signing identity / cdhash, and the Endpoint Security client
+noted in §18.6 can attribute processes the same way instead of by path.
+
+### 18.6 VS Code Copilot was added, then REMOVED from the catalog — an acknowledged deviation
+
+Copilot inside VS Code has no process of its own. It runs in `Code Helper (Plugin).app`, the single
+extension host VS Code shares between *every* installed extension, so a path match on that helper
+would classify a workspace running only Python or ESLint as an AI agent — and with the catalog's
+default `block` mode, chmod-000 the protected folder for a user who has never installed Copilot.
+That is the same rule that keeps `Warp.app` out of the catalog (only its `oz` agent CLI is matched).
+
+No reliable per-extension signal was found: the host's bundle path is shared, and its argv names the
+extension host, not the extension. VS Code Copilot is therefore an explicit coverage gap rather than
+an over-broad entry. Re-adding it requires real evidence of a Copilot-specific helper bundle or argv
+from an actual installation. The GitHub Copilot **CLI** (`copilot`, `@github/copilot`) is unaffected
+and remains catalogued.
+
+**State this plainly when reading the M4 diff:**
+
+1. A `vscode-copilot` ToolSpec *was* added on this branch and then removed again; the catalog now
+   ships four of the five entries M4 called for.
+2. The M4 spec named "VS Code's Copilot agent processes" as a required catalog addition, so this is
+   a real deviation from the written plan, not only from a paraphrase of it.
+3. It is still the correct call, and for a structural reason rather than a preference: Copilot runs
+   inside `Code Helper (Plugin).app`, the *same* extension host process every other VS Code
+   extension runs in. There is no path-matching signal today that names Copilot without also naming
+   — and, in `block` mode, punishing — users of Python, ESLint or any other extension who never
+   installed Copilot. That is how VS Code's extension host architecture works.
+
+The natural revisit point is the Endpoint Security client planned for a later milestone: an ES
+client attributes processes by code-signing identity and can see what a process actually does,
+rather than inferring a tool from its bundle path. Copilot inside a shared host is exactly the case
+that mechanism exists for, so this gap has a known fix path and an owner — it is deferred, not
+abandoned.
+

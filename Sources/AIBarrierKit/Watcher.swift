@@ -36,6 +36,16 @@ public final class Watcher {
     public var folderExists: (String) -> Bool = { Paths.isDirectory($0) }
     /// Open-handle evidence source; replaceable so tests can count fd enumerations.
     public var openPaths: (pid_t) -> (cwd: String, open: [String]) = { ProcessScanner.openPaths(pid: $0) }
+    /// M4: production injects version-based LaunchServices takeover reconciliation. It is a no-op
+    /// by default so unit users of Watcher never touch the live registration database.
+    public var takeoverReconciler: () throws -> Installers.TakeoverReconciliation = { .init() }
+    /// Recognises the barrier's own wrapper bundles. The root daemon scans the captain's processes
+    /// while its own home and state dir are root's, so `watch --system` replaces this with one that
+    /// reads the captain's takeover records; otherwise a wrapper the captain installed before an
+    /// upgrade reads as the tool escaping the barrier and the daemon locks the folder it is opening.
+    public var isBarrierLauncher: (ProcessRecord) -> Bool = Installers.isBarrierLauncherProcess
+    /// How often `takeoverReconciler` may run, in seconds; it is not part of enforcement.
+    public var takeoverReconcileInterval: TimeInterval = 300
 
     // Vault mode; overridable so tests can simulate a mounted vault without hdiutil.
     public var vaultIsMounted: (String) -> Bool = Vault.isMounted
@@ -46,6 +56,10 @@ public final class Watcher {
     private var fdPaths: [String: String] = [:]          // "name.tid:fd" -> path, from open lines
     private var lastAccess: [String: Date] = [:]         // cooldown per (tool, path, verb, denied)
     private var reportedSourceFailure = false
+    private var reportedTakeoverFailure = false
+    private var reportedTakeoverFailures: Set<String> = []
+    private var reportedTakeoverUnsupported = false
+    private var lastTakeoverReconcile: Date?
     private var unattributed = 0
 
     private var knownPids: Set<pid_t> = []
@@ -95,15 +109,50 @@ public final class Watcher {
         public var ejected = false
     }
 
+    /// Reasserting a takeover means parsing app Info.plists and calling `lsregister`, both far too
+    /// expensive for a loop that runs every 100–500 ms — and a bundle version changes a few times a
+    /// year. Poll it on its own coarse interval instead, so enforcement never waits on it.
+    private func reconcileTakeoversIfDue() {
+        let at = now()
+        if let last = lastTakeoverReconcile, at.timeIntervalSince(last) < takeoverReconcileInterval { return }
+        lastTakeoverReconcile = at
+        do {
+            let result = try takeoverReconciler()
+            reportedTakeoverFailure = false
+            if let limitation = result.unsupported, !reportedTakeoverUnsupported {
+                reportedTakeoverUnsupported = true
+                sink.emit(Event(kind: "takeover-repair-unavailable", detail: limitation))
+            }
+            for repair in result.repairs {
+                sink.emit(Event(kind: "takeover-restored", tool: repair.toolId,
+                                detail: "re-registered \(repair.name) takeover after app update \(repair.oldVersion) → \(repair.newVersion)"))
+            }
+            // Latch per tool, not per tick: a tool that keeps failing is reported once, and a tool
+            // that starts failing later is still reported even while another one is stuck.
+            for failure in result.failures where !reportedTakeoverFailures.contains(failure.toolId) {
+                sink.emit(Event(kind: "error", tool: failure.toolId,
+                                detail: "takeover repair failed for \(failure.name): \(failure.message)"))
+            }
+            reportedTakeoverFailures = Set(result.failures.map { $0.toolId })
+        } catch where !reportedTakeoverFailure {
+            reportedTakeoverFailure = true
+            sink.emit(Event(kind: "error", detail: "takeover repair failed: \(error)"))
+        } catch {
+            // Keep enforcing and avoid repeating the same error every poll. A later success clears
+            // the latch, so a new failure is still reported.
+        }
+    }
+
     /// One poll. Events fire on *tool-level* transitions (a Chromium app is a swarm of helper
     /// processes; nobody wants one banner per renderer).
     @discardableResult
     public func tick() -> TickResult {
         ticks += 1
+        reconcileTakeoversIfDue()
         openPathsCache.removeAll(keepingCapacity: true)
         var r = TickResult()
         let procs = snapshot(allUsers ? nil : Int(getuid()))
-        r.hits = ToolMatcher.hits(in: procs, tools: config.tools, ignoring: ignoredPids)
+        r.hits = ToolMatcher.hits(in: procs, tools: config.tools, ignoring: ignoredPids, isBarrierLauncher: isBarrierLauncher)
         processAccessRecords(procs: procs, hits: r.hits, folders: config.folders.map(\.folder))
         let current = Set(r.hits.map { $0.process.pid })
         let previousToolIDs = Set(offendingTools.union(containedTools).union(alertingTools).compactMap(toolID(from:)))

@@ -40,11 +40,13 @@ fi
 
 swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --product AIBarrierApp
 swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --product ai-barrier
+swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --product ai-barrier-launcher
 BIN_DIR=$(swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --show-bin-path)
 
 mkdir -p "$(dirname "$OUTPUT")" "$OUTPUT/Contents/MacOS" "$OUTPUT/Contents/Resources"
 install -m 755 "$BIN_DIR/AIBarrierApp" "$OUTPUT/Contents/MacOS/AI Barrier"
 install -m 755 "$BIN_DIR/ai-barrier" "$OUTPUT/Contents/MacOS/ai-barrier"
+install -m 755 "$BIN_DIR/ai-barrier-launcher" "$OUTPUT/Contents/MacOS/ai-barrier-launcher"
 
 cat > "$OUTPUT/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

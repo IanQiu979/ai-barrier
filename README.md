@@ -1,9 +1,10 @@
 # AI Barrier
 
 Keeps local AI agent tools (Claude Code / Claude desktop, Cursor, ChatGPT desktop, Codex CLI,
-Opencode, Qwen Code, Kimi Code, Pi, Gemini CLI) out of designated folders on macOS. The SwiftUI
-app is a dark-vault control center for folder state, live access verdicts, tool policy and the
-audit log; the CLI exposes the same `AIBarrierKit` enforcement engine.
+Opencode, Qwen Code, Kimi Code, Pi, Gemini CLI, GitHub Copilot CLI, Windsurf, Zed, and Warp's Oz
+agent) out of designated folders on macOS. The SwiftUI app is a
+dark-vault control center for folder state, live access verdicts, tool policy and the audit log;
+the CLI exposes the same `AIBarrierKit` enforcement engine.
 
 The enforcement question is answered and both answers are shipped.
 
@@ -22,6 +23,14 @@ The enforcement question is answered and both answers are shipped.
   and the protected folder is `chmod 700` yours, so it is unreadable **by construction**: no
   watcher, no catalog entry, no sandbox. `ai-barrier grant <project>` hands the agent exactly the
   directories it works in. CLI tools only; GUI apps stay on the sandbox + vault.
+* **Every GUI launch path** (M4): `ai-barrier launcher install --takeover` makes the barrier's
+  wrapper the LaunchServices result for the app's real name, so Spotlight, `open -a`, and Open
+  With enter the sandbox too. Its compiled launcher forwards document paths and handles GetURL
+  Apple Events, so registered URL schemes enter the same barrier path.
+  `launcher restore` is the tested undo; the per-user watcher reasserts an installed takeover after
+  the original app's bundle version changes. LaunchServices registrations are per user, so the root
+  daemon from `install --system` cannot do that repair — reassert it yourself with
+  `launcher install --takeover` after such an app updates ([FINDINGS §18.4](docs/FINDINGS.md)).
 * File permissions/ACLs alone **cannot** do this per *process* on macOS, only per *user*; see
   [docs/FINDINGS.md](docs/FINDINGS.md) for the evidence and the limitations of each layer.
 
@@ -31,7 +40,7 @@ Requires Xcode command line tools (Swift 5.9+). No third-party dependencies.
 
 ```sh
 swift build -c release
-cp .build/release/ai-barrier ~/.local/bin/       # or anywhere on PATH
+cp .build/release/ai-barrier .build/release/ai-barrier-launcher ~/.local/bin/
 swift test                                        # unit tests
 scripts/build-app.sh                              # dist/AI Barrier.app, ad-hoc signed
 ```
@@ -92,7 +101,7 @@ ai-barrier init --folder ~/Documents/Private      # writes ~/.config/ai-barrier/
 ai-barrier check                                  # proves the sandbox denies the folder on this Mac
 ai-barrier shim install                           # ~/.ai-barrier/bin/{claude,cursor,codex,qwen,…} for tools that are installed
 export PATH="$HOME/.ai-barrier/bin:$PATH"         # put it in ~/.zshrc, FIRST on PATH
-ai-barrier launcher install                       # ~/Applications/"Cursor (AI Barrier).app" etc. — drag them to the Dock
+ai-barrier launcher install --takeover            # Spotlight, open -a, Open With, and Dock resolve through the barrier
 ai-barrier autostart install                      # LaunchAgent for the watcher …
 ai-barrier autostart start                        # … started now and at every login
 ai-barrier status                                 # who is running and what the kernel says
@@ -104,12 +113,19 @@ binary's absolute path (the installers warn if it is a build directory).
 Then:
 
 * `claude …` from any shell now starts inside the barrier (the shim re-enters `ai-barrier run`).
-* Open Cursor / ChatGPT / Claude from the "(AI Barrier)" tiles in the Dock. They are ordinary app
-  bundles that exec `ai-barrier launch <id>`; once the app is up the Dock shows it as the real app.
-  If the plain app is already running, the tile refuses with a banner instead of silently handing
-  off to the unsandboxed instance.
-* Anything still started outside the barrier (Spotlight, `open -a`, another agent) is caught by the
-  watcher, which launchd keeps running.
+* Open Cursor / ChatGPT / Claude from the Dock, Spotlight, `open -a`, or Open With. LaunchServices
+  resolves the real display name to a local wrapper whose compiled helper invokes
+  `ai-barrier launch <id>`, passing on the document you opened or the URL from a GetURL Apple Event
+  ([FINDINGS §18.1](docs/FINDINGS.md)). If the plain app is already running, the wrapper refuses with
+  a banner instead of silently handing off to the unsandboxed instance. Run
+  `ai-barrier launcher restore [tool-id...]` to remove takeover wrappers and immediately restore the
+  original app registrations; if a wrapper was deleted by hand, restore re-registers the original so
+  the name still resolves. Restore only ever touches a registration for a tool AI Barrier recorded a
+  takeover for, so running it on a machine that never took anything over changes nothing; it always
+  attempts every selected tool, reports each failure, and exits non-zero if any failed. Reinstalling
+  an existing takeover is transactional: failure restores the previous wrapper and keeps its record.
+* Anything still started outside the barrier (for example, another agent invoking the original
+  bundle by its absolute path) is caught by the watcher, which launchd keeps running.
 
 `scripts/demo.sh` walks through all of it against the real tools.
 
@@ -197,12 +213,13 @@ against the folder, expecting `EACCES`, and against the project, expecting a rea
 | `profile` | Print the generated sandbox profile |
 | `run [--tool <id>] -- <cmd> …` | Run a CLI tool inside the barrier (`block`), or plainly with an event (`alert`/`off`) |
 | `launch <tool-id> [args]` | Start a GUI app inside the barrier (adds `--no-sandbox` for Electron/Chromium apps); refuses if an unsandboxed instance is already running |
-| `shim install\|remove\|path` | PATH shims so `claude`, `cursor`, `cursor-agent`, `codex`, `opencode`, `qwen`, `kimi`, `pi`, `gemini` always enter the barrier (only for tools that are installed) |
-| `launcher install\|remove [id…]` | Wrapper `.app` bundles in `~/Applications` to pin in the Dock |
+| `shim install\|remove\|path` | PATH shims so `claude`, `cursor`, `cursor-agent`, `codex`, `opencode`, `qwen`, `kimi`, `pi`, `gemini`, `copilot`, `windsurf`, `zed`, and `oz` always enter the barrier (only for tools that are installed) |
+| `launcher install [--takeover] [id…]` | Wrapper `.app` bundles in `~/Applications`; `--takeover` registers them under each real app name for Spotlight, `open -a`, and Open With |
+| `launcher remove [id…]` / `launcher restore [id…]` | Remove ordinary Dock wrappers / undo takeover and restore original LaunchServices registration |
 | `autostart install\|start\|stop\|remove\|status` | LaunchAgent (`~/Library/LaunchAgents/dev.ai-barrier.watch.plist`) that runs `watch` at login and on volume mount; log in `~/Library/Logs/ai-barrier/watch.log` |
 | `install --system [--config <p>] [--user <login>]` | (sudo) Root LaunchDaemon `/Library/LaunchDaemons/dev.ai-barrier.watch.plist`, root-owned binary/config/state, `fs_usage` read attribution, per-user notify agent; supersedes `autostart` |
 | `uninstall --system` | (sudo) Stop and remove the system install, restoring the folder's owner/mode if locked |
-| `doctor` | Ownership of every root-owned piece, daemon state, shim order on PATH, catalogued tools installed but not shimmed, PATH-vs-app CLI version drift; exit 1 on any FAIL |
+| `doctor` | Ownership of every root-owned piece, daemon state, shim order on PATH, catalogued tools installed but not shimmed, launcher wrappers that cannot be proven ours or can no longer reach `ai-barrier`, PATH-vs-app CLI version drift; exit 1 on any FAIL |
 | `version` | Print the version this binary reports (also `--version`) |
 | `notify-agent [--log <p>]` | What the per-user LaunchAgent runs: tails the daemon's `events.log` and posts its banners |
 | `watch [--once] [--action lock\|kill] [--ignore-pid N] [--no-notify] [--launchd]` | The fallback watcher (`--launchd`: exit 0 and park when the config/folder is missing) |
@@ -216,7 +233,8 @@ against the folder, expecting `EACCES`, and against the project, expecting a rea
 | `grant <dir> …` / `revoke <dir> … \| --all` | ACL entries giving the agent user a project tree (inherited by new files; you keep write on what it creates), recorded in `~/.ai-barrier/grants.json` |
 
 `--config <path>` or `AI_BARRIER_CONFIG` overrides the config location; `AI_BARRIER_HOME`
-overrides the state dir (`~/.ai-barrier`: shims, lock state, `events.log`). `--system-root <dir>` /
+overrides the state dir (`~/.ai-barrier`: shims, lock state, `events.log`, and the launcher/takeover
+install records `launcher restore` needs). `--system-root <dir>` /
 `AI_BARRIER_SYSTEM_ROOT` prefixes every system-install path and suffixes the launchd labels with
 `.harness`; it exists for `scripts/acceptance-m1.sh`, not for real installs.
 
@@ -280,7 +298,7 @@ processes are visible.
 * Lock the folder for the tool but not for you. The lock is `chmod 000`, which no same-user
   mechanism can scope per process. What the build does instead: lifts the lock within ~100 ms of
   the tool exiting, lets `kill`-action tools avoid the lock entirely, and makes the sandboxed
-  launch the default path (shims, Dock tiles, LaunchAgent) so the lock rarely fires. On a Mac that
+  launch the default path (shims, launcher wrappers, LaunchAgent) so the lock rarely fires. On a Mac that
   deliberately runs other agents (e.g. Codex or Claude Code lanes started by automation), those
   keep the folder locked for as long as they run unless they are started through the shims or set
   to `alert`; see [docs/FINDINGS.md](docs/FINDINGS.md) §11.
@@ -290,6 +308,11 @@ processes are visible.
   the folder match is reliable and the file name may be cut).
 * Protect a folder hard-linked elsewhere, the whole home/disk, OS-level AI (Spotlight, Apple
   Intelligence), or browser/cloud AI. Those broader surfaces remain out of scope.
+* Catalogue **VS Code Copilot**. It has no process of its own — it runs inside
+  `Code Helper (Plugin).app`, the one extension host VS Code shares with every installed extension
+  — so no path match names Copilot without also treating an ESLint or Python workspace as an AI
+  agent. It is left out rather than shipped over-broad
+  ([FINDINGS §18.6](docs/FINDINGS.md)); the GitHub Copilot **CLI** is catalogued as usual.
 * Chromium apps run inside the barrier lose their *internal* renderer sandbox (`--no-sandbox`).
 
 Details and evidence: [docs/FINDINGS.md](docs/FINDINGS.md).

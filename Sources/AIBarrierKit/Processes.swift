@@ -87,8 +87,20 @@ public enum ProcessScanner {
 }
 
 public enum ToolMatcher {
-    /// Which configured tool (if any) a process belongs to. Pure function; testable.
-    public static func match(_ p: ProcessRecord, tools: [ToolSpec]) -> ToolSpec? {
+    /// Which configured tool (if any) a process belongs to.
+    ///
+    /// A takeover wrapper lives at `~/Applications/<Tool>.app`, so its helper's executable path
+    /// contains the tool's own `pathPatterns` and would otherwise be reported as the tool running
+    /// outside the barrier — on the very launch the wrapper exists to route *through* the barrier.
+    /// `isBarrierLauncher` recognises the barrier's own bundles by the marker `installLauncher`
+    /// writes, so the exclusion holds however long the helper lives.
+    public static func match(_ p: ProcessRecord, tools: [ToolSpec],
+                             isBarrierLauncher: (ProcessRecord) -> Bool = Installers.isBarrierLauncherProcess) -> ToolSpec? {
+        guard let tool = matchIgnoringLaunchers(p, tools: tools) else { return nil }
+        return isBarrierLauncher(p) ? nil : tool
+    }
+
+    private static func matchIgnoringLaunchers(_ p: ProcessRecord, tools: [ToolSpec]) -> ToolSpec? {
         // For an interpreter the script stands in for the executable: `node ~/.npm-global/bin/qwen`
         // matches executables by the script's basename and pathPatterns by the script's path in
         // both its literal and symlink-resolved forms (the npm bin symlink points into the package).
@@ -110,10 +122,11 @@ public enum ToolMatcher {
         public let tool: ToolSpec
     }
 
-    public static func hits(in procs: [ProcessRecord], tools: [ToolSpec], ignoring: Set<pid_t> = []) -> [Hit] {
+    public static func hits(in procs: [ProcessRecord], tools: [ToolSpec], ignoring: Set<pid_t> = [],
+                            isBarrierLauncher: (ProcessRecord) -> Bool = Installers.isBarrierLauncherProcess) -> [Hit] {
         procs.compactMap { p in
             if ignoring.contains(p.pid) { return nil }
-            guard let t = match(p, tools: tools), t.mode != .off else { return nil }
+            guard let t = match(p, tools: tools, isBarrierLauncher: isBarrierLauncher), t.mode != .off else { return nil }
             return Hit(process: p, tool: t)
         }
     }

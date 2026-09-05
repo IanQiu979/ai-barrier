@@ -8,8 +8,9 @@ class AiBarrier < Formula
 
   def install
     system "swift", "build", "-c", "release", "--disable-sandbox", "--product", "ai-barrier"
+    system "swift", "build", "-c", "release", "--disable-sandbox", "--product", "ai-barrier-launcher"
     bin_path = Utils.safe_popen_read("swift", "build", "-c", "release", "--show-bin-path").strip
-    bin.install "#{bin_path}/ai-barrier"
+    bin.install "#{bin_path}/ai-barrier", "#{bin_path}/ai-barrier-launcher"
   end
 
   test do

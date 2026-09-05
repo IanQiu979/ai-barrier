@@ -38,8 +38,10 @@ ACTUAL=$(/usr/bin/shasum -a 256 "$TMP/ai-barrier.tar.gz" | awk '{print $1}')
 test "$ACTUAL" = "$EXPECTED" || { echo "checksum verification failed for $ARCHIVE_NAME" >&2; exit 1; }
 tar -xzf "$TMP/ai-barrier.tar.gz" -C "$TMP"
 test -x "$TMP/ai-barrier/bin/ai-barrier" || { echo "archive does not contain ai-barrier/bin/ai-barrier" >&2; exit 1; }
+test -x "$TMP/ai-barrier/bin/ai-barrier-launcher" || { echo "archive does not contain ai-barrier/bin/ai-barrier-launcher" >&2; exit 1; }
 mkdir -p "$PREFIX/bin"
 install -m 755 "$TMP/ai-barrier/bin/ai-barrier" "$PREFIX/bin/ai-barrier"
+install -m 755 "$TMP/ai-barrier/bin/ai-barrier-launcher" "$PREFIX/bin/ai-barrier-launcher"
 
 echo "Installed AI Barrier $VERSION at $PREFIX/bin/ai-barrier"
 case ":${PATH:-}:" in

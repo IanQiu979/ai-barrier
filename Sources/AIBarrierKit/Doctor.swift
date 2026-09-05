@@ -191,9 +191,64 @@ public enum Doctor {
         return out
     }
 
-    public static func launcherChecks(config: Config) -> [Check] {
-        let missing = config.tools.filter { $0.mode != .off && $0.appPath != nil && $0.isInstalled && !Paths.exists(Installers.launcherPath(for: $0)) }.map { $0.id }
-        return missing.isEmpty ? [] : [Check(.info, "GUI tools without a Dock launcher", missing.joined(separator: ", ") + " — `ai-barrier launcher install`")]
+    public static func launcherChecks(config: Config, dir: String = Installers.launchersDir(),
+                                      systemDaemonInstalled: Bool = false,
+                                      identity: (String) -> Installers.LauncherIdentity
+                                          = { Installers.launcherIdentity(ofExecutable: $0) },
+                                      barrierReachable: (String) -> Bool
+                                          = { LauncherInvocation(barrier: $0, toolId: "").resolvedBarrier() != nil }) -> [Check] {
+        var out: [Check] = []
+        // Only the takeover wrapper, and only when it wears our plist keys and cannot be proven
+        // ours: either its executable is no longer the helper, or something is impersonating it. It
+        // sits inside the real app's bundle name, so the matcher — which does not trust it — reads
+        // its launches as the tool running loose; say why before the watcher does. The Dock
+        // launcher's executable matches no catalog `pathPattern` and `execve`s away immediately, so
+        // an unprovable one (a wrapper installed before this release wrote install records, say)
+        // costs nothing and must not be nagged about. An ordinary app installed at the same path
+        // (`~/Applications/Zed.app`) is `.foreign` and none of the barrier's business.
+        let unverified = config.tools.filter { tool in
+            let bundle = Installers.takeoverLauncherPath(for: tool, dir: dir)
+            return Paths.exists(bundle) && identity(bundle + "/Contents/MacOS/launch") == .unverified
+        }.map { $0.id }
+        if !unverified.isEmpty {
+            out.append(Check(.warn, "launcher wrapper identity",
+                             "\(unverified.joined(separator: ", ")): a bundle at the takeover wrapper path claims to be an AI Barrier launcher "
+                                + "but cannot be proven one, so the watcher treats its launches as the tool running outside the barrier — "
+                                + "reinstall with `ai-barrier launcher install --takeover`, or remove the bundle if you did not install it"))
+        }
+        // A wrapper whose `ai-barrier` it cannot find opens nothing, and for a taken-over app there
+        // is no other way left to open it by name: `lsregister -u` removed the original. The helper
+        // looks past its recorded path, so this fires only when nothing resolves at all.
+        let unreachable = config.tools.filter { tool in
+            [Installers.takeoverLauncherPath(for: tool, dir: dir), Installers.launcherPath(for: tool, dir: dir)]
+                .contains { bundle in
+                    guard Paths.exists(bundle),
+                          let info = Installers.appInfo(bundle),
+                          let recorded = info[Installers.launcherBarrierPathKey] as? String else { return false }
+                    return !barrierReachable(recorded)
+                }
+        }.map { $0.id }
+        if !unreachable.isEmpty {
+            out.append(Check(.fail, "launcher can reach ai-barrier",
+                             "\(unreachable.joined(separator: ", ")): the wrapper's ai-barrier is gone and no install location has one "
+                                + "(an upgrade can move it), so opening the app by name does nothing — "
+                                + "reinstall with `ai-barrier launcher install [--takeover]`"))
+        }
+        let missing = config.tools.filter {
+            $0.mode != .off && $0.appPath != nil && $0.isInstalled
+                && !Paths.exists(Installers.launcherPath(for: $0, dir: dir))
+                && !Installers.isTakeover(tool: $0, dir: dir)
+        }.map { $0.id }
+        if !missing.isEmpty {
+            out.append(Check(.info, "GUI tools without a Dock launcher", missing.joined(separator: ", ") + " — `ai-barrier launcher install`"))
+        }
+        // The root daemon replaces the per-user watcher, and its lsregister calls would land in
+        // root's registration database, so nothing reasserts these takeovers after an app update.
+        let takenOver = config.tools.filter { $0.appPath != nil && Installers.isTakeover(tool: $0, dir: dir) }.map { $0.id }
+        if systemDaemonInstalled, !takenOver.isEmpty {
+            out.append(Check(.warn, "takeover update repair", "\(takenOver.joined(separator: ", ")): \(Installers.systemModeReconcileLimitation)"))
+        }
+        return out
     }
 
     /// A `closed-until-human` folder: image and key present, backups excluded, the human check
@@ -330,7 +385,10 @@ public enum Doctor {
             out += vaultChecks(config: c)
             out += agentUserChecks(config: c, account: account, grants: Grants.load(path: Grants.path(stateDir: Paths.stateDir(home: account.home))))
             out += shimChecks(config: c)
-            out += launcherChecks(config: c)
+            out += launcherChecks(config: c, dir: Installers.launchersDir(home: account.home),
+                                  systemDaemonInstalled: layout.isInstalled,
+                                  identity: { Installers.launcherIdentity(ofExecutable: $0, stateDir: Paths.stateDir(home: account.home)) },
+                                  barrierReachable: { LauncherInvocation(barrier: $0, toolId: "").resolvedBarrier(home: account.home) != nil })
         } else {
             out.append(Check(.warn, "config", "no user config; `ai-barrier init --folder <path>`"))
         }

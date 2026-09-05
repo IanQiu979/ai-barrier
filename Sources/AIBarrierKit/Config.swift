@@ -147,11 +147,41 @@ public struct ToolSpec: Codable, Equatable {
         return app + "/Contents/MacOS/" + exe
     }
 
+    /// Where a bundle-path pattern is looked for when a tool has no other evidence of presence.
+    public static var applicationDomains: [String] { ["/Applications", Paths.home + "/Applications", "/System/Applications"] }
+
     /// Whether the real tool is present: its app bundle, or one of its commands on PATH. Our own
     /// shim dir is skipped so an installed shim never counts as the tool being installed.
-    public var isInstalled: Bool {
+    public var isInstalled: Bool { isInstalled(applicationDomains: ToolSpec.applicationDomains) }
+
+    /// A configured plugin host inside somebody else's editor has no `appPath` of its own — giving
+    /// it one would make `ToolMatcher` classify every renderer of that editor — and no command on
+    /// PATH. Its bundle-path pattern resolving inside an application domain is then the only honest
+    /// evidence that it is installed. The shipped catalog has no such entry (see the VS Code
+    /// Copilot note in `defaultTools()`); this serves a hand-written one.
+    ///
+    /// Only such a tool may use that fallback. A tool that declares an `appPath`, an executable or
+    /// a shim is present exactly when *that* is present: `~/Applications` also holds the barrier's
+    /// own same-name takeover wrappers, so a looser pattern match would report an uninstalled app
+    /// as installed on the evidence of our own wrapper, and then shim and wrap a missing bundle.
+    public func isInstalled(applicationDomains: [String]) -> Bool {
         if let app = appPath, FileManager.default.fileExists(atPath: app) { return true }
-        return (executables + shims).contains { Paths.which($0, skipping: [Paths.shimDir]) != nil }
+        if (executables + shims).contains(where: { Paths.which($0, skipping: [Paths.shimDir]) != nil }) { return true }
+        guard appPath == nil, executables.isEmpty, shims.isEmpty else { return false }
+        return pathPatterns.contains { pattern in
+            guard pattern.hasPrefix("/") else { return false }
+            return applicationDomains.contains { domain in
+                guard Paths.isDirectory(domain + pattern) else { return false }
+                let root = pattern.split(separator: "/").first.map { domain + "/" + $0 } ?? domain
+                return !ToolSpec.isBarrierWrapper(root)
+            }
+        }
+    }
+
+    /// A bundle AI Barrier built to take a display name over is never evidence that the real tool
+    /// is installed.
+    static func isBarrierWrapper(_ bundle: String) -> Bool {
+        Installers.appInfo(bundle)?[Installers.takeoverMarkerKey] as? Bool == true
     }
 }
 
@@ -395,6 +425,37 @@ public struct Config: Codable, Equatable {
                      executables: ["gemini"],
                      pathPatterns: ["/@google/gemini-cli/"],
                      shims: ["gemini"]),
+            // GitHub's current CLI is available both as a native `copilot` executable and as the
+            // Node package @github/copilot. The package form is matched through scriptPath only.
+            ToolSpec(id: "github-copilot", name: "GitHub Copilot CLI", mode: .block,
+                     executables: ["copilot"],
+                     pathPatterns: ["/@github/copilot/"],
+                     shims: ["copilot"]),
+            // Windsurf is an Electron editor, so every helper lives below the app bundle and the
+            // barrier launch must suppress its nested Chromium sandbox like Cursor.
+            ToolSpec(id: "windsurf", name: "Windsurf", mode: .block,
+                     bundleIds: ["com.exafunction.windsurf", "com.exafunction.windsurfNext"],
+                     appPath: "/Applications/Windsurf.app",
+                     executables: ["Windsurf", "windsurf"],
+                     pathPatterns: ["/Windsurf.app/"],
+                     launchArgs: ["--no-sandbox"],
+                     shims: ["windsurf"]),
+            // Zed's native agent runs in Zed itself rather than a separately identifiable helper.
+            ToolSpec(id: "zed", name: "Zed", mode: .block,
+                     bundleIds: ["dev.zed.Zed"],
+                     appPath: "/Applications/Zed.app",
+                     executables: ["zed"],
+                     pathPatterns: ["/Zed.app/"],
+                     shims: ["zed"]),
+            // VS Code Copilot is deliberately absent: Copilot and every other VS Code extension
+            // share one `Code Helper (Plugin).app` extension host, so matching that host would
+            // classify a workspace running only Python or ESLint as an agent and block-lock the
+            // folder. No per-extension signal was found; docs/FINDINGS.md §18.6 records the gap.
+            // Warp's agent CLI is `oz` (`warp-cli` was its deprecated predecessor). Deliberately
+            // do not match Warp.app: that would classify every ordinary terminal as an agent.
+            ToolSpec(id: "warp-agent", name: "Warp Agent", mode: .block,
+                     executables: ["oz"],
+                     shims: ["oz"]),
         ]
     }
 
