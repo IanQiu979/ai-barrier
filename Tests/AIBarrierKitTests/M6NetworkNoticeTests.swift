@@ -140,4 +140,74 @@ final class M6NetworkNoticeTests: XCTestCase {
         release.signal()
         monitor.waitForPendingResolution()
     }
+
+    /// review3-2: lsof exits 1 while still printing usable records; discarding them makes the
+    /// monitor blind to every real connection.
+    func testPartialLsofOutputIsUsedRatherThanDiscarded() throws {
+        let root = NSTemporaryDirectory() + "ai-barrier-m6-lsof-\(getpid())"
+        try? FileManager.default.removeItem(atPath: root)
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: root) }
+        let fake = root + "/lsof"
+        try Data("""
+        #!/bin/sh
+        printf 'p42\\ncclaude\\nn127.0.0.1:50000->104.18.7.192:443\\n'
+        exit 1
+        """.utf8).write(to: URL(fileURLWithPath: fake))
+        XCTAssertEqual(chmod(fake, 0o755), 0)
+
+        let connections = try LsofConnection.snapshot(executable: fake, arguments: [])
+
+        XCTAssertEqual(connections, [LsofConnection(pid: 42, remoteAddress: "104.18.7.192")])
+    }
+
+    func testLsofFailingWithNoOutputAtAllIsReportedRatherThanReadAsNoConnections() throws {
+        let root = NSTemporaryDirectory() + "ai-barrier-m6-lsof-silent-\(getpid())"
+        try? FileManager.default.removeItem(atPath: root)
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: root) }
+        let fake = root + "/lsof"
+        try Data("#!/bin/sh\nexit 1\n".utf8).write(to: URL(fileURLWithPath: fake))
+        XCTAssertEqual(chmod(fake, 0o755), 0)
+
+        XCTAssertThrowsError(try LsofConnection.snapshot(executable: fake, arguments: []))
+    }
+
+    /// review3-3: `EventSink` is unsynchronized, so only the polling thread may emit into it.
+    func testResolverFailureIsReportedFromPollAndNeverFromTheResolverQueue() {
+        let resolverThread = ThreadBox()
+        let monitor = NetworkNoticeMonitor(
+            config: NetworkNoticeConfig(enabled: true, pollIntervalSec: 0, endpoints: ["api.openai.com"]),
+            connections: { [LsofConnection(pid: 10, remoteAddress: "104.18.7.192")] },
+            resolve: { _ in
+                resolverThread.value = Thread.current
+                throw BarrierError.message("resolver down")
+            }
+        )
+        let hit = ToolMatcher.Hit(process: ProcessRecord(pid: 10, ppid: 1, uid: 501, name: "codex", path: "/usr/bin/codex"),
+                                  tool: ToolSpec(id: "codex", name: "Codex", mode: .block))
+        let sink = EventSink(notify: false)
+        sink.quiet = true
+        var emittingThreads: [Thread] = []
+        sink.onEmit = { _ in emittingThreads.append(Thread.current) }
+
+        monitor.poll(hits: [hit], sink: sink, at: Date(timeIntervalSince1970: 0))
+        monitor.waitForPendingResolution()
+        XCTAssertTrue(emittingThreads.isEmpty, "the resolver queue must not touch the sink")
+        XCTAssertNotEqual(resolverThread.value, Thread.current, "resolution must run off the polling thread")
+
+        monitor.poll(hits: [hit], sink: sink, at: Date(timeIntervalSince1970: 1))
+
+        XCTAssertEqual(emittingThreads, [Thread.current])
+    }
+}
+
+/// Captures which thread a background closure ran on without crossing an inout boundary.
+final class ThreadBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Thread?
+    var value: Thread? {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
 }

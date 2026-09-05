@@ -33,18 +33,23 @@ public struct LsofConnection: Equatable {
         return result
     }
 
-    public static func snapshot() throws -> [LsofConnection] {
+    public static func snapshot(executable: String = "/usr/sbin/lsof",
+                               arguments: [String] = ["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-Fpcn"]) throws -> [LsofConnection] {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        process.arguments = ["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-Fpcn"]
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         try process.run()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        if process.terminationStatus != 0 && !data.isEmpty {
-            throw BarrierError.message("lsof exited \(process.terminationStatus)")
+        // lsof exits 1 whenever it could not list *something* — routine for a non-root process
+        // enumerating other accounts' sockets — while still printing valid records for everything
+        // it could see. Only nothing-to-parse is a real failure; discarding a partial answer would
+        // throw away every usable connection on every poll.
+        if process.terminationStatus != 0 && data.isEmpty {
+            throw BarrierError.message("lsof exited \(process.terminationStatus) with no output")
         }
         return parse(String(decoding: data, as: UTF8.self))
     }
@@ -88,6 +93,7 @@ public final class NetworkNoticeMonitor {
     private var resolvedAt: Date?
     private var resolving = false
     private var resolveFailureReported = false
+    private var pendingResolveFailure: Error?
     /// `getaddrinfo` blocks, and there are ~11 endpoints; doing that on the watcher's tick thread
     /// stalls offender detection behind a slow or unreachable resolver.
     private let resolver = DispatchQueue(label: "dev.ai-barrier.network-notice.resolve")
@@ -98,7 +104,7 @@ public final class NetworkNoticeMonitor {
     private var failureReported = false
 
     public init(config: NetworkNoticeConfig,
-                connections: @escaping () throws -> [LsofConnection] = LsofConnection.snapshot,
+                connections: @escaping () throws -> [LsofConnection] = { try LsofConnection.snapshot() },
                 resolve: @escaping (String) throws -> Set<String> = NetworkEndpointResolver.resolve) {
         self.config = config
         self.connections = connections
@@ -109,10 +115,16 @@ public final class NetworkNoticeMonitor {
     /// is the one being exercised rather than a synchronous stand-in.
     public func waitForPendingResolution() { resolverGroup.wait() }
 
+    private func takePendingResolveFailure() -> Error? {
+        addresses.lock()
+        defer { pendingResolveFailure = nil; addresses.unlock() }
+        return pendingResolveFailure
+    }
+
     /// The address table as it stands right now, refreshing it in the background when it is missing
     /// or older than `resolveTTL`. Never blocks: a poll before the first answer simply reports
     /// nothing, and the next poll sees the table.
-    private func addressTable(at instant: Date, sink: EventSink) -> [String: Set<String>] {
+    private func addressTable(at instant: Date) -> [String: Set<String>] {
         addresses.lock()
         let table = resolved
         let stale = resolvedAt.map { instant.timeIntervalSince($0) >= resolveTTL } ?? true
@@ -136,13 +148,17 @@ public final class NetworkNoticeMonitor {
             self.resolved = next
             if !next.isEmpty { self.resolvedAt = instant }
             self.resolving = false
-            let report = failure.map { _ in !self.resolveFailureReported } ?? false
-            if report { self.resolveFailureReported = true }
-            if failure == nil { self.resolveFailureReported = false }
-            self.addresses.unlock()
-            if report, let failure {
-                sink.emit(Event(kind: "network-notice-error", detail: "could not resolve every AI endpoint: \(failure); connections to it are not reported (nothing was blocked either way)"))
+            // `EventSink` is unsynchronized and the watcher's tick thread emits into it, so this
+            // queue must never call it. Stash the failure; `poll` reports it on the tick thread.
+            if let failure {
+                if !self.resolveFailureReported {
+                    self.resolveFailureReported = true
+                    self.pendingResolveFailure = failure
+                }
+            } else {
+                self.resolveFailureReported = false
             }
+            self.addresses.unlock()
         }
         return table
     }
@@ -151,6 +167,9 @@ public final class NetworkNoticeMonitor {
         guard config.enabled else { return }
         if let lastPoll, instant.timeIntervalSince(lastPoll) < TimeInterval(config.pollIntervalSec) { return }
         lastPoll = instant
+        if let failure = takePendingResolveFailure() {
+            sink.emit(Event(kind: "network-notice-error", detail: "could not resolve every AI endpoint: \(failure); connections to it are not reported (nothing was blocked either way)"))
+        }
         let hitByPid = Dictionary(hits.filter { $0.tool.mode != .off }.map { ($0.process.pid, $0) },
                                   uniquingKeysWith: { first, _ in first })
         // `lsof` is a subprocess on the watcher's tick thread and routinely takes hundreds of ms on
@@ -161,7 +180,7 @@ public final class NetworkNoticeMonitor {
             let sockets = try connections()
             let relevant = sockets.filter { hitByPid[$0.pid] != nil }
             guard !relevant.isEmpty else { seen.removeAll(); failureReported = false; return }
-            let table = addressTable(at: instant, sink: sink)
+            let table = addressTable(at: instant)
             var current = Set<String>()
             for socket in relevant {
                 guard let hit = hitByPid[socket.pid],

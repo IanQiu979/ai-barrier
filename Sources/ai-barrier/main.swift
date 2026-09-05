@@ -119,6 +119,12 @@ func cmdInit(_ o: Options) {
     var cfg = Config(folders: [ProtectedFolder(path: intended, indexing: policy)], watcher: WatcherConfig(), tools: Config.defaultTools())
     let path = o.configPath ?? Config.defaultPath
     if Paths.exists(path) && !o.flags.contains("force") { fail("config exists at \(path); pass --force to overwrite") }
+    // `--noindex` renames, so the folder that gets mutated and the path the config ends up
+    // carrying are two different paths. Both have to clear validation, and the mutated one first:
+    // otherwise `--folder ~ --noindex` validates "/Users/x.noindex" and then renames "/Users/x".
+    let requestedCheck = Config(folders: [ProtectedFolder(path: requested)], watcher: WatcherConfig(),
+                                tools: Config.defaultTools())
+    do { try requestedCheck.validate() } catch { fail("\(error)") }
     do { try cfg.validate() } catch { fail("\(error)") }
     do {
         if !Paths.exists(folder) { try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true) }

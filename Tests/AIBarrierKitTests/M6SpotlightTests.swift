@@ -82,4 +82,26 @@ final class M6SpotlightTests: XCTestCase {
         XCTAssertEqual(check.verdict, .pass)
         XCTAssertTrue(check.detail.contains("unmounted"))
     }
+
+    /// review3-1: `apply` performs an irreversible rename, so it refuses whole-home / whole-disk
+    /// itself rather than trusting each caller to have validated the right path.
+    func testNoIndexPolicyRefusesToRenameTheHomeDirectory() throws {
+        let root = NSTemporaryDirectory() + "ai-barrier-m6-spotlight-home-\(getpid())"
+        try? FileManager.default.removeItem(atPath: root)
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: root) }
+        try Data("keepsake\n".utf8).write(to: URL(fileURLWithPath: root + "/keepsake.txt"))
+
+        XCTAssertThrowsError(try SpotlightProtection.apply(to: root, policy: .noIndexSuffix, home: root))
+        XCTAssertThrowsError(try SpotlightProtection.apply(to: root, policy: .metadataNeverIndex, home: root))
+
+        XCTAssertTrue(Paths.isDirectory(root), "the home directory must not have been renamed")
+        XCTAssertFalse(Paths.exists(root + ".noindex"))
+        XCTAssertFalse(Paths.exists(root + "/" + SpotlightProtection.marker))
+    }
+
+    func testNoIndexPolicyRefusesTheVolumeRoot() {
+        XCTAssertThrowsError(try SpotlightProtection.apply(to: "/", policy: .noIndexSuffix))
+        XCTAssertFalse(Paths.exists("/.noindex"))
+    }
 }
