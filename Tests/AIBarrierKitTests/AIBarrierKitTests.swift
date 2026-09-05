@@ -984,6 +984,41 @@ final class InstallerTests: XCTestCase {
                      "an untouched Dock launcher must not be reported after every upgrade")
     }
 
+    /// Install records are new: a Dock launcher installed by an earlier release has none, so it can
+    /// never be proven ours. That costs nothing — its executable matches no catalog `pathPattern`
+    /// and it `execve`s away — so doctor must stay quiet about it instead of nagging on every run,
+    /// while still speaking for the takeover wrapper, which is the one the matcher can mis-read.
+    func testDoctorDoesNotWarnAboutAnUnrecordedDockLauncher() throws {
+        let dir = NSTemporaryDirectory() + "aib-dock-unrecorded-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let barrier = try installedBarrier(in: dir + "/opt")
+        let state = dir + "/state"
+        let app = dir + "/Original/Cursor.app"
+        try makeFakeApp(app)
+        let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: app, pathPatterns: ["/Cursor.app/"])
+        let identity: (String) -> Installers.LauncherIdentity = {
+            Installers.launcherIdentity(ofExecutable: $0, helper: Installers.launcherHelperPath(barrier: barrier), stateDir: state)
+        }
+        let dock = try Installers.installLauncher(tool: tool, barrier: barrier, dir: dir, recordIn: state)
+        // What an install from before records existed left behind: the bundle, and nothing else.
+        try FileManager.default.removeItem(atPath: Installers.launcherRecordPath(toolId: "cursor", stateDir: state))
+        XCTAssertEqual(identity(dock + "/Contents/MacOS/launch"), .unverified,
+                       "with no record naming it, byte-identical bytes alone must not verify")
+
+        let cfg = Config(protectedFolder: "/tmp/protected", tools: [tool])
+        XCTAssertNil(Doctor.launcherChecks(config: cfg, dir: dir, identity: identity)
+                        .first { $0.name == "launcher wrapper identity" },
+                     "an unprovable Dock launcher is harmless; doctor must not warn about it every run")
+
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: barrier, dir: dir, stateDir: state,
+                                                     runner: { _ in .init(status: 0, output: "") })
+        try "something else entirely".write(toFile: wrapper + "/Contents/MacOS/launch", atomically: true, encoding: .utf8)
+        let warned = Doctor.launcherChecks(config: cfg, dir: dir, identity: identity)
+            .first { $0.name == "launcher wrapper identity" }
+        XCTAssertEqual(warned?.verdict, .warn, "an unprovable takeover wrapper is still reported")
+        XCTAssertTrue(warned?.detail.contains("cursor") ?? false, warned?.detail ?? "")
+    }
+
     /// `selfPath()` resolves symlinks, so a Homebrew install bakes the versioned Cellar path into the
     /// wrapper and `brew upgrade` deletes exactly that directory. For a taken-over app the wrapper is
     /// the only way left to open it by name, so the recorded path is a starting point, not a promise.
@@ -1042,7 +1077,8 @@ final class InstallerTests: XCTestCase {
         // Only what this scratch tree holds; the machine running the tests has its own ai-barrier.
         let reachable: (String) -> Bool = { recorded in
             LauncherInvocation(barrier: recorded, toolId: "fake")
-                .resolvedBarrier(home: dir, pathEnv: nil, isExecutable: { Paths.exists($0) }) != nil
+                .resolvedBarrier(home: dir, pathEnv: nil,
+                                 isExecutable: { $0.hasPrefix(dir + "/") && Paths.exists($0) }) != nil
         }
         XCTAssertNil(Doctor.launcherChecks(config: cfg, dir: dir, identity: identity, barrierReachable: reachable)
                         .first { $0.name == "launcher can reach ai-barrier" })

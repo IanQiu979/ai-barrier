@@ -198,20 +198,23 @@ public enum Doctor {
                                       barrierReachable: (String) -> Bool
                                           = { LauncherInvocation(barrier: $0, toolId: "").resolvedBarrier() != nil }) -> [Check] {
         var out: [Check] = []
-        // Only a bundle wearing our plist keys that cannot be proven ours: either a wrapper whose
-        // executable is no longer the helper, or something impersonating one. The matcher does not
-        // trust it, so its launches are treated as the tool running loose — say why before the
-        // watcher does. An ordinary app installed at the same path (`~/Applications/Zed.app`) is
-        // `.foreign` and none of the barrier's business.
+        // Only the takeover wrapper, and only when it wears our plist keys and cannot be proven
+        // ours: either its executable is no longer the helper, or something is impersonating it. It
+        // sits inside the real app's bundle name, so the matcher — which does not trust it — reads
+        // its launches as the tool running loose; say why before the watcher does. The Dock
+        // launcher's executable matches no catalog `pathPattern` and `execve`s away immediately, so
+        // an unprovable one (a wrapper installed before this release wrote install records, say)
+        // costs nothing and must not be nagged about. An ordinary app installed at the same path
+        // (`~/Applications/Zed.app`) is `.foreign` and none of the barrier's business.
         let unverified = config.tools.filter { tool in
-            [Installers.takeoverLauncherPath(for: tool, dir: dir), Installers.launcherPath(for: tool, dir: dir)]
-                .contains { Paths.exists($0) && identity($0 + "/Contents/MacOS/launch") == .unverified }
+            let bundle = Installers.takeoverLauncherPath(for: tool, dir: dir)
+            return Paths.exists(bundle) && identity(bundle + "/Contents/MacOS/launch") == .unverified
         }.map { $0.id }
         if !unverified.isEmpty {
             out.append(Check(.warn, "launcher wrapper identity",
-                             "\(unverified.joined(separator: ", ")): a bundle at the wrapper path claims to be an AI Barrier launcher "
+                             "\(unverified.joined(separator: ", ")): a bundle at the takeover wrapper path claims to be an AI Barrier launcher "
                                 + "but cannot be proven one, so the watcher treats its launches as the tool running outside the barrier — "
-                                + "reinstall with `ai-barrier launcher install [--takeover]`, or remove the bundle if you did not install it"))
+                                + "reinstall with `ai-barrier launcher install --takeover`, or remove the bundle if you did not install it"))
         }
         // A wrapper whose `ai-barrier` it cannot find opens nothing, and for a taken-over app there
         // is no other way left to open it by name: `lsregister -u` removed the original. The helper

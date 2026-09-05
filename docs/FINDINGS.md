@@ -926,21 +926,31 @@ routing *into* the barrier. Three candidate identities were tried and rejected i
 
 What ships is a claim plus a proof. The claim — marker keys, `AIBarrierToolID`, and a matching
 `dev.ai-barrier.launcher.<tool>` bundle identifier — is only what a bundle *says*, and anyone can
-copy it. The proof is either of two things that a copy cannot fake:
+copy it. The proof is **both** of the following, never either alone:
 
-* the executable is byte-for-byte the `ai-barrier-launcher` beside the `ai-barrier` **running the
-  check** (not the one recorded at install time): being identical to our helper is being it; or
-* one of our own install records in the state dir names that wrapper. Every wrapper we create is
-  written to `<state dir>/launchers/<tool>.json` (a takeover also leaves its own record), which is
-  what carries a good wrapper — Dock launcher as much as takeover wrapper, since both are copies of
-  the same helper made once — across an `ai-barrier` upgrade. The root daemon is handed the
-  captain's state dir, since its own is root's.
+* one of our own install records in the state dir names this exact bundle path. Every wrapper we
+  create is written to `<state dir>/launchers/<tool>.json` (a takeover also leaves its own record) —
+  Dock launcher as much as takeover wrapper, since both are copies of the same helper made once. The
+  root daemon is handed the captain's state dir, since its own is root's; **and**
+* the executable's bytes are what that record proves we put there: byte-for-byte the
+  `ai-barrier-launcher` beside the `ai-barrier` **running the check** (the ordinary case — nothing
+  changed since install), or the sha256 the record captured at install time (the upgrade case —
+  `ai-barrier` moved on and Homebrew may have deleted the old helper's Cellar path, but this
+  wrapper's bytes have not changed).
+
+Neither half is proof by itself, which is why the rule is AND. A record alone would need no forgery
+at all: write access to a path our own record already advertises is enough to overwrite the
+executable in place and stop being monitored, record untouched. Matching bytes alone are equally
+insufficient — a byte-identical copy of the real helper parked at a path we never recorded must not
+verify either. Both adversarial cases are covered by tests in `Tests/AIBarrierKitTests`.
 
 A bundle that claims and cannot prove is *not* excluded: it stays monitored, so impersonation buys
-nothing, and `ai-barrier doctor` reports it ("launcher wrapper identity") so a wrapper stale after
-an upgrade is named rather than discovered as an offender. An ordinary app the user installed at the
-same path — `~/Applications/Zed.app`, which Zed's own installer offers — makes no claim at all and
-is ignored entirely.
+nothing. `ai-barrier doctor` reports the **takeover** wrapper in that state ("launcher wrapper
+identity"), because that is the bundle the matcher can mis-read as the tool running loose; an
+unprovable Dock launcher is not reported, since its executable matches no catalog `pathPattern` and
+`execve`s away immediately, and a wrapper installed before records existed would otherwise nag on
+every run. An ordinary app the user installed at the same path — `~/Applications/Zed.app`, which
+Zed's own installer offers — makes no claim at all and is ignored entirely.
 
 The same upgrade breaks something worse if left alone: `selfPath()` resolves symlinks, so a Homebrew
 install bakes `…/Cellar/ai-barrier/<version>/bin/ai-barrier` into the wrapper and `brew upgrade`
