@@ -104,4 +104,40 @@ final class M6SpotlightTests: XCTestCase {
         XCTAssertThrowsError(try SpotlightProtection.apply(to: "/", policy: .noIndexSuffix))
         XCTAssertFalse(Paths.exists("/.noindex"))
     }
+
+    /// review4-1: doctor must not hard-fail with a repair `spotlight apply` refuses to perform.
+    func testMountedVaultWithoutAMarkerWarnsRatherThanFailing() throws {
+        let root = NSTemporaryDirectory() + "ai-barrier-m6-vault-doctor-\(getpid())"
+        try? FileManager.default.removeItem(atPath: root)
+        try FileManager.default.createDirectory(atPath: root + "/Vault", withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: root) }
+        let item = ProtectedFolder(path: root + "/Vault", mode: .closedUntilHuman,
+                                   vault: VaultConfig(image: root + "/Vault.sparsebundle"))
+        let config = Config(folders: [item], tools: [])
+
+        let mounted = Doctor.spotlightAndIntelligenceChecks(config: config, isMounted: { _ in true })
+        let check = try XCTUnwrap(mounted.first { $0.name.hasPrefix("Spotlight") })
+
+        XCTAssertEqual(check.verdict, .warn, "a mounted vault has no runnable spotlight repair")
+        XCTAssertFalse(check.detail.contains("spotlight apply"))
+
+        let closed = Doctor.spotlightAndIntelligenceChecks(config: config, isMounted: { _ in false })
+        XCTAssertEqual(try XCTUnwrap(closed.first { $0.name.hasPrefix("Spotlight") }).verdict, .pass)
+    }
+
+    func testPlainFolderMissingItsMarkerStillFailsWithARunnableRepair() throws {
+        let root = NSTemporaryDirectory() + "ai-barrier-m6-plain-doctor-\(getpid())"
+        try? FileManager.default.removeItem(atPath: root)
+        try FileManager.default.createDirectory(atPath: root + "/Private", withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(atPath: root) }
+        let config = Config(folders: [ProtectedFolder(path: root + "/Private")], tools: [])
+
+        let checks = Doctor.spotlightAndIntelligenceChecks(config: config, isMounted: { _ in false })
+        let check = try XCTUnwrap(checks.first { $0.name.hasPrefix("Spotlight") })
+
+        XCTAssertEqual(check.verdict, .fail)
+        XCTAssertNoThrow(try SpotlightProtection.apply(to: root + "/Private", policy: .metadataNeverIndex))
+        XCTAssertEqual(try XCTUnwrap(Doctor.spotlightAndIntelligenceChecks(config: config, isMounted: { _ in false })
+            .first { $0.name.hasPrefix("Spotlight") }).verdict, .pass)
+    }
 }

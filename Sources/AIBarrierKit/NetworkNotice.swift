@@ -175,7 +175,7 @@ public final class NetworkNoticeMonitor {
         // `lsof` is a subprocess on the watcher's tick thread and routinely takes hundreds of ms on
         // a busy machine. With no catalogued tool running its whole result would be discarded, so
         // never pay for it: the locked poll is what detects an offender.
-        guard !hitByPid.isEmpty else { seen.removeAll(); return }
+        guard !hitByPid.isEmpty else { seen.removeAll(); failureReported = false; return }
         do {
             let sockets = try connections()
             let relevant = sockets.filter { hitByPid[$0.pid] != nil }

@@ -30,6 +30,19 @@ async function protectionState() {
       }));
     });
   });
+  if (state.retired) {
+    if (stored.everConfigured) {
+      const { protectionLog } = await chrome.storage.local.get(['protectionLog']);
+      await chrome.storage.local.set({
+        protectionLog: AIBarrierCore.appendProtectionLog(protectionLog, {
+          event: 'retired',
+          detail: 'ai-barrier browser uninstall retired the native host; upload blocking is off on this profile'
+        })
+      });
+    }
+    await chrome.storage.local.remove(['everConfigured', 'blockedHashes']);
+    return state;
+  }
   // Remember, durably, that the barrier once worked here: a later unreachable native host is then
   // a regression to fail closed on, not an uninstalled machine to leave alone.
   if (state.configured && !stored.everConfigured) await chrome.storage.local.set({ everConfigured: true });

@@ -25,6 +25,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+echo "Running the BrowserExtension unit tests"
+node --test "$ROOT/BrowserExtension/tests/core.test.js"
+echo "  [PASS] extension core unit tests"
+
 echo "Building AI Barrier"
 (cd "$ROOT" && swift build -c release >/dev/null)
 B="$ROOT/.build/release/ai-barrier"
@@ -193,4 +197,4 @@ echo "  [PASS] offline manifest import remains available as a fallback"
 
 available_kb=$(df -Pk "$ROOT" | awk 'NR==2 {print $4}')
 [ "$available_kb" -gt "$minimum_kb" ] || { echo "disk floor breached during acceptance"; exit 1; }
-echo "M6 browser acceptance passed: 10 checks"
+echo "M6 browser acceptance passed: 11 checks"

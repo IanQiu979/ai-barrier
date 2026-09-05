@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { domainMatches, sha256File, classifyFiles, resolveProtectionState, uploadDisposition } = require('../core.js');
+const { domainMatches, sha256File, classifyFiles, resolveProtectionState, uploadDisposition, appendProtectionLog, LOG_LIMIT } = require('../core.js');
 
 function file(name, contents) {
   const bytes = new TextEncoder().encode(contents);
@@ -105,4 +105,47 @@ test('an imported offline manifest also counts as configured', () => {
   assert.equal(state.source, 'imported');
   assert.equal(state.configured, true);
   assert.equal(uploadDisposition(state), 'classify');
+});
+
+test('a retired native host releases the fail-closed state instead of blocking forever', () => {
+  const working = resolveProtectionState({ nativeResponse: { blockedHashes: ['a'.repeat(64)] } });
+  assert.equal(working.configured, true);
+
+  // `ai-barrier browser uninstall` announces itself while the host is still registered.
+  const retired = resolveProtectionState({
+    nativeResponse: { retired: true, blockedHashes: [] },
+    everConfigured: working.configured
+  });
+
+  assert.equal(retired.retired, true);
+  assert.equal(retired.previouslyConfigured, false);
+  assert.equal(retired.configured, false);
+  assert.equal(uploadDisposition(retired), 'warn');
+});
+
+test('a merely unreachable host is still distinguished from a retired one', () => {
+  const broken = resolveProtectionState({
+    nativeResponse: undefined,
+    nativeError: 'Specified native messaging host not found.',
+    everConfigured: true
+  });
+
+  assert.notEqual(broken.retired, true);
+  assert.equal(uploadDisposition(broken), 'block');
+});
+
+test('the protection log keeps entries in order and stays bounded', () => {
+  const once = appendProtectionLog(undefined, { event: 'retired', detail: 'host retired' });
+  const twice = appendProtectionLog(once, { event: 'manual-reset', detail: 'turned off by hand' });
+
+  assert.equal(twice.length, 2);
+  assert.equal(twice[0].event, 'retired');
+  assert.equal(twice[1].event, 'manual-reset');
+  assert.ok(Date.parse(twice[1].at) > 0);
+
+  let many = [];
+  for (let i = 0; i < LOG_LIMIT + 10; i += 1) many = appendProtectionLog(many, { event: 'e', detail: String(i) });
+
+  assert.equal(many.length, LOG_LIMIT);
+  assert.equal(many[many.length - 1].detail, String(LOG_LIMIT + 9));
 });

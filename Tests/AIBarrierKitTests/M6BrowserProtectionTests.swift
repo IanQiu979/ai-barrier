@@ -194,6 +194,75 @@ final class M6BrowserProtectionTests: XCTestCase {
                        [try BrowserProtection.sha256(file: folder + "/a.txt")])
     }
 
+    /// review4-2: the fail-closed state must have a supported exit, and the host may only be
+    /// deregistered after the extension has been told to stop blocking.
+    func testRetirementIsAnnouncedThroughTheHostBeforeItCanBeDeregistered() throws {
+        let root = try scratch("retirement")
+        let binary = productsDirectory.appendingPathComponent("ai-barrier").path
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binary), "CLI not built")
+        let stateDir = root + "/state"
+        let folder = root + "/Private"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        try Data("protected\n".utf8).write(to: URL(fileURLWithPath: folder + "/a.txt"))
+        try BrowserProtection.refresh(config: Config(folders: [ProtectedFolder(path: folder)], tools: []),
+                                      path: stateDir + "/browser-manifest.json")
+        let retirementPath = stateDir + "/browser-retired.json"
+
+        let serving = try nativeHostReply(binary: binary, stateDir: stateDir)
+        XCTAssertNil(serving["retired"])
+        XCTAssertEqual(serving["blockedHashes"] as? [String],
+                       [try BrowserProtection.sha256(file: folder + "/a.txt")])
+        XCTAssertNil(BrowserRetirement.load(path: retirementPath), "nothing is retired yet")
+
+        try BrowserRetirement(retiredAt: Date()).save(path: retirementPath)
+        let announced = try nativeHostReply(binary: binary, stateDir: stateDir)
+
+        XCTAssertEqual(announced["retired"] as? Bool, true)
+        XCTAssertEqual(announced["blockedHashes"] as? [String], [])
+        XCTAssertNotNil(BrowserRetirement.load(path: retirementPath)?.acknowledgedAt,
+                        "the host records that the extension was actually told")
+    }
+
+    func testDeregisterRemovesBothTheDeclarationAndTheWrapperItPointsAt() throws {
+        let root = try scratch("deregister")
+        let stateDir = root + "/state"
+        let hostDir = root + "/hosts"
+        let declaration = try BrowserNativeHost.install(binary: root + "/ai-barrier", stateDir: stateDir,
+                                                        home: root, directory: hostDir)
+        let wrapper = BrowserNativeHost.hostPath(stateDir: stateDir)
+        XCTAssertTrue(Paths.exists(declaration) && Paths.exists(wrapper))
+
+        let removed = BrowserNativeHost.deregister(stateDir: stateDir, home: root, directory: hostDir)
+
+        XCTAssertEqual(Set(removed), Set([declaration, wrapper]))
+        XCTAssertFalse(Paths.exists(declaration))
+        XCTAssertFalse(Paths.exists(wrapper))
+        XCTAssertTrue(BrowserNativeHost.deregister(stateDir: stateDir, home: root, directory: hostDir).isEmpty)
+    }
+
+    /// review4-4: a long-lived watcher over a churning folder must not grow the cache forever.
+    func testHashCacheForgetsFilesThatNoLongerExist() throws {
+        let root = try scratch("cache-prune")
+        let folder = root + "/Private"
+        let manifestPath = root + "/browser-manifest.json"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let keeper = folder + "/keeper.txt"
+        try Data("keeper\n".utf8).write(to: URL(fileURLWithPath: keeper))
+        for index in 0..<5 {
+            try Data("churn \(index)\n".utf8).write(to: URL(fileURLWithPath: folder + "/churn-\(index).txt"))
+        }
+        let config = Config(folders: [ProtectedFolder(path: folder)], tools: [])
+        let cache = BrowserHashCache()
+        _ = try BrowserProtection.refresh(config: config, path: manifestPath, cache: cache)
+        XCTAssertEqual(cache.count, 6)
+
+        for index in 0..<5 { try FileManager.default.removeItem(atPath: folder + "/churn-\(index).txt") }
+        let manifest = try BrowserProtection.refresh(config: config, path: manifestPath, cache: cache)
+
+        XCTAssertEqual(cache.count, 1, "entries for vanished files must not accumulate")
+        XCTAssertEqual(manifest.blockedHashes, Set([try BrowserProtection.sha256(file: keeper)]))
+    }
+
     private var productsDirectory: URL {
         Bundle(for: type(of: self)).bundleURL.deletingLastPathComponent()
     }

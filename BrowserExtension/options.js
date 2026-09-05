@@ -4,7 +4,27 @@ const defaults = ['chatgpt.com', 'claude.ai', 'gemini.google.com', 'copilot.micr
 const domains = document.getElementById('domains');
 const status = document.getElementById('status');
 
-chrome.storage.local.get(['domains', 'blockedHashes', 'everConfigured']).then((value) => {
+const phrase = document.getElementById('reset-phrase');
+const resetButton = document.getElementById('reset');
+const logList = document.getElementById('log');
+document.getElementById('reset-phrase-label').textContent = AIBarrierCore.RESET_PHRASE;
+
+function renderLog(entries) {
+  logList.replaceChildren();
+  if (!Array.isArray(entries) || !entries.length) {
+    const item = document.createElement('li');
+    item.textContent = 'Nothing recorded yet.';
+    logList.appendChild(item);
+    return;
+  }
+  for (const entry of [...entries].reverse()) {
+    const item = document.createElement('li');
+    item.textContent = `${entry.at} — ${entry.event}: ${entry.detail}`;
+    logList.appendChild(item);
+  }
+}
+
+function render(value) {
   domains.value = (Array.isArray(value.domains) ? value.domains : defaults).join('\n');
   const source = Array.isArray(value.blockedHashes)
     ? `Imported fallback contains ${value.blockedHashes.length} blocked hashes.`
@@ -12,6 +32,34 @@ chrome.storage.local.get(['domains', 'blockedHashes', 'everConfigured']).then((v
   status.textContent = value.everConfigured
     ? `${source} This profile has seen AI Barrier working, so uploads on AI domains are refused while it is unreachable.`
     : `${source} AI Barrier has never answered in this profile, so uploads are not refused while it is unreachable.`;
+  document.getElementById('reset-section').hidden = !value.everConfigured;
+  renderLog(value.protectionLog);
+}
+
+chrome.storage.local.get(['domains', 'blockedHashes', 'everConfigured', 'protectionLog']).then(render);
+
+// Typing the exact phrase is deliberate friction: this switch turns the product's core protection
+// off, and a page driver that only clicks through the DOM should not satisfy it by accident.
+phrase.addEventListener('input', () => {
+  resetButton.disabled = phrase.value.trim() !== AIBarrierCore.RESET_PHRASE;
+});
+
+resetButton.addEventListener('click', async () => {
+  if (phrase.value.trim() !== AIBarrierCore.RESET_PHRASE) return;
+  if (!confirm(`Turn off AI Barrier upload blocking in this Chrome profile?\n\nProtected files will upload normally to ${defaults.join(', ')} and every other configured AI domain.`)) return;
+  const { protectionLog } = await chrome.storage.local.get(['protectionLog']);
+  await chrome.storage.local.set({
+    protectionLog: AIBarrierCore.appendProtectionLog(protectionLog, {
+      event: 'manual-reset',
+      detail: 'upload blocking turned off from the options page; AI Barrier is treated as never configured here'
+    })
+  });
+  await chrome.storage.local.remove(['everConfigured', 'blockedHashes']);
+  phrase.value = '';
+  resetButton.disabled = true;
+  const value = await chrome.storage.local.get(['domains', 'blockedHashes', 'everConfigured', 'protectionLog']);
+  render(value);
+  status.textContent = 'Upload blocking is off in this profile. Run `ai-barrier browser install` and `ai-barrier browser refresh` to turn it back on.';
 });
 
 document.getElementById('save').addEventListener('click', async () => {

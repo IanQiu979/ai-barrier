@@ -24,6 +24,9 @@ public enum Paths {
     public static func browserManifestPath(home: String) -> String {
         home + "/.ai-barrier/browser-manifest.json"
     }
+    /// Retirement handshake state. `browser uninstall` writes it *before* deregistering the native
+    /// host, so the extension can still be told to drop its fail-closed state.
+    public static var browserRetirementPath: String { stateDir + "/browser-retired.json" }
 
     public static func expand(_ p: String, home: String = Paths.home) -> String {
         var s = p

@@ -30,6 +30,12 @@
   // durable state of its own, never inferred from the manifest being empty.
   function resolveProtectionState({ nativeResponse, nativeError, storedHashes, everConfigured }) {
     const configured = Boolean(everConfigured);
+    // `browser uninstall` announces itself here while the host is still registered. This is the
+    // only way out of the fail-closed state that does not require the user to touch the extension.
+    if (nativeResponse?.retired) {
+      return { ok: false, blockedHashes: [], retired: true, configured: false, previouslyConfigured: false,
+               error: 'AI Barrier was uninstalled on this machine' };
+    }
     if (nativeResponse && !nativeResponse.error && Array.isArray(nativeResponse.blockedHashes)) {
       return { ok: true, blockedHashes: nativeResponse.blockedHashes, source: 'native', configured: true };
     }
@@ -48,7 +54,18 @@
     return state?.previouslyConfigured ? 'block' : 'warn';
   }
 
-  const api = { domainMatches, sha256File, classifyFiles, resolveProtectionState, uploadDisposition };
+  const RESET_PHRASE = 'STOP BLOCKING UPLOADS';
+  const LOG_LIMIT = 50;
+
+  // The extension's audit trail: why upload blocking changed state, and when. Shown on the options
+  // page so a user can see after the fact that protection was turned off.
+  function appendProtectionLog(existing, entry) {
+    const log = Array.isArray(existing) ? existing : [];
+    return [...log, { at: new Date().toISOString(), ...entry }].slice(-LOG_LIMIT);
+  }
+
+  const api = { domainMatches, sha256File, classifyFiles, resolveProtectionState, uploadDisposition,
+                appendProtectionLog, RESET_PHRASE, LOG_LIMIT };
   root.AIBarrierCore = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

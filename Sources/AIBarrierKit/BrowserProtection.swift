@@ -46,16 +46,30 @@ public final class BrowserHashCache {
 
     private let lock = NSLock()
     private var entries: [Key: Entry] = [:]
+    private var touched: Set<Key> = []
     /// Digests actually computed (as opposed to served from the cache); tests assert on it.
     public private(set) var computed = 0
+    /// Files currently remembered. A long-lived watcher over a churning folder would otherwise grow
+    /// this map forever.
+    public var count: Int { lock.lock(); defer { lock.unlock() }; return entries.count }
 
     public init() {}
+
+    /// Forget every file the caller did not look at since the last prune. Dropping an entry can
+    /// only cost a re-hash, never a missed file, so this stays on the fail-toward-protected side.
+    public func pruneUntouched() {
+        lock.lock()
+        defer { lock.unlock() }
+        entries = entries.filter { touched.contains($0.key) }
+        touched.removeAll(keepingCapacity: true)
+    }
 
     public func hash(file path: String) throws -> String {
         var before = stat()
         guard stat(path, &before) == 0 else { return try compute(path) }
         let key = Key(device: before.st_dev, inode: before.st_ino)
         lock.lock()
+        touched.insert(key)
         let cached = entries[key]
         lock.unlock()
         if let cached, cached.size == before.st_size,
@@ -133,6 +147,7 @@ public enum BrowserProtection {
                     : scan.hashes.union(old.folderHashes[id] ?? []).sorted()
                 for failure in scan.failures { failures.append("\(item.folder): \(failure)") }
             }
+            cache.pruneUntouched()
             let next = BrowserHashManifest(updatedAt: Date(), folderHashes: folders,
                                            allowedHashes: old.allowedHashes)
             try next.save(path: path)
@@ -209,6 +224,48 @@ public enum BrowserProtection {
             }
         }
         return (result, failures)
+    }
+}
+
+/// Two-phase teardown for the browser boundary. The extension refuses uploads once it has seen the
+/// barrier work (a lost native-host registration is a silent regression, not an uninstall), so the
+/// only safe order is: announce the retirement while the host is still reachable, let the extension
+/// acknowledge it and clear its durable state, and deregister the host only afterwards.
+public struct BrowserRetirement: Codable, Equatable {
+    public var retiredAt: Date
+    public var acknowledgedAt: Date?
+
+    public init(retiredAt: Date = Date(), acknowledgedAt: Date? = nil) {
+        self.retiredAt = retiredAt
+        self.acknowledgedAt = acknowledgedAt
+    }
+
+    public static func load(path: String = Paths.browserRetirementPath) -> BrowserRetirement? {
+        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        return try? JSONDecoder().decode(BrowserRetirement.self, from: data)
+    }
+
+    public func save(path: String = Paths.browserRetirementPath) throws {
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent,
+                                                withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(self).write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+
+    public static func clear(path: String = Paths.browserRetirementPath) {
+        try? FileManager.default.removeItem(atPath: path)
+    }
+
+    /// Called by the native host once it has actually handed the retirement to the extension.
+    @discardableResult
+    public static func acknowledge(path: String = Paths.browserRetirementPath, at instant: Date = Date()) -> BrowserRetirement? {
+        guard var record = load(path: path) else { return nil }
+        if record.acknowledgedAt == nil {
+            record.acknowledgedAt = instant
+            try? record.save(path: path)
+        }
+        return record
     }
 }
 
@@ -307,6 +364,19 @@ public enum BrowserNativeHost {
     /// `directory` overrides where Chrome's host declaration lands: Chrome also reads
     /// `<user-data-dir>/NativeMessagingHosts`, which is how a scratch profile (the M6 acceptance
     /// run) registers the real host without touching the login user's Chrome.
+    /// Remove Chrome's declaration and the wrapper it points at. Only ever called once the
+    /// extension has acknowledged the retirement, or on an explicit `--purge`.
+    @discardableResult
+    public static func deregister(stateDir: String = Paths.stateDir, home: String = Paths.home,
+                                  directory: String? = nil) -> [String] {
+        var removed: [String] = []
+        let declaration = (directory.map { $0 + "/\(name).json" }) ?? manifestPath(home: home)
+        for path in [declaration, hostPath(stateDir: stateDir)] where Paths.exists(path) {
+            if (try? FileManager.default.removeItem(atPath: path)) != nil { removed.append(path) }
+        }
+        return removed
+    }
+
     @discardableResult
     public static func install(binary: String, stateDir: String = Paths.stateDir,
                                home: String = Paths.home, directory: String? = nil) throws -> String {

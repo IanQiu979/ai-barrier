@@ -397,6 +397,11 @@ public enum Doctor {
             } else if SpotlightProtection.isApplied(to: item) {
                 let mechanism = item.indexing == .noIndexSuffix ? ".noindex suffix" : ".metadata_never_index marker"
                 out.append(Check(.pass, name, "\(mechanism) is present; this prevents indexing, not direct file access"))
+            } else if item.isVault {
+                // `spotlight apply` refuses a mounted vault, and a closed one is a sealed mode-000
+                // mount point, so there is no repair to prescribe. The vault's own boundary — being
+                // unmounted, with no plaintext volume to index — is the one that matters here.
+                out.append(Check(.warn, name, "the mounted vault has no \(SpotlightProtection.marker) marker. It cannot be added while the vault is open, and its mount point is sealed while closed; the real boundary is that a closed vault has no plaintext volume to index."))
             } else {
                 let repair = item.indexing == .noIndexSuffix
                     ? "run `ai-barrier spotlight apply --folder \(item.folder) --noindex`"

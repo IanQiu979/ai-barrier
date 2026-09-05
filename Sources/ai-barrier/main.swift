@@ -197,6 +197,9 @@ func cmdBrowser(_ o: Options) {
             print("  explicit grants   \(manifest.allowedHashes.count)")
             let native = BrowserNativeHost.manifestPath()
             print("  native host       \(Paths.exists(native) ? native : "not installed — `ai-barrier browser install --extension <BrowserExtension>`")")
+            if let retirement = BrowserRetirement.load() {
+                print("  retirement        announced \(retirement.retiredAt)\(retirement.acknowledgedAt == nil ? "; not yet picked up by the extension — open a configured AI page, then re-run `ai-barrier browser uninstall`" : "; acknowledged — re-run `ai-barrier browser uninstall` to remove the host")")
+            }
         } catch { fail("\(error)") }
     case "grant", "revoke":
         guard let file = o.positional.dropFirst(2).first else {
@@ -226,6 +229,7 @@ func cmdBrowser(_ o: Options) {
         }
         warnIfEphemeralBinary()
         do {
+            BrowserRetirement.clear()
             let native = try BrowserNativeHost.install(binary: Installers.selfPath(),
                                                        directory: o.values["native-host-dir"].map { Paths.expand($0) })
             print("installed native messaging host: \(native)")
@@ -235,9 +239,44 @@ func cmdBrowser(_ o: Options) {
             print("  3. extension id must be \(BrowserNativeHost.extensionID)")
             print("  4. run `ai-barrier browser refresh`, then `ai-barrier browser status`")
         } catch { fail("\(error)") }
+    case "uninstall":
+        guard !Paths.isRoot else { fail("retire the Chrome native host as the login user, not root") }
+        let hostDir = o.values["native-host-dir"].map { Paths.expand($0) }
+        let declaration = hostDir.map { $0 + "/\(BrowserNativeHost.name).json" } ?? BrowserNativeHost.manifestPath()
+        let purge = o.flags.contains("purge")
+        let existing = BrowserRetirement.load()
+        if existing == nil && !purge && Paths.exists(declaration) {
+            do { try BrowserRetirement(retiredAt: Date()).save() } catch { fail("\(error)") }
+            print("announced retirement to the AI Barrier extension; the native host stays registered until it is picked up.")
+            print("  1. open any configured AI page (or the extension's options page) once, so the extension clears its blocking state")
+            print("  2. re-run `ai-barrier browser uninstall` to remove the native messaging host")
+            print("`ai-barrier browser uninstall --purge` skips step 1, which leaves the extension refusing uploads until it is reset from its options page.")
+        } else {
+            if let existing, existing.acknowledgedAt == nil, !purge {
+                print("the extension has not picked up the retirement yet; open a configured AI page once, or re-run with --purge to remove the host anyway")
+                return
+            }
+            let removed = BrowserNativeHost.deregister(home: Paths.home, directory: hostDir)
+            BrowserRetirement.clear()
+            if removed.isEmpty { print("no Chrome native messaging host was registered") }
+            removed.forEach { print("removed \($0)") }
+            if purge && existing?.acknowledgedAt == nil {
+                print("NOTE: the extension never acknowledged the retirement. If it still refuses uploads, reset it from its options page.")
+            }
+        }
     case "native-host":
         do {
             _ = try NativeMessage.read(from: .standardInput)
+            // Retirement is announced while this host is still registered precisely so the
+            // extension can be told to stop failing closed before its only channel disappears.
+            if let retirement = BrowserRetirement.acknowledge() {
+                let response: [String: Any] = [
+                    "retired": true, "blockedHashes": [String](),
+                    "retiredAt": ISO8601DateFormatter().string(from: retirement.retiredAt)
+                ]
+                try NativeMessage.write(JSONSerialization.data(withJSONObject: response), to: .standardOutput)
+                return
+            }
             // An absent manifest is not "nothing to protect": it is the barrier never having run
             // here, or a daemon writing somewhere this host cannot see. Answering ok with an empty
             // list would teach the extension that the barrier works here and classify every upload
@@ -259,7 +298,7 @@ func cmdBrowser(_ o: Options) {
             exit(1)
         }
     default:
-        fail("usage: ai-barrier browser refresh|status|grant <file>|revoke <file>|install --extension <dir> [--native-host-dir <dir>]")
+        fail("usage: ai-barrier browser refresh|status|grant <file>|revoke <file>|install --extension <dir> [--native-host-dir <dir>]|uninstall [--purge]")
     }
 }
 
@@ -578,6 +617,16 @@ func cmdUninstall(_ o: Options) {
     do {
         let r = try SystemInstall.uninstall(layout: layout, account: account)
         r.lines.forEach { print("  " + $0) }
+        if let account {
+            let retirement = Paths.browserManifestPath(home: account.home)
+                .replacingOccurrences(of: "browser-manifest.json", with: "browser-retired.json")
+            if Paths.exists(BrowserNativeHost.manifestPath(home: account.home)), BrowserRetirement.load(path: retirement) == nil {
+                if (try? BrowserRetirement(retiredAt: Date()).save(path: retirement)) != nil {
+                    chown(retirement, account.uid, account.gid)
+                    print("  browser  announced retirement to the AI Barrier Chrome extension; as \(account.name), open a configured AI page once then run `ai-barrier browser uninstall`")
+                }
+            }
+        }
         if account == nil { print("  (no login user known; pass --user <login> to also remove the notify agent)") }
         if !r.problems.isEmpty { fail("\(r.problems.count) folder\(r.problems.count == 1 ? "" : "s") could not be restored; see above") }
     } catch { fail("\(error)") }
@@ -1432,6 +1481,7 @@ func usage(exitCode: Int32 = 2) -> Never {
       spotlight apply [--folder <path-or-name>] [--noindex]
                                        apply/repair Spotlight exclusion; --noindex renames the folder and updates config
       browser refresh|status|grant <file>|revoke <file>|install --extension <dir> [--native-host-dir <dir>]
+      browser uninstall [--purge]           retire the Chrome native host (tells the extension to stop blocking first)
                                        hash protected files and connect the unpacked Chrome extension; uploads are
                                        blocked by content hash, while a grant explicitly allows matching content
       lock | unlock [--folder <path-or-name>]
