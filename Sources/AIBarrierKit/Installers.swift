@@ -117,7 +117,8 @@ public enum Installers {
     public static func installLauncher(tool: ToolSpec, barrier: String = selfPath(), launcherHelper: String? = nil,
                                        dir: String = launchersDir(),
                                        configPath: String? = nil, homeOverride: String? = nil,
-                                       takeover: Bool = false) throws -> String {
+                                       takeover: Bool = false,
+                                       recordIn stateDir: String? = Paths.stateDir) throws -> String {
         guard let app = tool.appPath else { throw BarrierError.message("\(tool.id) has no appPath; nothing to wrap") }
         let bundle = takeover ? takeoverLauncherPath(for: tool, dir: dir) : launcherPath(for: tool, dir: dir)
         let originalInfo = appInfo(app)
@@ -189,7 +190,61 @@ public enum Installers {
         }
         let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         try plist.write(to: URL(fileURLWithPath: bundle + "/Contents/Info.plist"), options: .atomic)
+        if let stateDir { try recordLauncher(toolId: tool.id, bundlePath: bundle, stateDir: stateDir) }
         return bundle
+    }
+
+    /// Which wrapper bundles this barrier installed for a tool. A wrapper we created is a wrapper we
+    /// wrote down, and that is what keeps it recognisable after an `ai-barrier` upgrade replaces the
+    /// helper its executable was copied from — for the Dock launcher as much as for the takeover
+    /// wrapper, since both are copies of the same helper made once at install time.
+    public struct LauncherRecord: Codable, Equatable {
+        public var toolId: String
+        public var bundlePaths: [String]
+
+        public init(toolId: String, bundlePaths: [String]) {
+            self.toolId = toolId
+            self.bundlePaths = bundlePaths
+        }
+    }
+
+    public static func launcherRecordDir(stateDir: String = Paths.stateDir) -> String { stateDir + "/launchers" }
+    public static func launcherRecordPath(toolId: String, stateDir: String = Paths.stateDir) -> String {
+        launcherRecordDir(stateDir: stateDir) + "/\(toolId).json"
+    }
+
+    public static func launcherRecord(toolId: String, stateDir: String = Paths.stateDir) -> LauncherRecord? {
+        guard let data = FileManager.default.contents(atPath: launcherRecordPath(toolId: toolId, stateDir: stateDir)) else { return nil }
+        return try? JSONDecoder().decode(LauncherRecord.self, from: data)
+    }
+
+    /// Independent processes install and remove launchers, so the per-tool record is read-modify
+    /// written under the same file lock the rest of the shared state uses.
+    public static func recordLauncher(toolId: String, bundlePath: String, stateDir: String = Paths.stateDir) throws {
+        let path = launcherRecordPath(toolId: toolId, stateDir: stateDir)
+        try FileManager.default.createDirectory(atPath: launcherRecordDir(stateDir: stateDir), withIntermediateDirectories: true)
+        try StateLock.withFileLock(path) {
+            var paths = launcherRecord(toolId: toolId, stateDir: stateDir)?.bundlePaths ?? []
+            guard !paths.contains(where: { Paths.realpath($0) == Paths.realpath(bundlePath) }) else { return }
+            paths.append(bundlePath)
+            let data = try JSONEncoder().encode(LauncherRecord(toolId: toolId, bundlePaths: paths))
+            try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        }
+    }
+
+    public static func forgetLauncher(toolId: String, bundlePath: String, stateDir: String = Paths.stateDir) {
+        let path = launcherRecordPath(toolId: toolId, stateDir: stateDir)
+        guard Paths.exists(path) else { return }
+        try? StateLock.withFileLock(path) {
+            let paths = (launcherRecord(toolId: toolId, stateDir: stateDir)?.bundlePaths ?? [])
+                .filter { Paths.realpath($0) != Paths.realpath(bundlePath) }
+            if paths.isEmpty {
+                try? FileManager.default.removeItem(atPath: path)
+                return
+            }
+            let data = try JSONEncoder().encode(LauncherRecord(toolId: toolId, bundlePaths: paths))
+            try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+        }
     }
 
     /// Takeover is two-sided: a wrapper on disk *and* the original unregistered. The wrapper alone
@@ -251,9 +306,10 @@ public enum Installers {
         let hadEarlierTakeover = isTakeover(tool: tool, dir: dir)
         let stageDir = dir + "/.ai-barrier-takeover-stage-\(UUID().uuidString)"
         defer { try? FileManager.default.removeItem(atPath: stageDir) }
+        // The staged bundle is not where it will live, so it is recorded only once it is in place.
         let staged = try installLauncher(tool: tool, barrier: barrier, launcherHelper: launcherHelper,
                                          dir: stageDir, configPath: configPath,
-                                         homeOverride: homeOverride, takeover: true)
+                                         homeOverride: homeOverride, takeover: true, recordIn: nil)
         let record = TakeoverRecord(toolId: tool.id, name: tool.name, originalPath: original, wrapperPath: wrapper)
         // Did *this* call unregister the original? Only then is there anything to recover, and only
         // then may a record be written: `restore` treats a record as proof that a live app's
@@ -273,6 +329,7 @@ public enum Installers {
             stagedInstalled = true
             try LaunchServices.require(["-f", wrapper], runner: runner)
             try writeTakeoverRecord(record, stateDir: stateDir)
+            try recordLauncher(toolId: tool.id, bundlePath: wrapper, stateDir: stateDir)
             if previousMoved { try FileManager.default.removeItem(atPath: backup) }
         } catch {
             if hadEarlierTakeover {
@@ -359,6 +416,7 @@ public enum Installers {
         }
         try FileManager.default.removeItem(atPath: backup)
         removeTakeoverRecord(toolId: tool.id, stateDir: stateDir)
+        forgetLauncher(toolId: tool.id, bundlePath: wrapper, stateDir: stateDir)
         return .restored
     }
 
@@ -417,10 +475,11 @@ public enum Installers {
     ///
     /// - the executable is byte-for-byte the `ai-barrier-launcher` beside the `ai-barrier` binary
     ///   running this check — being identical to our helper *is* being our helper; or
-    /// - our own takeover record in the state dir names this wrapper. We wrote the wrapper down
-    ///   when we installed it, and an upgrade replaces the installed helper without re-staging the
-    ///   wrapper's copy, so the record is what keeps a perfectly good wrapper recognisable after
-    ///   `ai-barrier` is upgraded (Homebrew even moves the old helper out from under it).
+    /// - one of our own install records in the state dir names this wrapper. We wrote every wrapper
+    ///   down when we installed it — the Dock launcher as well as the takeover wrapper — and an
+    ///   upgrade replaces the installed helper without re-staging either copy, so the record is what
+    ///   keeps a perfectly good wrapper recognisable afterwards (Homebrew even moves the old helper
+    ///   out from under it).
     ///
     /// Neither half may be a path relative to `Paths.home`: the root daemon's home is `/var/root`
     /// while it scans the captain's processes, so `stateDir` is passed in for that case.
@@ -433,8 +492,9 @@ public enum Installers {
               info["CFBundleIdentifier"] as? String == launcherBundleIdentifier(toolId: toolId),
               info[launcherBarrierPathKey] is String else { return .foreign }
         if filesHaveIdenticalContents(path, helper ?? launcherHelperPath(barrier: selfPath())) { return .verified }
-        if let record = takeoverRecord(toolId: toolId, stateDir: stateDir),
-           Paths.realpath(record.wrapperPath) == Paths.realpath(bundle) { return .verified }
+        let ourBundles = (launcherRecord(toolId: toolId, stateDir: stateDir)?.bundlePaths ?? [])
+            + [takeoverRecord(toolId: toolId, stateDir: stateDir)?.wrapperPath].compactMap { $0 }
+        if ourBundles.contains(where: { Paths.realpath($0) == Paths.realpath(bundle) }) { return .verified }
         return .unverified
     }
 
@@ -564,10 +624,12 @@ public enum Installers {
         return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
     }
 
-    public static func removeLauncher(tool: ToolSpec, dir: String = launchersDir()) throws -> Bool {
+    public static func removeLauncher(tool: ToolSpec, dir: String = launchersDir(),
+                                      stateDir: String = Paths.stateDir) throws -> Bool {
         let bundle = launcherPath(for: tool, dir: dir)
         guard Paths.exists(bundle) else { return false }
         try FileManager.default.removeItem(atPath: bundle)
+        forgetLauncher(toolId: tool.id, bundlePath: bundle, stateDir: stateDir)
         return true
     }
 

@@ -930,15 +930,26 @@ copy it. The proof is either of two things that a copy cannot fake:
 
 * the executable is byte-for-byte the `ai-barrier-launcher` beside the `ai-barrier` **running the
   check** (not the one recorded at install time): being identical to our helper is being it; or
-* our own takeover record in the state dir names that wrapper. We wrote it down when we installed
-  it, which is what carries a good wrapper across an `ai-barrier` upgrade. The root daemon is handed
-  the captain's state dir, since its own is root's.
+* one of our own install records in the state dir names that wrapper. Every wrapper we create is
+  written to `<state dir>/launchers/<tool>.json` (a takeover also leaves its own record), which is
+  what carries a good wrapper — Dock launcher as much as takeover wrapper, since both are copies of
+  the same helper made once — across an `ai-barrier` upgrade. The root daemon is handed the
+  captain's state dir, since its own is root's.
 
 A bundle that claims and cannot prove is *not* excluded: it stays monitored, so impersonation buys
 nothing, and `ai-barrier doctor` reports it ("launcher wrapper identity") so a wrapper stale after
 an upgrade is named rather than discovered as an offender. An ordinary app the user installed at the
 same path — `~/Applications/Zed.app`, which Zed's own installer offers — makes no claim at all and
 is ignored entirely.
+
+The same upgrade breaks something worse if left alone: `selfPath()` resolves symlinks, so a Homebrew
+install bakes `…/Cellar/ai-barrier/<version>/bin/ai-barrier` into the wrapper and `brew upgrade`
+deletes exactly that directory. For a taken-over app the wrapper is the only way left to open it by
+name — `lsregister -u` removed the original's — and the failure would surface only on the stderr of
+an `LSUIElement` process nobody reads. The wrapper therefore treats the recorded path as a starting
+point and re-resolves at launch: back up the Cellar to the prefix `bin/ai-barrier` symlink Homebrew
+maintains across versions, then `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, then PATH.
+`ai-barrier doctor` FAILs ("launcher can reach ai-barrier") when none of them resolves.
 
 `ai-barrier-launcher --identity` prints the build marker. That is a diagnostic for a human holding a
 binary; nothing in the matcher or doctor decides anything from it, and it is an explicit lone

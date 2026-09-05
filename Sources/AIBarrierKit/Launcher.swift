@@ -25,6 +25,29 @@ public struct LauncherInvocation: Equatable {
                                   home: (home?.isEmpty ?? true) ? nil : home)
     }
 
+    /// Where `ai-barrier` actually is *now*, in preference order. The recorded path is only where it
+    /// was when the wrapper was installed: `selfPath()` resolves symlinks, so a Homebrew install
+    /// bakes in `…/Cellar/ai-barrier/<version>/bin/ai-barrier`, and `brew upgrade` deletes exactly
+    /// that directory. The wrapper is the only way a taken-over app still opens by name, so it looks
+    /// past the recorded path — first back up the Cellar to the prefix symlink Homebrew maintains
+    /// across versions, then the usual install locations — instead of failing into an unread stderr.
+    public func barrierCandidates(home: String = NSHomeDirectory(), pathEnv: String? = nil) -> [String] {
+        var out = [barrier]
+        if let cellar = barrier.range(of: "/Cellar/ai-barrier/") {
+            out.append(String(barrier[barrier.startIndex..<cellar.lowerBound]) + "/bin/ai-barrier")
+        }
+        out += ["/opt/homebrew/bin/ai-barrier", "/usr/local/bin/ai-barrier", home + "/.local/bin/ai-barrier"]
+        out += (pathEnv ?? "").split(separator: ":").map { String($0) + "/ai-barrier" }
+        var seen = Set<String>()
+        return out.filter { seen.insert($0).inserted }
+    }
+
+    public func resolvedBarrier(home: String = NSHomeDirectory(),
+                                pathEnv: String? = ProcessInfo.processInfo.environment["PATH"],
+                                isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }) -> String? {
+        barrierCandidates(home: home, pathEnv: pathEnv).first(where: isExecutable)
+    }
+
     /// Everything after the executable. `--` is always present so a document path or URL that looks
     /// like a flag is still passed through to the tool.
     public func arguments(passthrough: [String]) -> [String] {

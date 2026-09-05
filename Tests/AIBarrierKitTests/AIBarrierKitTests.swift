@@ -569,7 +569,8 @@ final class InstallerTests: XCTestCase {
         try "icns".write(toFile: fakeApp + "/Contents/Resources/Fake.icns", atomically: true, encoding: .utf8)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: fakeApp)
         let bundle = try Installers.installLauncher(tool: tool, barrier: barrier, dir: dir,
-                                                     configPath: "/tmp/custom.json", homeOverride: "/tmp/barrier-home")
+                                                     configPath: "/tmp/custom.json", homeOverride: "/tmp/barrier-home",
+                                                     recordIn: dir + "/state")
         XCTAssertEqual(bundle, dir + "/Fake (AI Barrier).app")
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: bundle + "/Contents/MacOS/launch")),
                        try Data(contentsOf: URL(fileURLWithPath: helper)),
@@ -587,8 +588,12 @@ final class InstallerTests: XCTestCase {
                      "the Dock launcher execs into the app and keeps its pid, so it stays an ordinary app bundle")
         XCTAssertNil(info[Installers.takeoverMarkerKey], "the Dock launcher must not read as a takeover wrapper")
         XCTAssertTrue(Paths.exists(bundle + "/Contents/Resources/Fake.icns"), "the real app's icon is copied so the Dock tile looks the same")
-        XCTAssertTrue(try Installers.removeLauncher(tool: tool, dir: dir))
-        XCTAssertFalse(try Installers.removeLauncher(tool: tool, dir: dir))
+        XCTAssertEqual(Installers.launcherRecord(toolId: "fake", stateDir: dir + "/state")?.bundlePaths, [bundle],
+                       "the barrier writes down every wrapper it installs")
+        XCTAssertTrue(try Installers.removeLauncher(tool: tool, dir: dir, stateDir: dir + "/state"))
+        XCTAssertNil(Installers.launcherRecord(toolId: "fake", stateDir: dir + "/state"),
+                     "removing the wrapper takes its record with it")
+        XCTAssertFalse(try Installers.removeLauncher(tool: tool, dir: dir, stateDir: dir + "/state"))
     }
 
     func testLauncherHelperLivesBesideBarrierBinary() {
@@ -891,7 +896,7 @@ final class InstallerTests: XCTestCase {
         let wrapper = try Installers.installTakeover(tool: tool, barrier: barrier, dir: captainApplications,
                                                      stateDir: state,
                                                      runner: { _ in .init(status: 0, output: "") })
-        let dock = try Installers.installLauncher(tool: tool, barrier: barrier, dir: captainApplications)
+        let dock = try Installers.installLauncher(tool: tool, barrier: barrier, dir: captainApplications, recordIn: state)
         // What the root daemon runs: its own home and state dir are root's, the wrapper is the
         // captain's, and the helper is the one this binary would install right now.
         let ours = barrierLauncherPredicate(helper: Installers.launcherHelperPath(barrier: barrier), stateDir: state)
@@ -947,6 +952,107 @@ final class InstallerTests: XCTestCase {
         try FileManager.default.removeItem(atPath: bin)
         XCTAssertNil(ToolMatcher.match(helperProcess, tools: [tool], isBarrierLauncher: ours),
                      "Homebrew moves the helper away on upgrade; our own install record still names this wrapper")
+    }
+
+    /// The Dock launcher is a copy of the same helper, made once at install time, and plain
+    /// `launcher install` never wrote a takeover record — so before the launcher record existed, a
+    /// routine `ai-barrier` upgrade turned every healthy Dock wrapper `.unverified` and doctor
+    /// warned about it on every run.
+    func testDockLauncherStaysVerifiedAfterAnAIBarrierUpgrade() throws {
+        let dir = NSTemporaryDirectory() + "aib-dock-upgrade-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let bin = dir + "/opt"
+        let barrier = try installedBarrier(in: bin)
+        let state = dir + "/state"
+        let app = dir + "/Original/Cursor.app"
+        try makeFakeApp(app)
+        let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: app, pathPatterns: ["/Cursor.app/"])
+        let dock = try Installers.installLauncher(tool: tool, barrier: barrier, dir: dir, recordIn: state)
+        let helperPath = Installers.launcherHelperPath(barrier: barrier)
+        let identity: (String) -> Installers.LauncherIdentity = {
+            Installers.launcherIdentity(ofExecutable: $0, helper: helperPath, stateDir: state)
+        }
+        XCTAssertEqual(identity(dock + "/Contents/MacOS/launch"), .verified)
+
+        try helperBinary(build: "B").write(toFile: helperPath, atomically: true, encoding: .utf8)
+
+        XCTAssertEqual(identity(dock + "/Contents/MacOS/launch"), .verified,
+                       "the wrapper is still the one we installed; only the helper beside ai-barrier moved on")
+        let cfg = Config(protectedFolder: "/tmp/protected", tools: [tool])
+        XCTAssertNil(Doctor.launcherChecks(config: cfg, dir: dir, identity: identity)
+                        .first { $0.name == "launcher wrapper identity" },
+                     "an untouched Dock launcher must not be reported after every upgrade")
+    }
+
+    /// `selfPath()` resolves symlinks, so a Homebrew install bakes the versioned Cellar path into the
+    /// wrapper and `brew upgrade` deletes exactly that directory. For a taken-over app the wrapper is
+    /// the only way left to open it by name, so the recorded path is a starting point, not a promise.
+    func testWrapperFindsAIBarrierAgainAfterABrewUpgradeMovesIt() throws {
+        let dir = NSTemporaryDirectory() + "aib-brew-upgrade-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let prefix = dir + "/opt/homebrew"
+        let oldCellar = prefix + "/Cellar/ai-barrier/0.9.0/bin"
+        let newCellar = prefix + "/Cellar/ai-barrier/1.0.0/bin"
+        for path in [oldCellar, newCellar, prefix + "/bin"] {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
+        for path in [oldCellar + "/ai-barrier", newCellar + "/ai-barrier"] {
+            try "barrier".write(toFile: path, atomically: true, encoding: .utf8)
+            chmod(path, 0o755)
+        }
+        // What Homebrew keeps stable across versions.
+        try? FileManager.default.removeItem(atPath: prefix + "/bin/ai-barrier")
+        try FileManager.default.createSymbolicLink(atPath: prefix + "/bin/ai-barrier",
+                                                   withDestinationPath: oldCellar + "/ai-barrier")
+        let invocation = LauncherInvocation(barrier: oldCellar + "/ai-barrier", toolId: "cursor")
+        XCTAssertEqual(invocation.resolvedBarrier(home: dir, pathEnv: nil), oldCellar + "/ai-barrier",
+                       "while it is there, the recorded path wins")
+
+        try FileManager.default.removeItem(atPath: prefix + "/Cellar/ai-barrier/0.9.0")
+        try FileManager.default.removeItem(atPath: prefix + "/bin/ai-barrier")
+        try FileManager.default.createSymbolicLink(atPath: prefix + "/bin/ai-barrier",
+                                                   withDestinationPath: newCellar + "/ai-barrier")
+
+        XCTAssertEqual(invocation.resolvedBarrier(home: dir, pathEnv: prefix + "/bin"), prefix + "/bin/ai-barrier",
+                       "after brew upgrade the wrapper follows the prefix symlink Homebrew maintains")
+        XCTAssertEqual(invocation.arguments(passthrough: ["doc.txt"]), ["launch", "cursor", "--", "doc.txt"],
+                       "resolving the binary changes nothing about what is asked of it")
+        XCTAssertNil(LauncherInvocation(barrier: dir + "/gone/ai-barrier", toolId: "cursor")
+                        .resolvedBarrier(home: dir, pathEnv: nil, isExecutable: { _ in false }),
+                     "with nothing anywhere the launcher reports rather than silently exec'ing a missing path")
+    }
+
+    /// A wrapper whose `ai-barrier` is gone opens nothing, and takeover already removed the app's own
+    /// name registration, so nothing else will open it either. Doctor has to fail on that.
+    func testDoctorFailsWhenAWrapperCannotReachAIBarrier() throws {
+        let dir = NSTemporaryDirectory() + "aib-unreachable-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let bin = dir + "/opt"
+        let barrier = try installedBarrier(in: bin)
+        let state = dir + "/state"
+        let app = dir + "/Original/Fake.app"
+        try makeFakeApp(app)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: app)
+        let cfg = Config(protectedFolder: "/tmp/protected", tools: [tool])
+        _ = try Installers.installTakeover(tool: tool, barrier: barrier, dir: dir, stateDir: state,
+                                           runner: { _ in .init(status: 0, output: "") })
+        let identity: (String) -> Installers.LauncherIdentity = {
+            Installers.launcherIdentity(ofExecutable: $0, helper: Installers.launcherHelperPath(barrier: barrier), stateDir: state)
+        }
+        // Only what this scratch tree holds; the machine running the tests has its own ai-barrier.
+        let reachable: (String) -> Bool = { recorded in
+            LauncherInvocation(barrier: recorded, toolId: "fake")
+                .resolvedBarrier(home: dir, pathEnv: nil, isExecutable: { Paths.exists($0) }) != nil
+        }
+        XCTAssertNil(Doctor.launcherChecks(config: cfg, dir: dir, identity: identity, barrierReachable: reachable)
+                        .first { $0.name == "launcher can reach ai-barrier" })
+
+        try FileManager.default.removeItem(atPath: bin)
+
+        let checks = Doctor.launcherChecks(config: cfg, dir: dir, identity: identity, barrierReachable: reachable)
+        let broken = checks.first { $0.name == "launcher can reach ai-barrier" }
+        XCTAssertEqual(broken?.verdict, .fail)
+        XCTAssertTrue(broken?.detail.contains("fake") ?? false, broken?.detail ?? "")
     }
 
     /// The plist keys prove nothing — anyone can copy them, park the bundle at the wrapper path, and
@@ -1017,6 +1123,7 @@ final class InstallerTests: XCTestCase {
 
         try "something else entirely".write(toFile: wrapper + "/Contents/MacOS/launch", atomically: true, encoding: .utf8)
         try FileManager.default.removeItem(atPath: Installers.takeoverRecordPath(toolId: "fake", stateDir: state))
+        Installers.forgetLauncher(toolId: "fake", bundlePath: wrapper, stateDir: state)
         let checks = Doctor.launcherChecks(config: cfg, dir: dir, identity: identity)
         XCTAssertEqual(checks.map { $0.verdict }, [.warn])
         XCTAssertTrue(checks[0].detail.contains("fake"), checks[0].detail)

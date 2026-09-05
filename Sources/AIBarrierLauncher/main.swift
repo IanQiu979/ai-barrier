@@ -21,18 +21,30 @@ private func environmentBlock(home: String?) -> [String: String] {
 /// The Dock launcher's path: replace this process with `ai-barrier launch`, so the pid a Dock tile
 /// was started under is the pid that ends up running the real app.
 private func execBarrier(_ invocation: LauncherInvocation, passthrough: [String]) -> Never {
-    let argv = [invocation.barrier] + invocation.arguments(passthrough: passthrough)
+    let barrier = resolveBarrier(invocation)
+    let argv = [barrier] + invocation.arguments(passthrough: passthrough)
     var cargs = argv.map { strdup($0) } + [nil]
     var cenv = environmentBlock(home: invocation.home).map { strdup("\($0.key)=\($0.value)") } + [nil]
-    execve(invocation.barrier, &cargs, &cenv)
-    fail(1, "AI Barrier launcher could not exec \(invocation.barrier): \(String(cString: strerror(errno)))")
+    execve(barrier, &cargs, &cenv)
+    fail(1, "AI Barrier launcher could not exec \(barrier): \(String(cString: strerror(errno)))")
+}
+
+/// The recorded path is where `ai-barrier` was at install time; an upgrade can move it (Homebrew
+/// deletes the whole versioned Cellar directory). Resolve it again on every launch.
+private func resolveBarrier(_ invocation: LauncherInvocation) -> String {
+    guard let found = invocation.resolvedBarrier() else {
+        fail(1, "AI Barrier launcher could not find ai-barrier; tried "
+            + invocation.barrierCandidates(pathEnv: ProcessInfo.processInfo.environment["PATH"]).joined(separator: ", ")
+            + ". Reinstall the wrapper with `ai-barrier launcher install`.")
+    }
+    return found
 }
 
 /// The takeover wrapper's path: spawn `ai-barrier launch` as a child, because this process has to
 /// stay an NSApplication long enough to receive the GetURL Apple Event a URL launch delivers.
 private func spawnBarrier(_ invocation: LauncherInvocation, passthrough: [String]) throws {
     let process = Process()
-    process.executableURL = URL(fileURLWithPath: invocation.barrier)
+    process.executableURL = URL(fileURLWithPath: resolveBarrier(invocation))
     process.arguments = invocation.arguments(passthrough: passthrough)
     if invocation.home != nil { process.environment = environmentBlock(home: invocation.home) }
     try process.run()

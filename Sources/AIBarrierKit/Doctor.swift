@@ -194,7 +194,9 @@ public enum Doctor {
     public static func launcherChecks(config: Config, dir: String = Installers.launchersDir(),
                                       systemDaemonInstalled: Bool = false,
                                       identity: (String) -> Installers.LauncherIdentity
-                                          = { Installers.launcherIdentity(ofExecutable: $0) }) -> [Check] {
+                                          = { Installers.launcherIdentity(ofExecutable: $0) },
+                                      barrierReachable: (String) -> Bool
+                                          = { LauncherInvocation(barrier: $0, toolId: "").resolvedBarrier() != nil }) -> [Check] {
         var out: [Check] = []
         // Only a bundle wearing our plist keys that cannot be proven ours: either a wrapper whose
         // executable is no longer the helper, or something impersonating one. The matcher does not
@@ -210,6 +212,24 @@ public enum Doctor {
                              "\(unverified.joined(separator: ", ")): a bundle at the wrapper path claims to be an AI Barrier launcher "
                                 + "but cannot be proven one, so the watcher treats its launches as the tool running outside the barrier — "
                                 + "reinstall with `ai-barrier launcher install [--takeover]`, or remove the bundle if you did not install it"))
+        }
+        // A wrapper whose `ai-barrier` it cannot find opens nothing, and for a taken-over app there
+        // is no other way left to open it by name: `lsregister -u` removed the original. The helper
+        // looks past its recorded path, so this fires only when nothing resolves at all.
+        let unreachable = config.tools.filter { tool in
+            [Installers.takeoverLauncherPath(for: tool, dir: dir), Installers.launcherPath(for: tool, dir: dir)]
+                .contains { bundle in
+                    guard Paths.exists(bundle),
+                          let info = Installers.appInfo(bundle),
+                          let recorded = info[Installers.launcherBarrierPathKey] as? String else { return false }
+                    return !barrierReachable(recorded)
+                }
+        }.map { $0.id }
+        if !unreachable.isEmpty {
+            out.append(Check(.fail, "launcher can reach ai-barrier",
+                             "\(unreachable.joined(separator: ", ")): the wrapper's ai-barrier is gone and no install location has one "
+                                + "(an upgrade can move it), so opening the app by name does nothing — "
+                                + "reinstall with `ai-barrier launcher install [--takeover]`"))
         }
         let missing = config.tools.filter {
             $0.mode != .off && $0.appPath != nil && $0.isInstalled
@@ -364,7 +384,8 @@ public enum Doctor {
             out += shimChecks(config: c)
             out += launcherChecks(config: c, dir: Installers.launchersDir(home: account.home),
                                   systemDaemonInstalled: layout.isInstalled,
-                                  identity: { Installers.launcherIdentity(ofExecutable: $0, stateDir: Paths.stateDir(home: account.home)) })
+                                  identity: { Installers.launcherIdentity(ofExecutable: $0, stateDir: Paths.stateDir(home: account.home)) },
+                                  barrierReachable: { LauncherInvocation(barrier: $0, toolId: "").resolvedBarrier(home: account.home) != nil })
         } else {
             out.append(Check(.warn, "config", "no user config; `ai-barrier init --folder <path>`"))
         }
