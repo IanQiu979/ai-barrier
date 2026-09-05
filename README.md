@@ -25,7 +25,8 @@ The enforcement question is answered and both answers are shipped.
   directories it works in. CLI tools only; GUI apps stay on the sandbox + vault.
 * **Every GUI launch path** (M4): `ai-barrier launcher install --takeover` makes the barrier's
   wrapper the LaunchServices result for the app's real name, so Spotlight, `open -a`, and Open
-  With enter the sandbox too, with the document the launch carried forwarded to the app.
+  With enter the sandbox too. Its compiled launcher forwards document paths and handles GetURL
+  Apple Events, so registered URL schemes enter the same barrier path.
   `launcher restore` is the tested undo; the per-user watcher reasserts an installed takeover after
   the original app's bundle version changes. LaunchServices registrations are per user, so the root
   daemon from `install --system` cannot do that repair — reassert it yourself with
@@ -39,7 +40,7 @@ Requires Xcode command line tools (Swift 5.9+). No third-party dependencies.
 
 ```sh
 swift build -c release
-cp .build/release/ai-barrier ~/.local/bin/       # or anywhere on PATH
+cp .build/release/ai-barrier .build/release/ai-barrier-launcher ~/.local/bin/
 swift test                                        # unit tests
 scripts/build-app.sh                              # dist/AI Barrier.app, ad-hoc signed
 ```
@@ -113,16 +114,16 @@ Then:
 
 * `claude …` from any shell now starts inside the barrier (the shim re-enters `ai-barrier run`).
 * Open Cursor / ChatGPT / Claude from the Dock, Spotlight, `open -a`, or Open With. LaunchServices
-  resolves the real display name to a local wrapper that execs `ai-barrier launch <id>`, passing on
-  the document you opened. The original's URL schemes stay registered through the takeover, but a
-  `scheme://` launch reaches an app as an Apple Event, not as argv, so the wrapper cannot hand it on
+  resolves the real display name to a local wrapper whose compiled helper invokes
+  `ai-barrier launch <id>`, passing on the document you opened or the URL from a GetURL Apple Event
   ([FINDINGS §18.1](docs/FINDINGS.md)). If the plain app is already running, the wrapper refuses with
   a banner instead of silently handing off to the unsandboxed instance. Run
   `ai-barrier launcher restore [tool-id...]` to remove takeover wrappers and immediately restore the
   original app registrations; if a wrapper was deleted by hand, restore re-registers the original so
   the name still resolves. Restore only ever touches a registration for a tool AI Barrier recorded a
   takeover for, so running it on a machine that never took anything over changes nothing; it always
-  attempts every selected tool, reports each failure, and exits non-zero if any failed.
+  attempts every selected tool, reports each failure, and exits non-zero if any failed. Reinstalling
+  an existing takeover is transactional: failure restores the previous wrapper and keeps its record.
 * Anything still started outside the barrier (for example, another agent invoking the original
   bundle by its absolute path) is caught by the watcher, which launchd keeps running.
 

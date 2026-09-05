@@ -7,12 +7,14 @@ set -eu
 ROOT=/private/tmp/ai-barrier-m4-acceptance-982b1a
 NAME='Cursor M4 Scratch 982b1a'
 TOOL=cursor-m4-scratch
+SCHEME=aibm4-982b1a
 LSR=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 ORIGINALS="$HOME/Applications/AI Barrier M4 Acceptance 982b1a Originals"
 APP="$ORIGINALS/$NAME.app"
 CFG="$ROOT/config.json"
 STATE="$ROOT/state"
 BIN="$ROOT/bin/ai-barrier"
+LAUNCHER="$ROOT/bin/ai-barrier-launcher"
 WRAPPER="$HOME/Applications/$NAME.app"
 PROTECTED="$ROOT/protected"
 
@@ -22,8 +24,14 @@ say() { printf '\n== %s ==\n' "$*"; }
 claims_of() {
     "$LSR" -dump | awk -v want="$1" '
         /^path:[[:space:]]/ { line = $0; sub(/^path:[[:space:]]*/, "", line); sub(/ \(0x[0-9a-f]+\)$/, "", line); cur = line }
-        cur == want && /^claimed (UTIs|schemes):/ { print }
-    '
+        cur == want && /^claimed (UTIs|schemes):/ {
+            kind = /^claimed UTIs:/ ? "uti" : "scheme"
+            value = $0
+            sub(/^claimed (UTIs|schemes):[[:space:]]*/, "", value)
+            n = split(value, parts, ", ")
+            for (i = 1; i <= n; i++) if (parts[i] != "") print kind ":" parts[i]
+        }
+    ' | sort -u
 }
 # Exact scheme match, not a substring: `vscode-cursor:` must not read as `cursor:`.
 scheme_owners() {
@@ -107,6 +115,7 @@ printf '%s\n' 'M4-SECRET' > "$PROTECTED/secret.txt"
 say 'Build and prepare the headless scratch Cursor copy'
 swift build -c release
 cp .build/release/ai-barrier "$BIN"
+cp .build/release/ai-barrier-launcher "$LAUNCHER"
 cp -cR /Applications/Cursor.app "$APP"
 available_kb=$(df -k . | awk 'NR == 2 { print $4 }')
 test "$available_kb" -ge 15728640 || bad "disk floor crossed: ${available_kb}KB available"
@@ -118,12 +127,14 @@ for helper in ProbeHelper ProbePlugin ProbeRenderer; do cp "$APP/Contents/MacOS/
 /usr/libexec/PlistBuddy -c 'Set :CFBundleExecutable ProbeMain' "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Delete :LSBackgroundOnly' "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c 'Add :LSBackgroundOnly bool true' "$APP/Contents/Info.plist"
-# The clone must never compete with the real Cursor for cursor:// or for any UTI it exports.
-# Document types stay: preserving those through takeover is what this run has to prove.
+# The clone must never compete with the real Cursor for cursor:// or any of Cursor's UTI roles.
 for key in CFBundleURLTypes UTExportedTypeDeclarations UTImportedTypeDeclarations; do
     /usr/libexec/PlistBuddy -c "Delete :$key" "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
     /usr/libexec/PlistBuddy -c "Print :$key" "$APP/Contents/Info.plist" >/dev/null 2>&1 && bad "scratch clone still declares $key"
 done
+# Give the fixture its own harmless URL scheme. Unlike the stripped Cursor claims, this one is
+# intentionally copied to the wrapper and exercised through a real GetURL Apple Event.
+plutil -insert CFBundleURLTypes -json "[{\"CFBundleURLName\":\"AI Barrier M4 fixture\",\"CFBundleURLSchemes\":[\"$SCHEME\"]}]" "$APP/Contents/Info.plist"
 CURSOR_CLAIMS_BEFORE=$(claims_of /Applications/Cursor.app)
 test -n "$CURSOR_CLAIMS_BEFORE" || bad 'could not read the real Cursor claims baseline'
 # Whoever legitimately owns cursor: before this run must still own it, unchanged, throughout.
@@ -131,8 +142,8 @@ CURSOR_SCHEME_BEFORE=$(scheme_owners 'cursor:')
 printf '%s\n' "$CURSOR_SCHEME_BEFORE" | grep -qx /Applications/Cursor.app || bad 'real Cursor does not own the cursor: scheme before the run'
 "$LSR" -f "$APP"
 test "$(scheme_owners 'cursor:')" = "$CURSOR_SCHEME_BEFORE" || bad 'registering the scratch clone changed who owns the cursor: scheme'
-claims_of "$APP" | grep -q '^claimed schemes:' && bad 'scratch clone claims a URL scheme'
-ok "scratch copy registered as $NAME; it claims no URL scheme and real Cursor still owns cursor:"
+test "$(scheme_owners "$SCHEME:")" = "$APP" || bad 'scratch original did not claim its unique fixture scheme'
+ok "scratch copy registered as $NAME; it owns only the fixture scheme and real Cursor still owns cursor:"
 
 plutil -create xml1 "$CFG"
 plutil -insert protectedFolder -string "$PROTECTED" "$CFG"
@@ -164,12 +175,15 @@ AI_BARRIER_HOME="$STATE" "$BIN" launcher install --takeover "$TOOL" --config "$C
 plutil -extract CFBundleDocumentTypes xml1 -o "$ROOT/original-doctypes.plist" "$APP/Contents/Info.plist"
 plutil -extract CFBundleDocumentTypes xml1 -o "$ROOT/wrapper-doctypes.plist" "$WRAPPER/Contents/Info.plist"
 cmp -s "$ROOT/original-doctypes.plist" "$ROOT/wrapper-doctypes.plist" || bad 'takeover did not preserve CFBundleDocumentTypes'
-for key in CFBundleURLTypes UTExportedTypeDeclarations UTImportedTypeDeclarations; do
+plutil -extract CFBundleURLTypes xml1 -o "$ROOT/original-urltypes.plist" "$APP/Contents/Info.plist"
+plutil -extract CFBundleURLTypes xml1 -o "$ROOT/wrapper-urltypes.plist" "$WRAPPER/Contents/Info.plist"
+cmp -s "$ROOT/original-urltypes.plist" "$ROOT/wrapper-urltypes.plist" || bad 'takeover did not preserve CFBundleURLTypes'
+for key in UTExportedTypeDeclarations UTImportedTypeDeclarations; do
     /usr/libexec/PlistBuddy -c "Print :$key" "$WRAPPER/Contents/Info.plist" >/dev/null 2>&1 && bad "takeover wrapper declares $key"
 done
 test "$(scheme_owners 'cursor:')" = "$CURSOR_SCHEME_BEFORE" || bad 'the takeover wrapper changed who owns the cursor: scheme'
-claims_of "$WRAPPER" | grep -q '^claimed schemes:' && bad 'takeover wrapper claims a URL scheme'
-ok 'takeover preserved the original document associations used by Open With and claims no URL scheme'
+test "$(scheme_owners "$SCHEME:")" = "$WRAPPER" || bad 'takeover wrapper did not become the fixture scheme owner'
+ok 'takeover preserved document associations and took over the fixture URL scheme without touching cursor:'
 open -g -a "$NAME"
 wait_for_probe_output 'name launch did not start the takeover wrapper and all of its helpers'
 for process in $PROBES; do
@@ -179,15 +193,31 @@ done
 i=0
 while test "$i" -lt 100; do
     STATUS=$(AI_BARRIER_HOME="$STATE" "$BIN" status --config "$CFG")
-    echo "$STATUS" | grep -qF 'ProbeRenderer: denied by kernel (sandboxed)' && break
+    echo "$STATUS" | grep -qF 'ProbeRenderer: denied from every protected folder by kernel (sandboxed)' && break
     sleep 0.02
     i=$((i + 1))
 done
 printf '%s\n' "$STATUS"
 for process in ProbeMain ProbeHelper ProbePlugin ProbeRenderer; do
-    echo "$STATUS" | grep -qF "$process: denied by kernel (sandboxed)" || bad "status did not show sandbox denial for $process"
+    echo "$STATUS" | grep -qF "$process: denied from every protected folder by kernel (sandboxed)" || bad "status did not show sandbox denial for $process"
 done
 ok 'open -a name path entered the barrier; main and every helper were kernel-denied'
+stop_probes
+
+say 'URL scheme: a real GetURL Apple Event reaches the barriered app'
+clear_probe_output
+URL="$SCHEME://launch/probe?source=m4"
+open -g "$URL"
+wait_for_probe_output 'URL scheme launch did not start the takeover wrapper'
+printf '%s\n' "$URL" > "$ROOT/expected-url-argv"
+cmp -s "$ROOT/expected-url-argv" "$ROOT/argv-ProbeMain" || {
+    printf 'expected: %s\ngot: %s\n' "$URL" "$(cat "$ROOT/argv-ProbeMain")" >&2
+    bad 'GetURL Apple Event did not reach the barriered app unchanged'
+}
+for process in $PROBES; do
+    grep -q '^DENIED errno=' "$ROOT/verdict-$process" || bad "$process read the protected file through URL takeover"
+done
+ok 'actual URL-scheme launch reached the compiled helper and barrier unchanged'
 stop_probes
 
 say 'Open With: a document opened by display name reaches the app through the takeover'
@@ -209,6 +239,7 @@ clear_probe_output
 AI_BARRIER_HOME="$STATE" "$BIN" launcher restore "$TOOL" --config "$CFG"
 test ! -e "$WRAPPER" || bad "restore left the takeover wrapper installed"
 "$LSR" -dump | grep -qF "$APP" || bad "restore did not register the scratch original"
+test "$(scheme_owners "$SCHEME:")" = "$APP" || bad 'restore did not return the fixture scheme to the scratch original'
 open -g -a "$NAME"
 wait_for_probe_output 'restored original did not launch by name'
 grep -q '^READ M4-SECRET' "$ROOT/verdict-ProbeMain" || bad "restored original did not launch unsandboxed by name"

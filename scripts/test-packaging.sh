@@ -20,6 +20,7 @@ fi
 "$ROOT/scripts/build-app.sh" --configuration debug --output "$APP"
 test -x "$APP/Contents/MacOS/AI Barrier"
 test -x "$APP/Contents/MacOS/ai-barrier"
+test -x "$APP/Contents/MacOS/ai-barrier-launcher"
 /usr/bin/plutil -lint "$APP/Contents/Info.plist"
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = "dev.ai-barrier.app"
 test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")" = "13.0"
@@ -39,6 +40,7 @@ PREFIX="$TEST_ROOT/prefix"
 AI_BARRIER_ARCHIVE_URL="file://$CLI_ARCHIVE" AI_BARRIER_CHECKSUM_URL="file://$DIST/checksums.txt" AI_BARRIER_PREFIX="$PREFIX" \
   /bin/sh "$ROOT/scripts/install.sh" --version "$VERSION"
 test -x "$PREFIX/bin/ai-barrier"
+test -x "$PREFIX/bin/ai-barrier-launcher"
 "$PREFIX/bin/ai-barrier" help >/dev/null
 
 printf '%064d  %s\n' 0 "$(basename "$CLI_ARCHIVE")" > "$TEST_ROOT/bad-checksums.txt"

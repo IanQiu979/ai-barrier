@@ -81,34 +81,24 @@ public enum Installers {
     public static let takeoverMarkerKey = "AIBarrierTakeover"
     public static let takeoverOriginalPathKey = "AIBarrierOriginalAppPath"
     public static let takeoverOriginalVersionKey = "AIBarrierOriginalBundleVersion"
+    public static let launcherBarrierPathKey = "AIBarrierExecutablePath"
+    public static let launcherToolIDKey = "AIBarrierToolID"
+    public static let launcherConfigPathKey = "AIBarrierConfigPath"
+    public static let launcherHomeKey = "AIBarrierHome"
 
-    /// The wrapper's executable. A Dock launch carries no shell environment, so a non-default
-    /// config path / state dir must be baked in here (mirrors the LaunchAgent).
-    ///
-    /// Everything LaunchServices hands the wrapper is forwarded to the app after `--`: an Open With
-    /// or document launch arrives as argv on the wrapper's executable, and dropping it would start
-    /// the tool with no document. `--` keeps a document path that begins with a dash out of the
-    /// barrier's own option parsing. A `scheme://` launch is delivered as a GetURL Apple Event
-    /// instead, which a `/bin/sh` executable cannot receive; takeover preserves the original's URL
-    /// *registration* (see docs/FINDINGS.md §18.1), it does not forward URLs.
-    public static func launcherScript(tool: ToolSpec, barrier: String, configPath: String? = nil, homeOverride: String? = nil) -> String {
-        let q = { (s: String) in "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        var lines = ["#!/bin/sh", "# AI Barrier launcher: starts \(tool.name) inside the barrier."]
-        if let h = homeOverride, !h.isEmpty { lines.append("export AI_BARRIER_HOME=\(q(h))") }
-        var cmd = "exec \(q(barrier)) launch \(tool.id)"
-        if let c = configPath, !c.isEmpty { cmd += " --config \(q(c))" }
-        cmd += " -- \"$@\""
-        lines.append(cmd)
-        return lines.joined(separator: "\n") + "\n"
+    public static func launcherHelperPath(barrier: String) -> String {
+        (barrier as NSString).deletingLastPathComponent + "/ai-barrier-launcher"
     }
 
-    /// Creates ~/Applications/<Tool> (AI Barrier).app whose executable just execs `ai-barrier launch <id>`.
+    /// Creates ~/Applications/<Tool> (AI Barrier).app whose compiled helper invokes
+    /// `ai-barrier launch <id>` for ordinary, document, and GetURL Apple Event launches.
     /// Built locally so it carries no quarantine flag; Gatekeeper lets it run. The exec chain keeps
     /// one pid (wrapper → ai-barrier → sandbox-exec → the app) and LaunchServices then identifies
     /// that pid by its executable, so the Dock shows the real app's name and icon once it is up;
     /// the wrapper copies the icon so the pinned tile looks the same before that.
     @discardableResult
-    public static func installLauncher(tool: ToolSpec, barrier: String = selfPath(), dir: String = launchersDir(),
+    public static func installLauncher(tool: ToolSpec, barrier: String = selfPath(), launcherHelper: String? = nil,
+                                       dir: String = launchersDir(),
                                        configPath: String? = nil, homeOverride: String? = nil,
                                        takeover: Bool = false) throws -> String {
         guard let app = tool.appPath else { throw BarrierError.message("\(tool.id) has no appPath; nothing to wrap") }
@@ -128,8 +118,12 @@ public enum Installers {
         try FileManager.default.createDirectory(atPath: macos, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(atPath: res, withIntermediateDirectories: true)
         let exe = macos + "/launch"
-        let script = launcherScript(tool: tool, barrier: barrier, configPath: configPath, homeOverride: homeOverride)
-        try script.write(toFile: exe, atomically: true, encoding: .utf8)
+        let helper = launcherHelper ?? launcherHelperPath(barrier: barrier)
+        guard FileManager.default.isExecutableFile(atPath: helper) else {
+            throw BarrierError.message("compiled launcher helper not found beside ai-barrier at \(helper)")
+        }
+        try? FileManager.default.removeItem(atPath: exe)
+        try FileManager.default.copyItem(atPath: helper, toPath: exe)
         chmod(exe, 0o755)
         var iconName: String?
         if let iconFile = originalInfo?["CFBundleIconFile"] as? String {
@@ -150,7 +144,12 @@ public enum Installers {
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": "0.1",
             "LSMinimumSystemVersion": "13.0",
+            "LSUIElement": true,
+            launcherBarrierPathKey: barrier,
+            launcherToolIDKey: tool.id,
         ]
+        if let configPath, !configPath.isEmpty { info[launcherConfigPathKey] = configPath }
+        if let homeOverride, !homeOverride.isEmpty { info[launcherHomeKey] = homeOverride }
         if let iconName { info["CFBundleIconFile"] = iconName }
         if let takeoverVersion {
             info[takeoverMarkerKey] = true
@@ -160,7 +159,8 @@ public enum Installers {
             // display name would capture Spotlight/open -a but remove the original's document and
             // URL roles from Finder. The ordinary "(AI Barrier)" Dock launcher intentionally does
             // not copy these declarations, so it does not create duplicate Open With entries.
-            // These keep the roles registered; only document launches are forwarded to the app.
+            // The compiled helper handles argv/open-file delivery and GetURL Apple Events, so the
+            // wrapper may safely own every role it copies.
             for key in ["CFBundleDocumentTypes", "CFBundleURLTypes", "UTExportedTypeDeclarations", "UTImportedTypeDeclarations"] {
                 if let value = originalInfo?[key] { info[key] = value }
             }
@@ -211,7 +211,8 @@ public enum Installers {
     /// Replace name-based LaunchServices resolution with an AI Barrier wrapper while leaving the
     /// original bundle at `tool.appPath`, which is what the wrapper eventually launches.
     @discardableResult
-    public static func installTakeover(tool: ToolSpec, barrier: String = selfPath(), dir: String = launchersDir(),
+    public static func installTakeover(tool: ToolSpec, barrier: String = selfPath(), launcherHelper: String? = nil,
+                                       dir: String = launchersDir(),
                                        configPath: String? = nil, homeOverride: String? = nil,
                                        stateDir: String = Paths.stateDir,
                                        runner: LaunchServices.Runner = LaunchServices.run) throws -> String {
@@ -225,26 +226,54 @@ public enum Installers {
         if Paths.exists(wrapper), !isTakeover(tool: tool, dir: dir) {
             throw BarrierError.message("refusing to overwrite unrelated app at \(wrapper)")
         }
-        _ = try installLauncher(tool: tool, barrier: barrier, dir: dir, configPath: configPath,
-                                homeOverride: homeOverride, takeover: true)
+        let hadEarlierTakeover = isTakeover(tool: tool, dir: dir)
+        let stageDir = dir + "/.ai-barrier-takeover-stage-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: stageDir) }
+        let staged = try installLauncher(tool: tool, barrier: barrier, launcherHelper: launcherHelper,
+                                         dir: stageDir, configPath: configPath,
+                                         homeOverride: homeOverride, takeover: true)
         let record = TakeoverRecord(toolId: tool.id, name: tool.name, originalPath: original, wrapperPath: wrapper)
         // Did *this* call unregister the original? Only then is there anything to recover, and only
         // then may a record be written: `restore` treats a record as proof that a live app's
         // registration is ours to touch, so inventing one would let it mutate an untouched app.
         var originalUnregistered = false
-        let hadEarlierTakeover = takeoverRecord(toolId: tool.id, stateDir: stateDir) != nil
+        let backup = dir + "/.\(tool.id)-ai-barrier-reinstall-\(UUID().uuidString).app"
+        var previousMoved = false
+        var stagedInstalled = false
         do {
             try LaunchServices.require(["-u", original], runner: runner)
             originalUnregistered = true
+            if hadEarlierTakeover {
+                try FileManager.default.moveItem(atPath: wrapper, toPath: backup)
+                previousMoved = true
+            }
+            try FileManager.default.moveItem(atPath: staged, toPath: wrapper)
+            stagedInstalled = true
             try LaunchServices.require(["-f", wrapper], runner: runner)
             try writeTakeoverRecord(record, stateDir: stateDir)
+            if previousMoved { try FileManager.default.removeItem(atPath: backup) }
         } catch {
+            if hadEarlierTakeover {
+                if stagedInstalled {
+                    _ = runner(["-u", wrapper])
+                    try? FileManager.default.removeItem(atPath: wrapper)
+                }
+                if previousMoved { try? FileManager.default.moveItem(atPath: backup, toPath: wrapper) }
+                guard previousMoved else { throw error }
+                let rollback = runner(["-f", wrapper])
+                guard rollback.status == 0 else {
+                    let detail = rollback.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw BarrierError.message("\(error); reinstall rollback also failed: the previous takeover remains at \(wrapper) "
+                        + "with its record intact, but lsregister -f exited \(rollback.status)\(detail.isEmpty ? "" : ": \(detail)")")
+                }
+                throw error
+            }
             // Same ordering restore relies on: unregister and remove the same-name wrapper *before*
             // re-registering the original, so the deletion cannot race LaunchServices' filesystem
             // observation and invalidate the name lookup we just handed back.
             _ = runner(["-u", wrapper])
             try? FileManager.default.removeItem(atPath: wrapper)
-            guard originalUnregistered || hadEarlierTakeover else { throw error }
+            guard originalUnregistered else { throw error }
             let rollback = runner(["-f", original])
             guard rollback.status == 0 else {
                 // The name is now unresolvable. A record is the only thing `restore` can recover

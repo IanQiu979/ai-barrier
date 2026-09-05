@@ -6,6 +6,7 @@ let package = Package(
     platforms: [.macOS(.v13)],
     products: [
         .executable(name: "ai-barrier", targets: ["ai-barrier"]),
+        .executable(name: "ai-barrier-launcher", targets: ["AIBarrierLauncher"]),
         .executable(name: "AIBarrierApp", targets: ["AIBarrierApp"]),
         .library(name: "AIBarrierKit", targets: ["AIBarrierKit"]),
     ],
@@ -15,6 +16,7 @@ let package = Package(
         .target(name: "CSandbox", path: "Sources/CSandbox"),
         .target(name: "AIBarrierKit", dependencies: ["CSandbox"], path: "Sources/AIBarrierKit"),
         .executableTarget(name: "ai-barrier", dependencies: ["AIBarrierKit"], path: "Sources/ai-barrier"),
+        .executableTarget(name: "AIBarrierLauncher", path: "Sources/AIBarrierLauncher"),
         .executableTarget(name: "AIBarrierApp", dependencies: ["AIBarrierKit"], path: "Sources/AIBarrierApp"),
         .testTarget(name: "AIBarrierKitTests", dependencies: ["AIBarrierKit"], path: "Tests/AIBarrierKitTests"),
     ]

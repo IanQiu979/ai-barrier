@@ -757,18 +757,27 @@ for Spotlight and `open -a`, but those declarations are what keep the wrapper re
 original's Open With document roles and URL launches. The ordinary suffixed Dock wrapper does not
 copy them, avoiding duplicate Open With entries when takeover is not requested.
 
-Registration is where the URL story stops. A document launch (`open -a <name> <file>`, Open With)
-is delivered to a non-Apple-Event executable as argv, which is why the wrapper's `exec … -- "$@"`
-can hand the exact path on to the real app — `scripts/acceptance-m4.sh` proves that end to end by
-comparing the path the probe received against the path opened. A `scheme://` launch is not argv: it
-arrives as a GetURL Apple Event (`kInternetEventClass`/`kAEGetURL`), and a `/bin/sh` wrapper
-executable has no event loop to receive one. So takeover keeps the original's URL roles
-*registered* — which is what the milestone requires — and AI Barrier deliberately implements no URL
-forwarding. Do not read the wrapper's `"$@"` as URL coverage.
+A `scheme://` launch is not argv: it arrives as a GetURL Apple Event
+(`kInternetEventClass`/`kAEGetURL`), which is why the original shell wrapper could register a URL
+role but could not service it. The shipping wrapper now contains the compiled
+`ai-barrier-launcher` helper. It forwards argv/open-file document paths, installs a GetURL handler,
+and sends both through `ai-barrier launch <id> -- …`; it runs with a prohibited activation policy
+and never takes focus. The helper is packaged beside `ai-barrier`, and launcher installation fails
+loudly if that sibling binary is missing, so the URL claim and its receiver cannot ship separately.
 
-One fixture fact mattered: LaunchServices registered a shell-script app bundle but did not execute
-its script. Replacing the bundle executable with a tiny Mach-O made the control launch. Acceptance
-fixtures for LaunchServices therefore need a real Mach-O executable.
+`scripts/acceptance-m4.sh` strips Cursor's real URL and UTI declarations from its clone, adds the
+unique `aibm4-982b1a:` fixture scheme, and launches that scheme through LaunchServices with
+`open -g`, not by handing the helper a URL string. The probe received the exact URL inside the
+sandbox, document forwarding still matched byte-for-byte, and Cursor's claims stayed unchanged:
+
+```text
+ok: actual URL-scheme launch reached the compiled helper and barrier unchanged
+ok: Open With document path arrived at the barriered app unchanged
+ok: real /Applications/Cursor.app remains registered and untouched at version 3.18.25
+```
+
+Another fixture fact still matters: LaunchServices registered a shell-script app bundle but did
+not execute its script. LaunchServices acceptance fixtures need a real Mach-O executable.
 
 ### 18.2 Cursor's own updater did not re-register the replaced scratch bundle
 
@@ -885,3 +894,9 @@ installed takeover writes `<state dir>/takeovers/<tool>.json`; `restore` force-r
 wrapper's original only when that record names the same bundle, and otherwise touches no
 registration at all. Without it, a bare `ai-barrier launcher restore` on a Mac that never ran
 `--takeover` would put every catalogued GUI app through `lsregister -f`.
+
+Reinstall is staged beside the live wrapper. Only after the new bundle is complete is the existing
+wrapper moved aside and the replacement registered. If any later step fails, the new bundle is
+unregistered and removed, the previous wrapper is restored and re-registered, and its takeover
+record is never removed. A post-update remedy therefore fails loudly without silently exposing the
+original app.

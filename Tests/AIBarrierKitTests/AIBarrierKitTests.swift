@@ -448,31 +448,41 @@ final class InstallerTests: XCTestCase {
     func testLauncherBundleShape() throws {
         let dir = NSTemporaryDirectory() + "aib-launchers-\(getpid())"
         defer { try? FileManager.default.removeItem(atPath: dir) }
+        let bin = dir + "/bin"
+        try FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
+        let barrier = bin + "/ai-barrier"
+        let helper = bin + "/ai-barrier-launcher"
+        try "barrier".write(toFile: barrier, atomically: true, encoding: .utf8)
+        try "compiled-launcher-helper".write(toFile: helper, atomically: true, encoding: .utf8)
+        chmod(helper, 0o755)
         let fakeApp = dir + "/Fake.app"
         try FileManager.default.createDirectory(atPath: fakeApp + "/Contents/Resources", withIntermediateDirectories: true)
         try "<plist version=\"1.0\"><dict><key>CFBundleIconFile</key><string>Fake</string></dict></plist>".write(toFile: fakeApp + "/Contents/Info.plist", atomically: true, encoding: .utf8)
         try "icns".write(toFile: fakeApp + "/Contents/Resources/Fake.icns", atomically: true, encoding: .utf8)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: fakeApp)
-        let bundle = try Installers.installLauncher(tool: tool, barrier: "/opt/ai-barrier", dir: dir)
+        let bundle = try Installers.installLauncher(tool: tool, barrier: barrier, dir: dir,
+                                                     configPath: "/tmp/custom.json", homeOverride: "/tmp/barrier-home")
         XCTAssertEqual(bundle, dir + "/Fake (AI Barrier).app")
-        let exe = try String(contentsOfFile: bundle + "/Contents/MacOS/launch")
-        XCTAssertTrue(exe.contains("exec '/opt/ai-barrier' launch fake -- \"$@\""), exe)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: bundle + "/Contents/MacOS/launch")),
+                       try Data(contentsOf: URL(fileURLWithPath: helper)),
+                       "the app executable must be the compiled launcher helper, not a shell script")
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: bundle + "/Contents/MacOS/launch"))
         let info = try plist(bundle + "/Contents/Info.plist")
         XCTAssertEqual(info["CFBundleIdentifier"] as? String, "dev.ai-barrier.launcher.fake")
         XCTAssertEqual(info["CFBundleIconFile"] as? String, "Fake.icns")
+        XCTAssertEqual(info["AIBarrierExecutablePath"] as? String, barrier)
+        XCTAssertEqual(info["AIBarrierToolID"] as? String, "fake")
+        XCTAssertEqual(info["AIBarrierConfigPath"] as? String, "/tmp/custom.json")
+        XCTAssertEqual(info["AIBarrierHome"] as? String, "/tmp/barrier-home")
+        XCTAssertEqual(info["LSUIElement"] as? Bool, true)
         XCTAssertTrue(Paths.exists(bundle + "/Contents/Resources/Fake.icns"), "the real app's icon is copied so the Dock tile looks the same")
         XCTAssertTrue(try Installers.removeLauncher(tool: tool, dir: dir))
         XCTAssertFalse(try Installers.removeLauncher(tool: tool, dir: dir))
     }
 
-    func testLauncherScriptBakesInNonDefaultConfig() {
-        let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: "/Applications/Cursor.app")
-        let plain = Installers.launcherScript(tool: tool, barrier: "/opt/ai-barrier")
-        XCTAssertEqual(plain, "#!/bin/sh\n# AI Barrier launcher: starts Cursor inside the barrier.\nexec '/opt/ai-barrier' launch cursor -- \"$@\"\n")
-        let custom = Installers.launcherScript(tool: tool, barrier: "/opt/ai barrier", configPath: "/tmp/it's/cfg.json", homeOverride: "/tmp/home")
-        XCTAssertTrue(custom.contains("export AI_BARRIER_HOME='/tmp/home'"))
-        XCTAssertTrue(custom.contains("exec '/opt/ai barrier' launch cursor --config '/tmp/it'\\''s/cfg.json' -- \"$@\""), custom)
+    func testLauncherHelperLivesBesideBarrierBinary() {
+        XCTAssertEqual(Installers.launcherHelperPath(barrier: "/opt/AI Barrier/bin/ai-barrier"),
+                       "/opt/AI Barrier/bin/ai-barrier-launcher")
     }
 
     func testTakeoverInstallAndRestoreRoundTrip() throws {
@@ -490,7 +500,7 @@ final class InstallerTests: XCTestCase {
             return .init(status: 0, output: "")
         }
 
-        XCTAssertEqual(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state", runner: runner), wrapper)
+        XCTAssertEqual(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state", runner: runner), wrapper)
         XCTAssertEqual(wrapper, dir + "/Fake.app")
         XCTAssertEqual(calls, [["-u", original], ["-f", wrapper]])
         let info = try plist(wrapper + "/Contents/Info.plist")
@@ -501,7 +511,10 @@ final class InstallerTests: XCTestCase {
         XCTAssertEqual(info[Installers.takeoverOriginalVersionKey] as? String, "17")
         XCTAssertEqual((info["CFBundleDocumentTypes"] as? [[String: Any]])?.first?["CFBundleTypeExtensions"] as? [String], ["txt"])
         XCTAssertEqual((info["CFBundleURLTypes"] as? [[String: Any]])?.first?["CFBundleURLSchemes"] as? [String], ["fake"])
-        XCTAssertTrue(try String(contentsOfFile: wrapper + "/Contents/MacOS/launch").contains("launch fake"))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: wrapper + "/Contents/MacOS/launch")),
+                       try Data(contentsOf: URL(fileURLWithPath: "/bin/echo")))
+        XCTAssertEqual(info[Installers.launcherBarrierPathKey] as? String, "/opt/ai-barrier")
+        XCTAssertEqual(info[Installers.launcherToolIDKey] as? String, "fake")
 
         XCTAssertEqual(try Installers.restoreTakeover(tool: tool, dir: dir, stateDir: dir + "/state", runner: runner), .restored)
         XCTAssertEqual(Array(calls.suffix(2)), [["-u", wrapper], ["-f", original]])
@@ -528,7 +541,7 @@ final class InstallerTests: XCTestCase {
             return .init(status: args == ["-f", wrapper] ? 9 : 0, output: args == ["-f", wrapper] ? "registration refused" : "")
         }
 
-        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state", runner: runner))
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state", runner: runner))
         XCTAssertEqual(calls, [["-u", original], ["-f", wrapper], ["-u", wrapper], ["-f", original]],
                        "the same-name wrapper is unregistered before the original is registered back")
         XCTAssertFalse(Paths.exists(wrapper), "failed takeover must not strand an unregistered original behind a wrapper")
@@ -557,7 +570,7 @@ final class InstallerTests: XCTestCase {
             return .init(status: 0, output: "")
         }
 
-        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir,
                                                             stateDir: state, runner: runner))
 
         XCTAssertEqual(calls, [["-u", original], ["-f", wrapper], ["-u", wrapper], ["-f", original]])
@@ -584,7 +597,7 @@ final class InstallerTests: XCTestCase {
                 : .init(status: 0, output: "")
         }
 
-        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir,
                                                             stateDir: state, runner: broken)) { error in
             let message = "\(error)"
             XCTAssertTrue(message.contains("still unregistered"), message)
@@ -614,7 +627,7 @@ final class InstallerTests: XCTestCase {
         try makeFakeApp(original)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
 
-        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir,
                                                             stateDir: state,
                                                             runner: { _ in .init(status: 127, output: "no lsregister") })) { error in
             let message = "\(error)"
@@ -634,41 +647,43 @@ final class InstallerTests: XCTestCase {
         XCTAssertTrue(calls.isEmpty, "restore must not touch the registration of an app that was never taken over")
     }
 
-    /// Reinstalling over an existing takeover: the original is already unregistered from the first
-    /// install, so a failure here still has to put the display name back, and the earlier evidence
-    /// must outlive the failure whenever it could not.
-    func testFailedReinstallRestoresTheNameAndKeepsEvidenceOnlyWhileItIsNeeded() throws {
+    func testFailedReinstallLeavesTheExistingTakeoverAndRecordIntact() throws {
         let dir = NSTemporaryDirectory() + "aib-rollback-reinstall-\(getpid())"
         defer { try? FileManager.default.removeItem(atPath: dir) }
         let state = dir + "/state"
+        let bin = dir + "/bin"
+        try FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
+        let barrier = bin + "/ai-barrier"
+        let helper = bin + "/ai-barrier-launcher"
+        try "barrier".write(toFile: barrier, atomically: true, encoding: .utf8)
+        try "compiled-launcher-helper".write(toFile: helper, atomically: true, encoding: .utf8)
+        chmod(helper, 0o755)
         let original = dir + "/Original/Fake.app"
         try makeFakeApp(original)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
-        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: state,
+        _ = try Installers.installTakeover(tool: tool, barrier: barrier, dir: dir, stateDir: state,
                                            runner: { _ in .init(status: 0, output: "") })
-        XCTAssertNotNil(Installers.takeoverRecord(toolId: "fake", stateDir: state))
-
-        // The reinstall fails and rolling the original's registration back fails too: the name is
-        // dead and only the record can recover it.
-        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
-                                                            stateDir: state,
-                                                            runner: { _ in .init(status: 127, output: "no lsregister") }))
-        XCTAssertEqual(Installers.takeoverRecord(toolId: "fake", stateDir: state)?.originalPath, original,
-                       "the original is still unregistered from the first install; restore must still work")
-
-        // Same failure, but the rollback re-registers the original: nothing is left to recover.
-        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: state,
-                                           runner: { _ in .init(status: 0, output: "") })
+        let wrapper = dir + "/Fake.app"
+        let recordBefore = try Data(contentsOf: URL(fileURLWithPath: Installers.takeoverRecordPath(toolId: "fake", stateDir: state)))
+        let executableBefore = try Data(contentsOf: URL(fileURLWithPath: wrapper + "/Contents/MacOS/launch"))
         var calls: [[String]] = []
-        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+        var rejectedNewWrapper = false
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: barrier, dir: dir,
                                                             stateDir: state,
                                                             runner: { args in
             calls.append(args)
-            return .init(status: args == ["-u", original] ? 127 : 0, output: "")
+            if args == ["-f", wrapper], !rejectedNewWrapper {
+                rejectedNewWrapper = true
+                return .init(status: 9, output: "transient registration failure")
+            }
+            return .init(status: 0, output: "")
         }))
-        XCTAssertEqual(calls.last, ["-f", original], "the display name has to point back at the original")
-        XCTAssertNil(Installers.takeoverRecord(toolId: "fake", stateDir: state),
-                     "a rollback that re-registered the original leaves nothing for restore to do")
+        XCTAssertEqual(calls, [["-u", original], ["-f", wrapper], ["-u", wrapper], ["-f", wrapper]],
+                       "rollback must put the previous barrier back, never expose the original")
+        XCTAssertTrue(Installers.isTakeover(tool: tool, dir: dir))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: wrapper + "/Contents/MacOS/launch")), executableBefore)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: Installers.takeoverRecordPath(toolId: "fake", stateDir: state))), recordBefore,
+                       "a failed reinstall must never remove or rewrite the existing takeover record")
     }
 
     func testSuccessfulRollbackLeavesNoTakeoverRecordBehind() throws {
@@ -680,7 +695,7 @@ final class InstallerTests: XCTestCase {
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
         let wrapper = dir + "/Fake.app"
 
-        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir,
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir,
                                                             stateDir: state,
                                                             runner: { args in
             .init(status: args == ["-f", wrapper] ? 6 : 0, output: "")
@@ -695,7 +710,7 @@ final class InstallerTests: XCTestCase {
         let original = dir + "/Original/Fake.app"
         try makeFakeApp(original)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
-        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state",
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state",
                                                      runner: { _ in .init(status: 0, output: "") })
         var calls: [[String]] = []
         let runner: LaunchServices.Runner = { args in
@@ -716,7 +731,7 @@ final class InstallerTests: XCTestCase {
         try makeFakeApp(dir + "/Fake.app")
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
         var called = false
-        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state", runner: { _ in
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state", runner: { _ in
             called = true
             return .init(status: 0, output: "")
         }))
@@ -735,7 +750,7 @@ final class InstallerTests: XCTestCase {
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
         var called = false
 
-        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state", runner: { _ in
+        XCTAssertThrowsError(try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state", runner: { _ in
             called = true
             return .init(status: 0, output: "")
         }))
@@ -750,7 +765,7 @@ final class InstallerTests: XCTestCase {
         try makeFakeApp(original)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
         let cfg = Config(protectedFolder: "/tmp/protected", tools: [tool])
-        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state",
+        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state",
                                            runner: { _ in .init(status: 0, output: "") })
         XCTAssertTrue(Doctor.launcherChecks(config: cfg, dir: dir).isEmpty)
     }
@@ -765,7 +780,7 @@ final class InstallerTests: XCTestCase {
         try makeFakeApp(original)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
         let cfg = Config(protectedFolder: dir + "/protected", tools: [tool])
-        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier",
+        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo",
                                            dir: Installers.launchersDir(home: home), stateDir: dir + "/state",
                                            runner: { _ in .init(status: 0, output: "") })
         let layout = SystemLayout.harness(root: dir + "/system")
@@ -797,7 +812,7 @@ final class InstallerTests: XCTestCase {
             calls.append(args)
             return .init(status: 0, output: "")
         }
-        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state", runner: runner)
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state", runner: runner)
         calls.removeAll()
 
         try makeFakeApp(original, version: "2")
@@ -822,9 +837,9 @@ final class InstallerTests: XCTestCase {
         let broken = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: brokenOriginal)
         let healthy = ToolSpec(id: "other", name: "Other", mode: .block, appPath: healthyOriginal)
         let cfg = Config(protectedFolder: "/tmp/protected", tools: [broken, healthy])
-        let brokenWrapper = try Installers.installTakeover(tool: broken, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state",
+        let brokenWrapper = try Installers.installTakeover(tool: broken, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state",
                                                           runner: { _ in .init(status: 0, output: "") })
-        let healthyWrapper = try Installers.installTakeover(tool: healthy, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state",
+        let healthyWrapper = try Installers.installTakeover(tool: healthy, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state",
                                                             runner: { _ in .init(status: 0, output: "") })
         var calls: [[String]] = []
         let runner: LaunchServices.Runner = { args in
@@ -859,7 +874,7 @@ final class InstallerTests: XCTestCase {
         let original = dir + "/Original/Fake.app"
         try makeFakeApp(original)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
-        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state",
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state",
                                                      runner: { _ in .init(status: 0, output: "") })
         // Dragged to the Trash by hand: the original is still unregistered from the install above.
         try FileManager.default.removeItem(atPath: wrapper)
@@ -924,7 +939,7 @@ final class InstallerTests: XCTestCase {
         let original = domain + "/Original/Fake.app"
         try makeFakeApp(original)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
-        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: domain,
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: domain,
                                                      stateDir: domain + "/state",
                                                      runner: { _ in .init(status: 0, output: "") })
         XCTAssertTrue(Paths.isDirectory(wrapper))
@@ -980,7 +995,7 @@ final class InstallerTests: XCTestCase {
             let app = dir + "/Original/\(name).app"
             try makeFakeApp(app)
             let tool = ToolSpec(id: name.lowercased(), name: name, mode: .block, appPath: app)
-            _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: state,
+            _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: state,
                                                runner: { _ in .init(status: 0, output: "") })
             takenOver.append(tool)
         }
@@ -1013,7 +1028,7 @@ final class InstallerTests: XCTestCase {
             let app = dir + "/Original/\(name).app"
             try makeFakeApp(app)
             let tool = ToolSpec(id: name.lowercased(), name: name, mode: .block, appPath: app)
-            _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: state,
+            _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: state,
                                                runner: { _ in .init(status: 0, output: "") })
             tools.append(tool)
         }
@@ -1035,7 +1050,7 @@ final class InstallerTests: XCTestCase {
         let original = dir + "/Original/Fake.app"
         try makeFakeApp(original)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
-        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state",
+        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state",
                                            runner: { _ in .init(status: 0, output: "") })
         try FileManager.default.removeItem(atPath: dir + "/Fake.app")
         let moved = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: dir + "/Elsewhere/Fake.app")
@@ -1056,7 +1071,7 @@ final class InstallerTests: XCTestCase {
         try makeFakeApp(original, version: "1")
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
         let cfg = Config(protectedFolder: "/tmp/protected", tools: [tool])
-        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state",
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state",
                                                      runner: { _ in .init(status: 0, output: "") })
         try makeFakeApp(original, version: "2")
         var calls: [[String]] = []
@@ -1084,7 +1099,7 @@ final class InstallerTests: XCTestCase {
         try makeFakeApp(original)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
         let cfg = Config(protectedFolder: "/tmp/protected", tools: [tool])
-        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", dir: dir, stateDir: dir + "/state",
+        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state",
                                            runner: { _ in .init(status: 0, output: "") })
 
         XCTAssertTrue(Doctor.launcherChecks(config: cfg, dir: dir, systemDaemonInstalled: false).isEmpty)
@@ -1109,38 +1124,6 @@ final class InstallerTests: XCTestCase {
         }))
         XCTAssertFalse(called, "an app we did not install must not be unregistered")
         XCTAssertTrue(Paths.isDirectory(unrelated), "an app we did not install must not be deleted")
-    }
-
-    /// The wrapper's executable is a generated shell contract between LaunchServices and
-    /// `ai-barrier launch`: run it and assert what the barrier binary actually receives. This covers
-    /// document launches only — a `scheme://` launch reaches an app as a GetURL Apple Event that a
-    /// shell wrapper never sees (docs/FINDINGS.md §18.1), so no URL is asserted here.
-    func testLauncherScriptForwardsDocumentPathsToTheBarrier() throws {
-        let dir = NSTemporaryDirectory() + "aib-launcher-argv-\(getpid())"
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        let recorded = dir + "/argv"
-        let recorder = dir + "/ai barrier"
-        try "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '\(recorded)'\n"
-            .write(toFile: recorder, atomically: true, encoding: .utf8)
-        chmod(recorder, 0o755)
-        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: dir + "/Fake.app")
-        let script = dir + "/launch"
-        try Installers.launcherScript(tool: tool, barrier: recorder, configPath: "/tmp/cfg.json")
-            .write(toFile: script, atomically: true, encoding: .utf8)
-        chmod(script, 0o755)
-
-        let document = dir + "/My Report.txt"
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: script)
-        process.arguments = [document, "-not-a-flag"]
-        try process.run()
-        process.waitUntilExit()
-
-        XCTAssertEqual(process.terminationStatus, 0)
-        XCTAssertEqual(try String(contentsOfFile: recorded).split(separator: "\n").map(String.init),
-                       ["launch", "fake", "--config", "/tmp/cfg.json", "--", document, "-not-a-flag"],
-                       "Open With document paths must reach the launched app verbatim, after the -- boundary")
     }
 
     func testParseLaunchctlPrint() {

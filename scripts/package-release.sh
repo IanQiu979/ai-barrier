@@ -39,7 +39,9 @@ ARCH=$(uname -m)
 CLI_ROOT="$WORK/ai-barrier"
 mkdir -p "$CLI_ROOT/bin"
 install -m 755 "$BIN_DIR/ai-barrier" "$CLI_ROOT/bin/ai-barrier"
+install -m 755 "$BIN_DIR/ai-barrier-launcher" "$CLI_ROOT/bin/ai-barrier-launcher"
 codesign --force --sign - --timestamp=none "$CLI_ROOT/bin/ai-barrier"
+codesign --force --sign - --timestamp=none "$CLI_ROOT/bin/ai-barrier-launcher"
 
 CLI_NAME="ai-barrier-$VERSION-darwin-$ARCH.tar.gz"
 APP_NAME="ai-barrier-app-$VERSION-darwin-$ARCH.tar.gz"
