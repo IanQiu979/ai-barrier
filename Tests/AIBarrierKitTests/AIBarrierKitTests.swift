@@ -398,6 +398,70 @@ final class FolderLockTests: XCTestCase {
     }
 }
 
+final class LauncherRelayTests: XCTestCase {
+    private let info: [String: Any] = [
+        Installers.launcherBarrierPathKey: "/opt/ai-barrier",
+        Installers.launcherToolIDKey: "cursor",
+        Installers.launcherConfigPathKey: "/tmp/custom.json",
+        Installers.launcherHomeKey: "/tmp/barrier-home",
+    ]
+
+    func testInvocationIsReadFromTheBundleAndAlwaysEndsTheFlags() throws {
+        let invocation = try XCTUnwrap(LauncherInvocation.from(info: info))
+        XCTAssertEqual(invocation, LauncherInvocation(barrier: "/opt/ai-barrier", toolId: "cursor",
+                                                      configPath: "/tmp/custom.json", home: "/tmp/barrier-home"))
+        XCTAssertEqual(invocation.arguments(passthrough: ["--weird-doc.txt"]),
+                       ["launch", "cursor", "--config", "/tmp/custom.json", "--", "--weird-doc.txt"])
+        XCTAssertEqual(LauncherInvocation(barrier: "/b", toolId: "cursor").arguments(passthrough: []),
+                       ["launch", "cursor", "--"])
+        XCTAssertNil(LauncherInvocation.from(info: [Installers.launcherToolIDKey: "cursor"]))
+    }
+
+    func testAGetURLArrivingAfterTheFallbackLaunchIsStillForwarded() {
+        let relay = LauncherRelay(lateURLGrace: 5)
+
+        let fallback = relay.handle(.idleDeadline)
+        XCTAssertEqual(fallback.passthrough, [])
+        XCTAssertEqual(fallback.terminateAfter, 5, "the wrapper stays alive so a late GetURL can still arrive")
+
+        let late = relay.handle(.url("aibm4://launch/probe"))
+        XCTAssertEqual(late.passthrough, ["aibm4://launch/probe"],
+                       "a URL delivered after the fallback launch must reach the barrier, not be dropped")
+        XCTAssertEqual(late.terminateAfter, 0)
+        XCTAssertNil(late.note)
+    }
+
+    func testAGetURLThatWinsTheRaceSuppressesTheFallbackLaunch() {
+        let relay = LauncherRelay()
+
+        XCTAssertEqual(relay.handle(.url("aibm4://launch/probe")).passthrough, ["aibm4://launch/probe"])
+        let deadline = relay.handle(.idleDeadline)
+        XCTAssertNil(deadline.passthrough, "the URL launch already happened; a bare second launch would open a stray window")
+        XCTAssertNil(deadline.terminateAfter)
+    }
+
+    func testARepeatedEventIsReportedRatherThanSilentlySwallowed() {
+        let relay = LauncherRelay()
+
+        XCTAssertEqual(relay.handle(.url("aibm4://launch/probe")).passthrough, ["aibm4://launch/probe"])
+        let repeated = relay.handle(.url("aibm4://launch/probe"))
+        XCTAssertNil(repeated.passthrough)
+        XCTAssertNotNil(repeated.note, "a launch event that is not forwarded must be logged")
+    }
+
+    func testArgvAndOpenFilesDocumentsAreForwardedAndEndTheWrapper() {
+        let relay = LauncherRelay()
+
+        let argv = relay.handle(.launchArguments(["/tmp/a.txt"]))
+        XCTAssertEqual(argv.passthrough, ["/tmp/a.txt"])
+        XCTAssertEqual(argv.terminateAfter, 0)
+        XCTAssertEqual(relay.handle(.openFiles(["/tmp/b.txt"])).passthrough, ["/tmp/b.txt"])
+        XCTAssertNil(relay.handle(.openFiles([])).passthrough)
+        XCTAssertNil(relay.handle(.launchArguments([])).passthrough,
+                     "an argument-free start waits for the deadline instead of launching twice")
+    }
+}
+
 final class InstallerTests: XCTestCase {
     private func makeFakeApp(_ path: String, version: String = "1") throws {
         try FileManager.default.createDirectory(atPath: path + "/Contents/Resources", withIntermediateDirectories: true)
@@ -474,7 +538,10 @@ final class InstallerTests: XCTestCase {
         XCTAssertEqual(info["AIBarrierToolID"] as? String, "fake")
         XCTAssertEqual(info["AIBarrierConfigPath"] as? String, "/tmp/custom.json")
         XCTAssertEqual(info["AIBarrierHome"] as? String, "/tmp/barrier-home")
-        XCTAssertEqual(info["LSUIElement"] as? Bool, true)
+        XCTAssertEqual(info[Installers.launcherMarkerKey] as? Bool, true)
+        XCTAssertNil(info["LSUIElement"],
+                     "the Dock launcher execs into the app and keeps its pid, so it stays an ordinary app bundle")
+        XCTAssertNil(info[Installers.takeoverMarkerKey], "the Dock launcher must not read as a takeover wrapper")
         XCTAssertTrue(Paths.exists(bundle + "/Contents/Resources/Fake.icns"), "the real app's icon is copied so the Dock tile looks the same")
         XCTAssertTrue(try Installers.removeLauncher(tool: tool, dir: dir))
         XCTAssertFalse(try Installers.removeLauncher(tool: tool, dir: dir))
@@ -507,6 +574,8 @@ final class InstallerTests: XCTestCase {
         XCTAssertEqual(info["CFBundleName"] as? String, "Fake")
         XCTAssertEqual(info["CFBundleDisplayName"] as? String, "Fake")
         XCTAssertEqual(info[Installers.takeoverMarkerKey] as? Bool, true)
+        XCTAssertEqual(info["LSUIElement"] as? Bool, true,
+                       "the takeover wrapper stays alive for GetURL, so it must never appear in the Dock or take focus")
         XCTAssertEqual(info[Installers.takeoverOriginalPathKey] as? String, original)
         XCTAssertEqual(info[Installers.takeoverOriginalVersionKey] as? String, "17")
         XCTAssertEqual((info["CFBundleDocumentTypes"] as? [[String: Any]])?.first?["CFBundleTypeExtensions"] as? [String], ["txt"])
@@ -756,6 +825,64 @@ final class InstallerTests: XCTestCase {
         }))
         XCTAssertFalse(called)
         XCTAssertFalse(Paths.exists(dir + "/Fake.app"))
+    }
+
+    /// A takeover wrapper is installed under the tool's own name, so its helper's executable path
+    /// carries the tool's `pathPatterns`. Matching it would report the barrier's own wrapper as the
+    /// tool running loose and fire the block action on the launch it is routing into the barrier.
+    func testTheBarriersOwnWrapperIsNeverMatchedAsTheToolItWraps() throws {
+        let dir = NSTemporaryDirectory() + "aib-wrapper-match-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let original = dir + "/Original/Cursor.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: original,
+                            pathPatterns: ["/Cursor.app/"])
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo",
+                                                     dir: dir, stateDir: dir + "/state",
+                                                     runner: { _ in .init(status: 0, output: "") })
+        let dock = try Installers.installLauncher(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir)
+        let isOurs: (ProcessRecord) -> Bool = { Installers.isBarrierLauncherExecutable($0.path, dir: dir) }
+        func proc(_ path: String) -> ProcessRecord {
+            ProcessRecord(pid: 1, ppid: 0, uid: 501, name: (path as NSString).lastPathComponent, path: path)
+        }
+
+        let wrapperHelper = proc(wrapper + "/Contents/MacOS/launch")
+        XCTAssertEqual(ToolMatcher.match(wrapperHelper, tools: [tool])?.id, "cursor",
+                       "without the marker the wrapper's path alone matches the tool's pathPatterns")
+        XCTAssertNil(ToolMatcher.match(wrapperHelper, tools: [tool], isBarrierLauncher: isOurs))
+        XCTAssertTrue(ToolMatcher.hits(in: [wrapperHelper], tools: [tool], isBarrierLauncher: isOurs).isEmpty)
+        XCTAssertTrue(Installers.isBarrierLauncherExecutable(dock + "/Contents/MacOS/launch", dir: dir),
+                      "the Dock launcher carries the same marker, so a renamed tool cannot resurrect the match")
+
+        let real = proc(original + "/Contents/MacOS/Cursor")
+        XCTAssertEqual(ToolMatcher.match(real, tools: [tool], isBarrierLauncher: isOurs)?.id, "cursor",
+                       "the app the wrapper starts is still the monitored tool")
+    }
+
+    /// The marker alone would be a bypass: any app could copy the key into its own Info.plist. Only
+    /// a bundle sitting in the launcher directory the barrier installs into is treated as ours.
+    func testAMarkerCopiedIntoAnAppOutsideTheLauncherDirectoryIsStillMatched() throws {
+        let dir = NSTemporaryDirectory() + "aib-wrapper-spoof-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let launchers = dir + "/Applications"
+        let imposter = dir + "/elsewhere/Cursor.app"
+        try FileManager.default.createDirectory(atPath: imposter + "/Contents/MacOS", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: launchers, withIntermediateDirectories: true)
+        let info: [String: Any] = [
+            Installers.launcherMarkerKey: true,
+            Installers.takeoverMarkerKey: true,
+            Installers.launcherToolIDKey: "cursor",
+        ]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: URL(fileURLWithPath: imposter + "/Contents/Info.plist"))
+        let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: "/Applications/Cursor.app",
+                            pathPatterns: ["/Cursor.app/"])
+        let p = ProcessRecord(pid: 1, ppid: 0, uid: 501, name: "Cursor", path: imposter + "/Contents/MacOS/Cursor")
+
+        XCTAssertFalse(Installers.isBarrierLauncherExecutable(p.path, dir: launchers))
+        XCTAssertEqual(ToolMatcher.match(p, tools: [tool],
+                                         isBarrierLauncher: { Installers.isBarrierLauncherExecutable($0.path, dir: launchers) })?.id,
+                       "cursor")
     }
 
     func testDoctorTreatsTakeoverAsAnInstalledLauncher() throws {

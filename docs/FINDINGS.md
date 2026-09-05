@@ -762,7 +762,11 @@ A `scheme://` launch is not argv: it arrives as a GetURL Apple Event
 role but could not service it. The shipping wrapper now contains the compiled
 `ai-barrier-launcher` helper. It forwards argv/open-file document paths, installs a GetURL handler,
 and sends both through `ai-barrier launch <id> -- …`; it runs with a prohibited activation policy
-and never takes focus. The helper is packaged beside `ai-barrier`, and launcher installation fails
+and never takes focus. Because GetURL is delivered separately from the launch itself, an
+argument-free start waits briefly before it is treated as Spotlight, and a GetURL that arrives
+after that fallback is forwarded as a second `ai-barrier launch` instead of being discarded. The
+same binary in the suffixed Dock wrapper (`takeover: false`, no URL or document claim) takes the
+other branch and `execve`s `ai-barrier launch`, keeping the single-pid chain of §11. The helper is packaged beside `ai-barrier`, and launcher installation fails
 loudly if that sibling binary is missing, so the URL claim and its receiver cannot ship separately.
 
 `scripts/acceptance-m4.sh` strips Cursor's real URL and UTI declarations from its clone, adds the

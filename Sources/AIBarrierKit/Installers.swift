@@ -78,6 +78,11 @@ public enum Installers {
         dir + "/\(tool.name).app"
     }
 
+    /// Written into every wrapper bundle this installer creates. A takeover wrapper lives at
+    /// ~/Applications/<Tool>.app, so its helper's executable path contains the tool's own
+    /// `pathPatterns`; the marker is how the matcher tells the barrier's wrapper apart from the
+    /// tool itself instead of treating a barrier'd launch as the tool escaping the barrier.
+    public static let launcherMarkerKey = "AIBarrierLauncher"
     public static let takeoverMarkerKey = "AIBarrierTakeover"
     public static let takeoverOriginalPathKey = "AIBarrierOriginalAppPath"
     public static let takeoverOriginalVersionKey = "AIBarrierOriginalBundleVersion"
@@ -90,12 +95,22 @@ public enum Installers {
         (barrier as NSString).deletingLastPathComponent + "/ai-barrier-launcher"
     }
 
-    /// Creates ~/Applications/<Tool> (AI Barrier).app whose compiled helper invokes
-    /// `ai-barrier launch <id>` for ordinary, document, and GetURL Apple Event launches.
-    /// Built locally so it carries no quarantine flag; Gatekeeper lets it run. The exec chain keeps
-    /// one pid (wrapper → ai-barrier → sandbox-exec → the app) and LaunchServices then identifies
-    /// that pid by its executable, so the Dock shows the real app's name and icon once it is up;
-    /// the wrapper copies the icon so the pinned tile looks the same before that.
+    /// Creates a wrapper .app whose executable is the compiled launcher helper. Built locally so it
+    /// carries no quarantine flag; Gatekeeper lets it run, and either way the wrapper copies the
+    /// real app's icon so its tile looks the same before the app is up.
+    ///
+    /// The helper has two jobs, and it picks between them by reading `takeoverMarkerKey` out of the
+    /// bundle it was started from:
+    /// - `~/Applications/<Tool> (AI Barrier).app` (`takeover: false`) is the Dock launcher. It
+    ///   claims no URL scheme and no document type, so it never needs to stay alive for an Apple
+    ///   Event: the helper `execve`s `ai-barrier launch <id>` straight away and the exec chain keeps
+    ///   one pid (wrapper → ai-barrier → sandbox-exec → the app). LaunchServices identifies that pid
+    ///   by its executable, so a Dock tile pinned to this bundle resolves to the real running app.
+    /// - `~/Applications/<Tool>.app` (`takeover: true`) owns the real app's name, document types and
+    ///   URL schemes. Only a live NSApplication receives the GetURL Apple Event that a URL launch
+    ///   delivers separately from argv, so here the helper runs an NSApplication, spawns
+    ///   `ai-barrier launch <id>` as a child and exits. The app therefore comes up under a new pid;
+    ///   that is the cost of servicing the roles this wrapper claims.
     @discardableResult
     public static func installLauncher(tool: ToolSpec, barrier: String = selfPath(), launcherHelper: String? = nil,
                                        dir: String = launchersDir(),
@@ -144,7 +159,7 @@ public enum Installers {
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": "0.1",
             "LSMinimumSystemVersion": "13.0",
-            "LSUIElement": true,
+            launcherMarkerKey: true,
             launcherBarrierPathKey: barrier,
             launcherToolIDKey: tool.id,
         ]
@@ -153,6 +168,11 @@ public enum Installers {
         if let iconName { info["CFBundleIconFile"] = iconName }
         if let takeoverVersion {
             info[takeoverMarkerKey] = true
+            // Only the takeover wrapper stays alive as an application (it has to, to receive
+            // GetURL), so only it needs to be kept out of the Dock and away from focus. The Dock
+            // launcher execs immediately and is the tile the captain pins, so it stays an ordinary
+            // app bundle whose pid LaunchServices re-identifies as the real app.
+            info["LSUIElement"] = true
             info[takeoverOriginalPathKey] = app
             info[takeoverOriginalVersionKey] = takeoverVersion
             // Open With and URL launches are LaunchServices registrations too. Keeping only the
@@ -366,6 +386,30 @@ public enum Installers {
               let original = info[takeoverOriginalPathKey] as? String,
               let expected = tool.appPath else { return false }
         return Paths.realpath(original) == Paths.realpath(expected)
+    }
+
+    /// The `.app` bundle an executable at `<bundle>.app/Contents/MacOS/<name>` belongs to.
+    public static func enclosingAppBundle(ofExecutable executable: String) -> String? {
+        let marker = "/Contents/MacOS/"
+        guard let range = executable.range(of: marker, options: .backwards) else { return nil }
+        let bundle = String(executable[executable.startIndex..<range.lowerBound])
+        return bundle.hasSuffix(".app") ? bundle : nil
+    }
+
+    /// True when `path` is the executable of a wrapper bundle *this* installer created. Both halves
+    /// are required: the marker key (which only `installLauncher` writes) and residence in the
+    /// launcher directory, so an app cannot dodge the watcher by copying the key into its own plist.
+    public static func isBarrierLauncherExecutable(_ path: String, dir: String = launchersDir()) -> Bool {
+        guard let bundle = enclosingAppBundle(ofExecutable: path) else { return false }
+        let parent = (bundle as NSString).deletingLastPathComponent
+        guard Paths.realpath(parent) == Paths.realpath(dir) else { return false }
+        guard let info = appInfo(bundle) else { return false }
+        return (info[launcherMarkerKey] as? Bool == true || info[takeoverMarkerKey] as? Bool == true)
+            && info[launcherToolIDKey] is String
+    }
+
+    public static func isBarrierLauncherProcess(_ p: ProcessRecord) -> Bool {
+        isBarrierLauncherExecutable(p.path)
     }
 
     public static func appBundleVersion(_ app: String) -> String? {

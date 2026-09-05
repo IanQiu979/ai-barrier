@@ -545,8 +545,16 @@ func cmdLauncher(_ o: Options) {
         finish()
     case "remove":
         for t in tools {
-            do { print((try Installers.removeLauncher(tool: t)) ? "removed \(Installers.launcherPath(for: t))" : "no launcher for \(t.id)") }
-            catch { record(t, error) }
+            do {
+                if try Installers.removeLauncher(tool: t) {
+                    print("removed \(Installers.launcherPath(for: t))")
+                } else if Installers.isTakeover(tool: t) || Installers.takeoverRecord(toolId: t.id) != nil {
+                    print("no \"(AI Barrier)\" launcher for \(t.id); it was installed with --takeover — "
+                        + "undo that with `ai-barrier launcher restore \(t.id)`, which also re-registers the original app")
+                } else {
+                    print("no launcher for \(t.id)")
+                }
+            } catch { record(t, error) }
         }
         finish()
     case "restore":
