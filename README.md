@@ -81,12 +81,6 @@ Publishing is a separate, deliberate act:
    `publish` set to `true`. Only that run calls `gh release create`, and it refuses to publish
    from anything other than a tag ref.
 
-Not covered: **VS Code Copilot** — an entry for it was added during M4 and then removed. Copilot has no process of its own — it runs inside
-`Code Helper (Plugin).app`, the one extension host VS Code shares with every installed extension —
-so path matching cannot attribute activity to Copilot without also treating an ESLint or Python
-workspace as an AI agent. It is left out rather than shipped over-broad
-([FINDINGS §18.6](docs/FINDINGS.md)); the GitHub Copilot **CLI** is catalogued as usual.
-
 ## Quick start
 
 The app's first run asks for a folder first, then shows all catalogued tools set to **Block** so
@@ -225,7 +219,7 @@ against the folder, expecting `EACCES`, and against the project, expecting a rea
 | `autostart install\|start\|stop\|remove\|status` | LaunchAgent (`~/Library/LaunchAgents/dev.ai-barrier.watch.plist`) that runs `watch` at login and on volume mount; log in `~/Library/Logs/ai-barrier/watch.log` |
 | `install --system [--config <p>] [--user <login>]` | (sudo) Root LaunchDaemon `/Library/LaunchDaemons/dev.ai-barrier.watch.plist`, root-owned binary/config/state, `fs_usage` read attribution, per-user notify agent; supersedes `autostart` |
 | `uninstall --system` | (sudo) Stop and remove the system install, restoring the folder's owner/mode if locked |
-| `doctor` | Ownership of every root-owned piece, daemon state, shim order on PATH, catalogued tools installed but not shimmed, PATH-vs-app CLI version drift; exit 1 on any FAIL |
+| `doctor` | Ownership of every root-owned piece, daemon state, shim order on PATH, catalogued tools installed but not shimmed, launcher wrappers that cannot be proven ours or can no longer reach `ai-barrier`, PATH-vs-app CLI version drift; exit 1 on any FAIL |
 | `version` | Print the version this binary reports (also `--version`) |
 | `notify-agent [--log <p>]` | What the per-user LaunchAgent runs: tails the daemon's `events.log` and posts its banners |
 | `watch [--once] [--action lock\|kill] [--ignore-pid N] [--no-notify] [--launchd]` | The fallback watcher (`--launchd`: exit 0 and park when the config/folder is missing) |
@@ -239,7 +233,8 @@ against the folder, expecting `EACCES`, and against the project, expecting a rea
 | `grant <dir> …` / `revoke <dir> … \| --all` | ACL entries giving the agent user a project tree (inherited by new files; you keep write on what it creates), recorded in `~/.ai-barrier/grants.json` |
 
 `--config <path>` or `AI_BARRIER_CONFIG` overrides the config location; `AI_BARRIER_HOME`
-overrides the state dir (`~/.ai-barrier`: shims, lock state, `events.log`). `--system-root <dir>` /
+overrides the state dir (`~/.ai-barrier`: shims, lock state, `events.log`, and the launcher/takeover
+install records `launcher restore` needs). `--system-root <dir>` /
 `AI_BARRIER_SYSTEM_ROOT` prefixes every system-install path and suffixes the launchd labels with
 `.harness`; it exists for `scripts/acceptance-m1.sh`, not for real installs.
 
@@ -303,7 +298,7 @@ processes are visible.
 * Lock the folder for the tool but not for you. The lock is `chmod 000`, which no same-user
   mechanism can scope per process. What the build does instead: lifts the lock within ~100 ms of
   the tool exiting, lets `kill`-action tools avoid the lock entirely, and makes the sandboxed
-  launch the default path (shims, Dock tiles, LaunchAgent) so the lock rarely fires. On a Mac that
+  launch the default path (shims, launcher wrappers, LaunchAgent) so the lock rarely fires. On a Mac that
   deliberately runs other agents (e.g. Codex or Claude Code lanes started by automation), those
   keep the folder locked for as long as they run unless they are started through the shims or set
   to `alert`; see [docs/FINDINGS.md](docs/FINDINGS.md) §11.
@@ -313,6 +308,11 @@ processes are visible.
   the folder match is reliable and the file name may be cut).
 * Protect a folder hard-linked elsewhere, the whole home/disk, OS-level AI (Spotlight, Apple
   Intelligence), or browser/cloud AI. Those broader surfaces remain out of scope.
+* Catalogue **VS Code Copilot**. It has no process of its own — it runs inside
+  `Code Helper (Plugin).app`, the one extension host VS Code shares with every installed extension
+  — so no path match names Copilot without also treating an ESLint or Python workspace as an AI
+  agent. It is left out rather than shipped over-broad
+  ([FINDINGS §18.6](docs/FINDINGS.md)); the GitHub Copilot **CLI** is catalogued as usual.
 * Chromium apps run inside the barrier lose their *internal* renderer sandbox (`--no-sandbox`).
 
 Details and evidence: [docs/FINDINGS.md](docs/FINDINGS.md).
