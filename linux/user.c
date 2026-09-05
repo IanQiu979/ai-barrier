@@ -4,7 +4,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
-#include <pwd.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +33,28 @@ static bool valid_name(const char *s) {
     return true;
 }
 
+static bool passwd_entry(const char *wanted_name, uid_t wanted_uid, bool by_uid, char *name, size_t name_len) {
+    FILE *f = fopen("/etc/passwd", "r");
+    if (!f) return false;
+    char line[4096]; bool found = false;
+    while (fgets(line, sizeof line, f)) {
+        char *save = NULL;
+        char *entry_name = strtok_r(line, ":", &save);
+        (void)strtok_r(NULL, ":", &save);
+        char *uid_text = strtok_r(NULL, ":", &save);
+        if (!entry_name || !uid_text) continue;
+        char *end = NULL; unsigned long parsed = strtoul(uid_text, &end, 10);
+        if (!end || *end || parsed > UINT_MAX) continue;
+        if ((by_uid && (uid_t)parsed == wanted_uid) || (!by_uid && !strcmp(entry_name, wanted_name))) {
+            if (name && name_len) snprintf(name, name_len, "%s", entry_name);
+            found = true; break;
+        }
+    }
+    fclose(f); return found;
+}
+
+static bool user_exists(const char *name) { return passwd_entry(name, 0, false, NULL, 0); }
+
 static const char *config_path(const char *given, char *buf, size_t n) {
     if (given) { snprintf(buf, n, "%s", given); return buf; }
     return aib_default_config_path(buf, n);
@@ -44,8 +65,8 @@ static const char *captain_name(int argc, char **argv) {
     if (c) return c;
     c = getenv("SUDO_USER");
     if (c && *c && strcmp(c, "root")) return c;
-    struct passwd *pw = getpwuid(getuid());
-    return pw ? pw->pw_name : NULL;
+    static char local_name[64];
+    return passwd_entry(NULL, getuid(), true, local_name, sizeof local_name) ? local_name : NULL;
 }
 
 static int resolve(const char *name, char *out, size_t n) {
@@ -97,8 +118,8 @@ static int create_user(int argc, char **argv, const char *cp) {
     if (geteuid()) { fprintf(stderr, "ai-barrier: user create requires root\n"); return 1; }
     const char *name = opt(argc, argv, "--name"); if (!name) name = "ai";
     const char *captain = captain_name(argc, argv);
-    if (!valid_name(name) || !captain || !getpwnam(captain)) { fprintf(stderr, "ai-barrier: invalid user or captain\n"); return 1; }
-    if (getpwnam(name)) { fprintf(stderr, "ai-barrier: account %s already exists\n", name); return 1; }
+    if (!valid_name(name) || !captain || !user_exists(captain)) { fprintf(stderr, "ai-barrier: invalid user or captain\n"); return 1; }
+    if (user_exists(name)) { fprintf(stderr, "ai-barrier: account %s already exists\n", name); return 1; }
     char path[PATH_MAX], err[512]; struct aib_config cfg;
     if (aib_config_load(config_path(cp, path, sizeof path), &cfg, err, sizeof err)) { fprintf(stderr, "ai-barrier: %s\n", err); return 1; }
     char *add[] = {"useradd", "--create-home", "--user-group", "--shell", "/bin/bash", "--comment", "AI Barrier agent", (char *)name, NULL};
@@ -141,7 +162,7 @@ static int remove_user(int argc, char **argv, const char *cp) {
     char marker[PATH_MAX]; snprintf(marker, sizeof marker, "/var/lib/ai-barrier/users/%s", name);
     if (access(marker, F_OK)) { fprintf(stderr, "ai-barrier: refusing to remove unmarked account %s\n", name); return 1; }
     char sudoers[PATH_MAX]; snprintf(sudoers, sizeof sudoers, "/etc/sudoers.d/ai-barrier-%s", name); unlink(sudoers);
-    if (getpwnam(name)) { char *del[] = {"userdel", "--remove", (char *)name, NULL}; if (runv(del)) return 1; }
+    if (user_exists(name)) { char *del[] = {"userdel", "--remove", (char *)name, NULL}; if (runv(del)) return 1; }
     unlink(marker);
     char path[PATH_MAX], err[512]; struct aib_config cfg;
     if (aib_config_load(config_path(cp, path, sizeof path), &cfg, err, sizeof err)) { fprintf(stderr, "ai-barrier: %s\n", err); return 1; }
@@ -157,7 +178,7 @@ int aib_user_command(int argc, char **argv, const char *cp) {
     if (!strcmp(argv[2], "status")) {
         const char *name = opt(argc, argv, "--name"); if (!name) name = "ai";
         char marker[PATH_MAX]; snprintf(marker, sizeof marker, "/var/lib/ai-barrier/users/%s", name);
-        printf("user=%s exists=%s marked=%s\n", name, getpwnam(name) ? "yes" : "no", access(marker, F_OK) ? "no" : "yes");
+        printf("user=%s exists=%s marked=%s\n", name, user_exists(name) ? "yes" : "no", access(marker, F_OK) ? "no" : "yes");
         return 0;
     }
     fprintf(stderr, "ai-barrier: user requires create|status|remove\n"); return 2;
@@ -186,7 +207,7 @@ static int acl_visit(const char *path, const struct stat *st, int type, struct F
 int aib_grant_command(int argc, char **argv, const char *cp, bool revoke) {
     char config[PATH_MAX], err[512]; struct aib_config cfg;
     if (aib_config_load(config_path(cp, config, sizeof config), &cfg, err, sizeof err)) { fprintf(stderr, "ai-barrier: %s\n", err); return 1; }
-    if (!cfg.agent_user[0] || !getpwnam(cfg.agent_user)) { fprintf(stderr, "ai-barrier: create the configured AI user first\n"); return 1; }
+    if (!cfg.agent_user[0] || !user_exists(cfg.agent_user)) { fprintf(stderr, "ai-barrier: create the configured AI user first\n"); return 1; }
     const char *captain = captain_name(argc, argv); if (!captain) return 1;
     int first = 2;
     while (first < argc && !strcmp(argv[first], "--config")) first += 2;

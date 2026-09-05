@@ -1,0 +1,21 @@
+[Unit]
+Description=AI Barrier fanotify enforcement
+Documentation=file:/usr/share/doc/ai-barrier/README.md
+ConditionPathExists=/etc/ai-barrier/config.json
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ai-barrier watch --system --config /etc/ai-barrier/config.json
+Restart=on-failure
+RestartSec=2s
+User=root
+Group=root
+CapabilityBoundingSet=CAP_SYS_ADMIN
+AmbientCapabilities=CAP_SYS_ADMIN
+NoNewPrivileges=true
+PrivateTmp=false
+
+[Install]
+WantedBy=multi-user.target
+

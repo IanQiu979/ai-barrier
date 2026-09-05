@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define AIB_VERSION "0.7.0"
+#define AIB_VERSION "1.0.0"
 #define AIB_MAX_FOLDERS 32
 #define AIB_MAX_TOOLS 64
 #define AIB_MAX_MATCHES 16
@@ -77,4 +77,3 @@ void aib_log_event(const char *kind, const struct aib_tool *tool, pid_t pid,
                    const char *path, const char *detail);
 
 #endif
-
