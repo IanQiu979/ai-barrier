@@ -33,6 +33,34 @@ public enum SpotlightProtection {
         }
     }
 
+    public struct MarkerRepair {
+        public var applied: [String] = []
+        public var failures: [(folder: String, message: String)] = []
+    }
+
+    /// Create the `.metadata_never_index` marker for every present, non-vault folder that a policy
+    /// says should carry one. A config written before Spotlight protection existed carries no
+    /// marker, and nothing else on the install/watch path creates one, so `doctor` would fail until
+    /// the user ran `spotlight apply` per folder. A vault is skipped on purpose: `apply` refuses a
+    /// mounted one and a closed one is a sealed mount point. `owner` chowns what it creates, so the
+    /// root daemon does not leave a root-owned marker inside the captain's folder.
+    @discardableResult
+    public static func ensureApplied(config: Config, owner: (uid: uid_t, gid: gid_t)? = nil) -> MarkerRepair {
+        var repair = MarkerRepair()
+        for item in config.folders where !item.isVault && item.indexing == .metadataNeverIndex {
+            guard Paths.isDirectory(item.folder), !isApplied(to: item) else { continue }
+            do {
+                _ = try apply(to: item.folder, policy: .metadataNeverIndex)
+                let path = item.folder + "/" + marker
+                if let owner { chown(path, owner.uid, owner.gid) }
+                repair.applied.append(path)
+            } catch {
+                repair.failures.append((item.folder, "\(error)"))
+            }
+        }
+        return repair
+    }
+
     public static func isApplied(to item: ProtectedFolder) -> Bool {
         switch item.indexing {
         case .metadataNeverIndex:

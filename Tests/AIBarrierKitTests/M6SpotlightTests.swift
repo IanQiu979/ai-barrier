@@ -140,4 +140,87 @@ final class M6SpotlightTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(Doctor.spotlightAndIntelligenceChecks(config: config, isMounted: { _ in false })
             .first { $0.name.hasPrefix("Spotlight") }).verdict, .pass)
     }
+    /// review8-2: a config written before M6 carries no marker and nothing repaired it, so
+    /// `doctor` failed until the user ran `spotlight apply` for every folder by hand.
+    func testUpgradeRepairApliesMarkersDoctorWouldOtherwiseFailOn() throws {
+        let root = try scratch("upgrade")
+        let plain = root + "/Private"
+        let absent = root + "/Volumes/Archive"
+        let suffixed = root + "/Work.noindex"
+        let vaultFolder = root + "/Vault"
+        for path in [plain, suffixed, vaultFolder] {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
+        let config = Config(folders: [
+            ProtectedFolder(path: plain),
+            ProtectedFolder(path: absent),
+            ProtectedFolder(path: suffixed, indexing: .noIndexSuffix),
+            ProtectedFolder(path: vaultFolder, mode: .closedUntilHuman,
+                            vault: VaultConfig(image: root + "/Vault.sparsebundle"))
+        ], tools: [])
+        XCTAssertTrue(Doctor.spotlightAndIntelligenceChecks(config: config, isMounted: { _ in false })
+            .contains { $0.verdict == .fail }, "a pre-M6 config starts out failing doctor")
+
+        let repair = SpotlightProtection.ensureApplied(config: config)
+
+        XCTAssertEqual(repair.applied, [plain + "/" + SpotlightProtection.marker])
+        XCTAssertTrue(repair.failures.isEmpty)
+        XCTAssertFalse(Paths.exists(vaultFolder + "/" + SpotlightProtection.marker),
+                       "a vault is skipped: apply refuses a mounted one and a closed one is sealed")
+        XCTAssertFalse(Paths.exists(suffixed + "/" + SpotlightProtection.marker))
+        XCTAssertFalse(Paths.exists(absent), "an absent folder is left alone, not created")
+        XCTAssertFalse(Doctor.spotlightAndIntelligenceChecks(config: config, isMounted: { _ in false })
+            .contains { $0.verdict == .fail }, "after the repair doctor has nothing left to fail on")
+
+        // Repeating it is a no-op rather than a second report.
+        XCTAssertTrue(SpotlightProtection.ensureApplied(config: config).applied.isEmpty)
+    }
+
+    func testMarkerThatCannotBeWrittenIsReportedAndStillFailsDoctor() throws {
+        let root = try scratch("unwritable")
+        let folder = root + "/Private"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(folder, 0o500), 0)
+        addTeardownBlock { chmod(folder, 0o755) }
+        let config = Config(folders: [ProtectedFolder(path: folder)], tools: [])
+
+        let repair = SpotlightProtection.ensureApplied(config: config)
+
+        XCTAssertEqual(repair.applied, [])
+        XCTAssertEqual(repair.failures.count, 1)
+        XCTAssertEqual(repair.failures.first?.folder, folder)
+        XCTAssertTrue(Doctor.spotlightAndIntelligenceChecks(config: config).contains { $0.verdict == .fail },
+                      "a marker that genuinely cannot be written must keep failing doctor")
+    }
+
+    /// review8-2: the watcher is what protects a folder that only appears when its volume mounts,
+    /// so it must exclude it from indexing on its own rather than waiting for a manual repair.
+    func testWatcherExcludesAFolderFromIndexingWhenItBecomesAvailable() throws {
+        let root = try scratch("watcher-marker")
+        let folder = root + "/Private"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let config = Config(folders: [ProtectedFolder(path: folder)], tools: [])
+        let sink = EventSink(notify: false)
+        sink.quiet = true
+        var events: [Event] = []
+        sink.onEmit = { events.append($0) }
+        let watcher = Watcher(config: config, sink: sink)
+        watcher.snapshot = { _ in [] }
+        watcher.browserManifestRefresh = {}
+        var available = false
+        watcher.folderExists = { _ in available }
+
+        watcher.tick()
+        XCTAssertFalse(Paths.exists(folder + "/" + SpotlightProtection.marker),
+                       "an unavailable folder is not touched")
+
+        available = true
+        watcher.tick()
+        XCTAssertTrue(Paths.exists(folder + "/" + SpotlightProtection.marker))
+        XCTAssertEqual(events.filter { $0.kind == "spotlight-excluded" }.count, 1)
+
+        watcher.tick()
+        XCTAssertEqual(events.filter { $0.kind == "spotlight-excluded" }.count, 1,
+                       "the check is latched per folder, not repeated every poll")
+    }
 }

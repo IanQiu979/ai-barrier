@@ -572,6 +572,85 @@ final class M6BrowserProtectionTests: XCTestCase {
         XCTAssertFalse(Paths.exists(declaration), "an acknowledged retirement finishes the teardown")
     }
 
+    /// review8-4: `refresh`, `status`, `grant` and `revoke` must write and report the state the
+    /// installed host reads. Following the ambient environment instead leaves the CLI reporting a
+    /// healthy manifest while the extension blocks a stale set from another directory.
+    func testBrowserCommandsFollowTheInstalledHostStateDirRatherThanTheAmbientOne() throws {
+        let root = try scratch("browser-state-dir")
+        let binary = productsDirectory.appendingPathComponent("ai-barrier").path
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binary), "CLI not built")
+        let hostHome = root + "/host-state"
+        let ambient = root + "/other-state"
+        let hostDir = root + "/native-hosts"
+        let folder = root + "/Private"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let file = folder + "/secret.txt"
+        try Data("protected\n".utf8).write(to: URL(fileURLWithPath: file))
+        let configPath = root + "/config.json"
+        try Config(folders: [ProtectedFolder(path: folder)], tools: []).save(path: configPath)
+
+        setenv("AI_BARRIER_HOME", hostHome, 1)
+        _ = try BrowserNativeHost.install(binary: binary, stateDir: hostHome, home: root, directory: hostDir)
+        unsetenv("AI_BARRIER_HOME")
+
+        let refreshed = try runCLI(binary: binary,
+                                   arguments: ["browser", "refresh", "--config", configPath, "--native-host-dir", hostDir],
+                                   home: ambient)
+        let hash = try BrowserProtection.sha256(file: file)
+
+        XCTAssertEqual(try BrowserHashManifest.load(path: hostHome + "/browser-manifest.json").blockedHashes,
+                       Set([hash]), "refresh must write what the installed host reads: \(refreshed)")
+        XCTAssertFalse(Paths.exists(ambient + "/browser-manifest.json"),
+                       "the caller's own state dir is not what Chrome's host reads")
+        XCTAssertTrue(refreshed.contains(hostHome + "/browser-manifest.json"),
+                      "refresh must name the file it wrote: \(refreshed)")
+
+        // The host serves exactly what the CLI just wrote.
+        XCTAssertEqual(try nativeHostReply(binary: binary, stateDir: hostHome)["blockedHashes"] as? [String], [hash])
+
+        let status = try runCLI(binary: binary,
+                                arguments: ["browser", "status", "--native-host-dir", hostDir], home: ambient)
+        XCTAssertTrue(status.contains(hostHome + "/browser-manifest.json"), status)
+        XCTAssertTrue(status.contains("protected hashes  1"), status)
+
+        _ = try runCLI(binary: binary,
+                       arguments: ["browser", "grant", file, "--native-host-dir", hostDir], home: ambient)
+        XCTAssertEqual(try BrowserHashManifest.load(path: hostHome + "/browser-manifest.json").allowedHashes, [hash])
+        XCTAssertEqual(try nativeHostReply(binary: binary, stateDir: hostHome)["blockedHashes"] as? [String], [])
+
+        _ = try runCLI(binary: binary,
+                       arguments: ["browser", "revoke", file, "--native-host-dir", hostDir], home: ambient)
+        XCTAssertEqual(try BrowserHashManifest.load(path: hostHome + "/browser-manifest.json").blockedHashes, Set([hash]))
+    }
+
+    /// review8-3: the two-step handshake is deliberately a warning first — but a warning nobody
+    /// prints is not a report, and an abandoned retirement must still fail.
+    func testDoctorPrintsThePendingRetirementWarningAndExitsZeroUntilItIsAbandoned() throws {
+        let root = try scratch("retirement-visible")
+        let layout = SystemLayout.harness(root: root)
+        let account = Account(name: "captain", uid: getuid(), gid: getgid(), home: root + "/Users/captain")
+        let stateDir = account.home + "/.ai-barrier"
+        try FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        try BrowserHashManifest().save(path: stateDir + "/browser-manifest.json")
+        _ = try BrowserNativeHost.install(binary: root + "/ai-barrier", stateDir: stateDir, home: account.home)
+        let announced = Date()
+        try BrowserRetirement(retiredAt: announced).save(path: Paths.browserRetirementPath(home: account.home))
+
+        let pending = Doctor.browserChecks(layout: layout, account: account, lookup: { _ in account },
+                                           now: { announced.addingTimeInterval(Doctor.abandonedRetirementAfter - 60) })
+        let warning = try XCTUnwrap(pending.first { $0.name == "browser retirement" })
+        XCTAssertEqual(warning.verdict, .warn)
+        // `cmdDoctor` prints every check line and exits on the fail count alone, so the reader has
+        // to be able to see this one in the output while the command still exits 0.
+        XCTAssertTrue(warning.line.lowercased().contains("warn"), warning.line)
+        XCTAssertTrue(warning.line.contains("not blocking uploads"), warning.line)
+        XCTAssertEqual(pending.filter { $0.verdict == .fail && $0.name == "browser retirement" }.count, 0)
+
+        let abandoned = Doctor.browserChecks(layout: layout, account: account, lookup: { _ in account },
+                                             now: { announced.addingTimeInterval(Doctor.abandonedRetirementAfter + 60) })
+        XCTAssertTrue(abandoned.contains { $0.verdict == .fail && $0.name == "browser retirement" })
+    }
+
     @discardableResult
     private func runCLI(binary: String, arguments: [String], home: String) throws -> String {
         let process = Process()

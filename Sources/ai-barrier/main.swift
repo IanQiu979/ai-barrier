@@ -184,21 +184,27 @@ func cmdBrowser(_ o: Options) {
     // The retirement record has to live where the *installed* native host reads it: its wrapper
     // bakes in the AI_BARRIER_HOME it was installed with, which a later CLI run need not share.
     let hostDirectory = o.values["native-host-dir"].map { Paths.expand($0) }
-    let retirementPath = BrowserNativeHost.installedRetirementPath(directory: hostDirectory)
+    let hostStateDir = BrowserNativeHost.installedStateDir(directory: hostDirectory)
+    let manifestPath = hostStateDir + "/browser-manifest.json"
+    let retirementPath = hostStateDir + "/browser-retired.json"
+    let divergentAmbientState = manifestPath != Paths.browserManifestPath
     switch action {
     case "refresh":
         do {
-            let manifest = try BrowserProtection.refresh(config: loadConfig(o))
+            let manifest = try BrowserProtection.refresh(config: loadConfig(o), path: manifestPath)
             print("hashed \(manifest.allHashes.count) protected file content\(manifest.allHashes.count == 1 ? "" : "s"); \(manifest.blockedHashes.count) blocked, \(manifest.allowedHashes.count) explicitly granted")
             if BrowserRetirement.load(path: retirementPath) != nil {
                 FileHandle.standardError.write(Data("WARNING: a retirement is pending, so the extension is told to stop blocking and none of these hashes reach Chrome.\n         Run `ai-barrier browser install --extension <BrowserExtension>` to cancel it, or `ai-barrier browser uninstall` to finish.\n".utf8))
             }
-            print(Paths.browserManifestPath)
+            print(manifestPath)
+            if divergentAmbientState {
+                print("note: this is the state dir baked into the installed Chrome native host, not \(Paths.browserManifestPath)")
+            }
         } catch { fail("\(error)") }
     case "status":
         do {
-            let manifest = try BrowserHashManifest.load()
-            print("browser manifest  \(Paths.browserManifestPath)")
+            let manifest = try BrowserHashManifest.load(path: manifestPath)
+            print("browser manifest  \(manifestPath)\(divergentAmbientState ? " (read by the installed native host)" : "")")
             print("  protected hashes  \(manifest.allHashes.count)")
             print("  blocked hashes    \(manifest.blockedHashes.count)")
             print("  explicit grants   \(manifest.allowedHashes.count)")
@@ -221,10 +227,10 @@ func cmdBrowser(_ o: Options) {
         guard !Paths.isDirectory(path) else { fail("expected a file, got directory: \(path)") }
         do {
             if action == "grant" {
-                let hash = try BrowserProtection.grant(file: path)
+                let hash = try BrowserProtection.grant(file: path, manifestPath: manifestPath)
                 print("granted \(path) (sha256 \(hash)); renamed/moved copies with the same content are also granted")
             } else {
-                try BrowserProtection.revoke(file: path)
+                try BrowserProtection.revoke(file: path, manifestPath: manifestPath)
                 print("revoked browser grant for \(path); matching protected content is blocked again")
             }
         } catch { fail("\(error)") }
@@ -580,6 +586,9 @@ func cmdWatch(_ o: Options) {
         let launcherDir = Installers.launchersDir(home: Paths.home)
         w.takeoverReconciler = { Installers.reconcileTakeovers(config: cfg, dir: launcherDir) }
     }
+    if let browserManifestOwner {
+        w.applySpotlightExclusion = { SpotlightProtection.ensureApplied(config: $0, owner: browserManifestOwner) }
+    }
     if let au = cfg.agentUser {
         if let a = AgentUser.lookup(au.name) { w.agentUid = Int(a.uid) }
         else { sink.emit(Event(kind: "error", detail: "agent user \(au.name) does not exist; tools that should run as it will be seen as offenders")) }
@@ -617,7 +626,12 @@ func cmdInstall(_ o: Options) {
         // daemon dutifully writing a manifest nothing reads.
         BrowserRetirement.clear(path: BrowserNativeHost.installedRetirementPath(
             home: account.home, fallback: Paths.browserRetirementPath(home: account.home)))
+        let markers = SpotlightProtection.ensureApplied(config: cfg, owner: (account.uid, account.gid))
         report = try SystemInstall.installFiles(config: cfg, layout: layout, sourceBinary: source, captain: account.name)
+        for path in markers.applied { report.note("spotlight created \(path)") }
+        for failure in markers.failures {
+            report.note("spotlight could not exclude \(failure.folder) from indexing: \(failure.message)")
+        }
         SystemInstall.retireUserAgent(account: account, report: &report)
         let np = try SystemInstall.installNotifyAgent(layout: layout, account: account)
         report.note("notify   \(np) (\(account.name), LaunchAgent \(layout.notifyLabel))")
@@ -831,6 +845,11 @@ func cmdAutostart(_ o: Options) {
         guard missing.isEmpty else { fail("protected folder missing: \(missing.map(\.folder).joined(separator: ", ")); add or reconnect it first") }
         warnIfEphemeralBinary()
         do {
+            let markers = SpotlightProtection.ensureApplied(config: cfg)
+            for path in markers.applied { print("created \(path)") }
+            for failure in markers.failures {
+                FileHandle.standardError.write(Data("WARNING: could not exclude \(failure.folder) from Spotlight indexing: \(failure.message)\n".utf8))
+            }
             let written = try Installers.installWatchAgent(configPath: configPath)
             print("wrote \(written)")
             print("logs at \(Installers.watchLogPath())")

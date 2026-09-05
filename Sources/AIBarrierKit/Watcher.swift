@@ -50,6 +50,11 @@ public final class Watcher {
     public var browserManifestRefresh: () throws -> Void
     public var browserManifestInterval: TimeInterval = 10
     public var networkNoticePoll: ([ToolMatcher.Hit]) -> Void
+    /// Repairs the indexing exclusion of a folder the watcher just found available. Injectable so
+    /// the root daemon can hand the captain ownership of what it creates.
+    public var applySpotlightExclusion: (Config) -> SpotlightProtection.MarkerRepair = {
+        SpotlightProtection.ensureApplied(config: $0)
+    }
 
     // Vault mode; overridable so tests can simulate a mounted vault without hdiutil.
     public var vaultIsMounted: (String) -> Bool = Vault.isMounted
@@ -79,6 +84,7 @@ public final class Watcher {
     /// Hashing a protected tree reads every byte of it. Doing that on the tick thread stalls
     /// offender detection — and therefore the lock/kill reaction — for as long as the scan takes,
     /// exactly as a blocking resolver would stall `NetworkNoticeMonitor`.
+    private var spotlightCheckedFolders: Set<String> = []
     private let browserRefreshQueue = DispatchQueue(label: "dev.ai-barrier.browser-manifest")
     private let browserRefreshGroup = DispatchGroup()
     private let browserRefreshLock = NSLock()
@@ -198,11 +204,14 @@ public final class Watcher {
                 if reportedMissingFolders.insert(folder).inserted {
                     sink.emit(Event(kind: "folder-missing", detail: "\(folder) is unavailable; it remains configured and will be protected when it mounts"))
                 }
+                // The folder may come back on a different volume; re-check its marker when it does.
+                spotlightCheckedFolders.remove(folder)
                 continue
             }
             if reportedMissingFolders.remove(folder) != nil {
                 sink.emit(Event(kind: "folder-available", detail: "\(folder) is available again; protection resumed"))
             }
+            ensureSpotlightExclusion(item)
             let vault = item.isVault
             var state = FolderTickResult(hits: r.hits)
             var offending: [String: ToolMatcher.Hit] = [:]
@@ -343,6 +352,22 @@ public final class Watcher {
         }
         knownPids = current
         return r
+    }
+
+    /// A config written before Spotlight protection existed carries no marker, and a folder that
+    /// only appears when its volume mounts never went through `init`/`spotlight apply`. Checked
+    /// once per folder per availability, so a poll loop neither re-stats nor re-reports it.
+    private func ensureSpotlightExclusion(_ item: ProtectedFolder) {
+        guard spotlightCheckedFolders.insert(item.folder).inserted else { return }
+        let repair = applySpotlightExclusion(Config(folders: [item], watcher: config.watcher, tools: []))
+        for path in repair.applied {
+            sink.emit(Event(kind: "spotlight-excluded", path: item.folder,
+                            detail: "created \(path) so Spotlight (and the AI features that read its index) never indexes this folder"))
+        }
+        for failure in repair.failures {
+            sink.emit(Event(kind: "error", path: failure.folder,
+                            detail: "could not exclude \(failure.folder) from Spotlight indexing: \(failure.message)"))
+        }
     }
 
     /// Join a refresh already in flight. Tests use it so the asynchronous path is the one being

@@ -382,6 +382,20 @@ public enum BrowserNativeHost {
         return Paths.browserManifestPath(home: home)
     }
 
+    /// The state directory the *installed* host actually reads. Every CLI command that writes or
+    /// reports browser state resolves through this one function, so a wrapper that baked in a
+    /// different `AI_BARRIER_HOME` can never leave the writer and the reader on separate files.
+    /// With no host registered there is nothing to follow, so `fallback` (the caller's own state
+    /// dir) is the answer.
+    public static func installedStateDir(home: String = Paths.home, directory: String? = nil,
+                                         fallback: String = Paths.stateDir,
+                                         contents: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String {
+        guard let manifest = installedManifestPath(home: home, directory: directory, contents: contents) else {
+            return fallback
+        }
+        return (manifest as NSString).deletingLastPathComponent
+    }
+
     /// Where the *installed* host looks for a retirement record. The wrapper bakes in the
     /// `AI_BARRIER_HOME` it was installed with, so a later CLI run with a different (or no)
     /// environment must still write the record the host actually reads, or the retirement is
@@ -390,10 +404,9 @@ public enum BrowserNativeHost {
     public static func installedRetirementPath(home: String = Paths.home, directory: String? = nil,
                                                fallback: String = Paths.browserRetirementPath,
                                                contents: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String {
-        guard let manifest = installedManifestPath(home: home, directory: directory, contents: contents) else {
-            return fallback
-        }
-        return (manifest as NSString).deletingLastPathComponent + "/browser-retired.json"
+        return installedStateDir(home: home, directory: directory,
+                                 fallback: (fallback as NSString).deletingLastPathComponent,
+                                 contents: contents) + "/browser-retired.json"
     }
 
     public static func manifestData(hostPath: String) throws -> Data {
