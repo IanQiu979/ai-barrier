@@ -76,6 +76,8 @@ public final class Watcher {
     private var lockedByUs: Set<String> = []
     private var lastBrowserManifestRefresh: Date?
     private var browserManifestFailureReported = false
+    /// Reused across refreshes so an unchanged protected file is stat'd, not re-hashed, every cadence.
+    private let browserHashCache = BrowserHashCache()
     public private(set) var ticks = 0
 
     /// What the watcher does when `tool` runs outside the barrier: the tool's own `blockAction`
@@ -85,9 +87,18 @@ public final class Watcher {
     }
     public func action(for tool: ToolSpec) -> BlockAction { Watcher.effectiveAction(for: tool, config: config) }
 
-    public init(config: Config, sink: EventSink, ignoredPids: Set<pid_t> = []) {
+    /// `browserManifestPath` is injectable because the root daemon must write the *captain's*
+    /// manifest: Chrome launches the native messaging host as the login user with no
+    /// `AI_BARRIER_HOME`, so it never reads the daemon's own `--system` state dir.
+    public init(config: Config, sink: EventSink, ignoredPids: Set<pid_t> = [],
+                browserManifestPath: String = Paths.browserManifestPath,
+                browserManifestOwner: (uid: uid_t, gid: gid_t)? = nil) {
         self.config = config; self.sink = sink
-        self.browserManifestRefresh = { _ = try BrowserProtection.refresh(config: config) }
+        let hashCache = self.browserHashCache
+        self.browserManifestRefresh = {
+            _ = try BrowserProtection.refresh(config: config, path: browserManifestPath,
+                                              cache: hashCache, owner: browserManifestOwner)
+        }
         let networkMonitor = NetworkNoticeMonitor(config: config.network)
         self.networkNoticePoll = { networkMonitor.poll(hits: $0, sink: sink) }
         var ignore = ignoredPids

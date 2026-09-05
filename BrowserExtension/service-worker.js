@@ -1,5 +1,7 @@
 'use strict';
 
+importScripts('core.js');
+
 const HOST = 'dev.ai_barrier.browser';
 const DEFAULT_DOMAINS = [
   'chatgpt.com',
@@ -15,23 +17,23 @@ chrome.runtime.onInstalled.addListener(async () => {
 });
 
 async function protectionState() {
-  const stored = await chrome.storage.local.get(['blockedHashes']);
-  return new Promise((resolve) => {
+  // A user may explicitly import a path-free manifest on the options page. This also keeps
+  // unpacked/headless acceptance inside its isolated Chrome profile.
+  const stored = await chrome.storage.local.get(['blockedHashes', 'everConfigured']);
+  const state = await new Promise((resolve) => {
     chrome.runtime.sendNativeMessage(HOST, { request: 'manifest' }, (response) => {
-      const runtimeError = chrome.runtime.lastError?.message;
-      if (response && !response.error && Array.isArray(response.blockedHashes)) {
-        resolve({ ok: true, blockedHashes: response.blockedHashes, source: 'native' });
-        return;
-      }
-      // A user may explicitly import a path-free manifest on the options page. This also keeps
-      // unpacked/headless acceptance inside its isolated Chrome profile.
-      if (Array.isArray(stored.blockedHashes)) {
-        resolve({ ok: true, blockedHashes: stored.blockedHashes, source: 'imported', warning: runtimeError || response?.error });
-        return;
-      }
-      resolve({ ok: false, blockedHashes: [], error: runtimeError || response?.error || 'native host unavailable' });
+      resolve(AIBarrierCore.resolveProtectionState({
+        nativeResponse: response,
+        nativeError: chrome.runtime.lastError?.message,
+        storedHashes: stored.blockedHashes,
+        everConfigured: stored.everConfigured
+      }));
     });
   });
+  // Remember, durably, that the barrier once worked here: a later unreachable native host is then
+  // a regression to fail closed on, not an uninstalled machine to leave alone.
+  if (state.configured && !stored.everConfigured) await chrome.storage.local.set({ everConfigured: true });
+  return state;
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {

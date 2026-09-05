@@ -18,6 +18,12 @@ public enum Paths {
     public static var lockStatePath: String { stateDir + "/lock.json" }
     public static var eventLogPath: String { stateDir + "/events.log" }
     public static var browserManifestPath: String { stateDir + "/browser-manifest.json" }
+    /// The manifest Chrome's native messaging host reads. Chrome launches that host as the login
+    /// user with no `AI_BARRIER_HOME`, so a root daemon must write *this* path for the captain
+    /// rather than its own `--system` state dir, which the host never looks at.
+    public static func browserManifestPath(home: String) -> String {
+        home + "/.ai-barrier/browser-manifest.json"
+    }
 
     public static func expand(_ p: String, home: String = Paths.home) -> String {
         var s = p

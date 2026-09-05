@@ -52,6 +52,7 @@ final class M6NetworkNoticeTests: XCTestCase {
         sink.onEmit = { events.append($0) }
 
         monitor.poll(hits: [hit], sink: sink, at: Date(timeIntervalSince1970: 10))
+        monitor.waitForPendingResolution()
         monitor.poll(hits: [hit], sink: sink, at: Date(timeIntervalSince1970: 11))
 
         let notices = events.filter { $0.kind == "network-notice" }
@@ -81,7 +82,62 @@ final class M6NetworkNoticeTests: XCTestCase {
         sink.onEmit = { events.append($0) }
 
         monitor.poll(hits: [hit], sink: sink, at: Date())
+        monitor.waitForPendingResolution()
+        monitor.poll(hits: [hit], sink: sink, at: Date())
 
         XCTAssertFalse(events.contains { $0.kind == "network-notice" })
+    }
+
+    /// review-4: these endpoints rotate their addresses, so a lookup cached for the process
+    /// lifetime goes quietly blind to real connections.
+    func testEndpointAddressesAreReResolvedAfterTheirTTL() {
+        var answers = [Set(["104.18.7.192"]), Set(["203.0.113.9"])]
+        var lookups = 0
+        let monitor = NetworkNoticeMonitor(
+            config: NetworkNoticeConfig(enabled: true, pollIntervalSec: 0, endpoints: ["api.openai.com"]),
+            connections: { [LsofConnection(pid: 10, remoteAddress: "203.0.113.9")] },
+            resolve: { _ in lookups += 1; return answers.isEmpty ? Set() : answers.removeFirst() }
+        )
+        monitor.resolveTTL = 60
+        let hit = ToolMatcher.Hit(process: ProcessRecord(pid: 10, ppid: 1, uid: 501, name: "codex", path: "/usr/bin/codex"),
+                                  tool: ToolSpec(id: "codex", name: "Codex", mode: .block))
+        let sink = EventSink(notify: false)
+        sink.quiet = true
+        var events: [Event] = []
+        sink.onEmit = { events.append($0) }
+
+        monitor.poll(hits: [hit], sink: sink, at: Date(timeIntervalSince1970: 0))
+        monitor.waitForPendingResolution()
+        monitor.poll(hits: [hit], sink: sink, at: Date(timeIntervalSince1970: 30))
+        XCTAssertEqual(lookups, 1)
+        XCTAssertFalse(events.contains { $0.kind == "network-notice" })
+
+        // The endpoint moved; past the TTL the monitor sees the connection again.
+        monitor.poll(hits: [hit], sink: sink, at: Date(timeIntervalSince1970: 61))
+        monitor.waitForPendingResolution()
+        monitor.poll(hits: [hit], sink: sink, at: Date(timeIntervalSince1970: 62))
+
+        XCTAssertEqual(lookups, 2)
+        XCTAssertEqual(events.filter { $0.kind == "network-notice" }.count, 1)
+    }
+
+    func testPollDoesNotBlockTheTickThreadOnASlowResolver() {
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let monitor = NetworkNoticeMonitor(
+            config: NetworkNoticeConfig(enabled: true, pollIntervalSec: 0, endpoints: ["api.openai.com"]),
+            connections: { [LsofConnection(pid: 10, remoteAddress: "104.18.7.192")] },
+            resolve: { _ in started.signal(); release.wait(); return Set(["104.18.7.192"]) }
+        )
+        let hit = ToolMatcher.Hit(process: ProcessRecord(pid: 10, ppid: 1, uid: 501, name: "codex", path: "/usr/bin/codex"),
+                                  tool: ToolSpec(id: "codex", name: "Codex", mode: .block))
+        let sink = EventSink(notify: false)
+        sink.quiet = true
+
+        monitor.poll(hits: [hit], sink: sink, at: Date(timeIntervalSince1970: 0))
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success, "resolution must run off the tick thread")
+
+        release.signal()
+        monitor.waitForPendingResolution()
     }
 }

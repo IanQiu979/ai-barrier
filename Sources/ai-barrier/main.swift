@@ -44,7 +44,7 @@ func parse(_ args: [String]) -> Options {
         if a == "--" { o.passthrough = Array(args[(i + 1)...]); break }
         if a.hasPrefix("--") {
             let name = String(a.dropFirst(2))
-            let valued = ["config", "folder", "tool", "ignore-pid", "action", "system-root", "user", "log", "for", "image", "size", "presence", "session", "name", "extension"]
+            let valued = ["config", "folder", "tool", "ignore-pid", "action", "system-root", "user", "log", "for", "image", "size", "presence", "session", "name", "extension", "native-host-dir"]
             if valued.contains(name), i + 1 < args.count {
                 if name == "ignore-pid" { o.values[name] = (o.values[name].map { $0 + "," } ?? "") + args[i + 1] }
                 else { o.values[name] = args[i + 1] }
@@ -110,10 +110,16 @@ func cmdInit(_ o: Options) {
     guard let folderArg = o.values["folder"] else { fail("usage: ai-barrier init --folder <path> [--noindex] [--force]") }
     let requested = Paths.expand(folderArg)
     let policy: IndexingPolicy = o.flags.contains("noindex") ? .noIndexSuffix : .metadataNeverIndex
+    // The .noindex policy renames the directory, so validate the path the config will actually
+    // carry — before anything touches disk. A folder AI Barrier goes on to refuse must never be
+    // left holding a stray Spotlight marker or a renamed directory.
+    let intended = policy == .noIndexSuffix && !requested.lowercased().hasSuffix(".noindex")
+        ? requested + ".noindex" : requested
     var folder = requested
-    var cfg = Config(folders: [ProtectedFolder(path: requested, indexing: policy)], watcher: WatcherConfig(), tools: Config.defaultTools())
+    var cfg = Config(folders: [ProtectedFolder(path: intended, indexing: policy)], watcher: WatcherConfig(), tools: Config.defaultTools())
     let path = o.configPath ?? Config.defaultPath
     if Paths.exists(path) && !o.flags.contains("force") { fail("config exists at \(path); pass --force to overwrite") }
+    do { try cfg.validate() } catch { fail("\(error)") }
     do {
         if !Paths.exists(folder) { try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true) }
         folder = try SpotlightProtection.apply(to: folder, policy: policy)
@@ -204,7 +210,7 @@ func cmdBrowser(_ o: Options) {
     case "install":
         guard !Paths.isRoot else { fail("install the Chrome native host as the login user, not root") }
         guard let extensionPath = o.values["extension"].map({ Paths.expand($0) }) else {
-            fail("usage: ai-barrier browser install --extension <path-to-BrowserExtension>")
+            fail("usage: ai-barrier browser install --extension <path-to-BrowserExtension> [--native-host-dir <dir>]")
         }
         let manifestJSON = extensionPath + "/manifest.json"
         guard let data = FileManager.default.contents(atPath: manifestJSON),
@@ -214,7 +220,8 @@ func cmdBrowser(_ o: Options) {
         }
         warnIfEphemeralBinary()
         do {
-            let native = try BrowserNativeHost.install(binary: Installers.selfPath())
+            let native = try BrowserNativeHost.install(binary: Installers.selfPath(),
+                                                       directory: o.values["native-host-dir"].map { Paths.expand($0) })
             print("installed native messaging host: \(native)")
             print("unpacked extension only (nothing was published):")
             print("  1. open chrome://extensions")
@@ -239,7 +246,7 @@ func cmdBrowser(_ o: Options) {
             exit(1)
         }
     default:
-        fail("usage: ai-barrier browser refresh|status|grant <file>|revoke <file>|install --extension <dir>")
+        fail("usage: ai-barrier browser refresh|status|grant <file>|revoke <file>|install --extension <dir> [--native-host-dir <dir>]")
     }
 }
 
@@ -473,7 +480,22 @@ func cmdWatch(_ o: Options) {
 
         """.data(using: .utf8)!)
     }
-    let w = Watcher(config: cfg, sink: sink, ignoredPids: ignore)
+    // Chrome runs the native messaging host as the login user with no `AI_BARRIER_HOME`, so it
+    // only ever reads `~/.ai-barrier/browser-manifest.json`. The root daemon's own state dir
+    // (/var/db/ai-barrier) is invisible to it: writing there would leave the extension blocking
+    // nothing while `browser status` and `doctor` looked healthy.
+    var browserManifest = Paths.browserManifestPath
+    var browserManifestOwner: (uid: uid_t, gid: gid_t)?
+    if system {
+        if let captain = o.values["user"].flatMap(Account.lookup(name:)), captain.uid != 0 {
+            browserManifest = Paths.browserManifestPath(home: captain.home)
+            browserManifestOwner = (captain.uid, captain.gid)
+        } else {
+            sink.emit(Event(kind: "error", detail: "watch --system has no valid --user, so it cannot write the login user's browser hash manifest; Chrome's native messaging host would read an empty one. Re-run `sudo ai-barrier install --system` to rewrite the daemon plist."))
+        }
+    }
+    let w = Watcher(config: cfg, sink: sink, ignoredPids: ignore,
+                    browserManifestPath: browserManifest, browserManifestOwner: browserManifestOwner)
     w.oneShot = o.flags.contains("once")
     if system {
         // Not a resolvable-home problem: see docs/FINDINGS.md §18.4. Nothing this daemon could do
@@ -517,7 +539,7 @@ func cmdInstall(_ o: Options) {
     if Installers.isEphemeralBinary(source) { warnIfEphemeralBinary() }
     var report: SystemInstall.Report
     do {
-        report = try SystemInstall.installFiles(config: cfg, layout: layout, sourceBinary: source)
+        report = try SystemInstall.installFiles(config: cfg, layout: layout, sourceBinary: source, captain: account.name)
         SystemInstall.retireUserAgent(account: account, report: &report)
         let np = try SystemInstall.installNotifyAgent(layout: layout, account: account)
         report.note("notify   \(np) (\(account.name), LaunchAgent \(layout.notifyLabel))")
@@ -1396,7 +1418,7 @@ func usage(exitCode: Int32 = 2) -> Never {
       doctor                           ownership, daemon state, shim order on PATH, unshimmed tools (exit 1 on FAIL)
       spotlight apply [--folder <path-or-name>] [--noindex]
                                        apply/repair Spotlight exclusion; --noindex renames the folder and updates config
-      browser refresh|status|grant <file>|revoke <file>|install --extension <dir>
+      browser refresh|status|grant <file>|revoke <file>|install --extension <dir> [--native-host-dir <dir>]
                                        hash protected files and connect the unpacked Chrome extension; uploads are
                                        blocked by content hash, while a grant explicitly allows matching content
       lock | unlock [--folder <path-or-name>]

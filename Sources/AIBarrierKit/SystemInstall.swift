@@ -89,8 +89,12 @@ public enum SystemInstall {
     /// on a crash) but in the system domain, running the root-owned binary as root with
     /// `--system`. The state dir is passed through `AI_BARRIER_HOME`, exactly like a scratch
     /// install, because root's `~/.ai-barrier` would be `/var/root/.ai-barrier`.
-    public static func daemonPlist(layout: SystemLayout) -> String {
-        """
+    /// `captain` is the login user the daemon protects. It is passed through as `--user` so the
+    /// root watcher can resolve login-user-owned artefacts (the browser hash manifest Chrome's
+    /// native messaging host reads) instead of writing them under its own `AI_BARRIER_HOME`.
+    public static func daemonPlist(layout: SystemLayout, captain: String? = nil) -> String {
+        let captainArguments = captain.map { "\n            <string>--user</string>\n            <string>\(Installers.xmlEscape($0))</string>" } ?? ""
+        return """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
         <plist version="1.0">
@@ -103,7 +107,7 @@ public enum SystemInstall {
                 <string>--launchd</string>
                 <string>--system</string>
                 <string>--config</string>
-                <string>\(Installers.xmlEscape(layout.configPath))</string>
+                <string>\(Installers.xmlEscape(layout.configPath))</string>\(captainArguments)
             </array>
             <key>EnvironmentVariables</key>
             <dict><key>AI_BARRIER_HOME</key><string>\(Installers.xmlEscape(layout.stateDir))</string></dict>
@@ -182,7 +186,8 @@ public enum SystemInstall {
     /// to launchd — `activate` does — so the pieces are testable in a scratch root without sudo
     /// only for their *shape*; ownership needs the real thing (scripts/acceptance-m1.sh).
     @discardableResult
-    public static func installFiles(config: Config, layout: SystemLayout, sourceBinary: String = Installers.selfPath()) throws -> Report {
+    public static func installFiles(config: Config, layout: SystemLayout, sourceBinary: String = Installers.selfPath(),
+                                    captain: String? = nil) throws -> Report {
         guard Paths.isRoot else { throw BarrierError.message("install --system must run as root: sudo ai-barrier install --system") }
         var r = Report()
         try config.validate()
@@ -209,7 +214,7 @@ public enum SystemInstall {
         }
         try writeRootFile(layout.configPath, String(decoding: try config.encoded(), as: UTF8.self) + "\n", mode: 0o644)
         r.note("config   \(layout.configPath) (root:wheel 644) protecting \(config.folders.map(\.folder).joined(separator: ", "))")
-        try writeRootFile(layout.daemonPlistPath, daemonPlist(layout: layout), mode: 0o644)
+        try writeRootFile(layout.daemonPlistPath, daemonPlist(layout: layout, captain: captain), mode: 0o644)
         r.note("daemon   \(layout.daemonPlistPath) (root:wheel 644, label \(layout.daemonLabel))")
         r.note("state    \(layout.stateDir) (root:wheel 755); events at \(layout.eventLogPath)")
         r.note("log      \(layout.watchLogPath)")

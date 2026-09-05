@@ -25,7 +25,30 @@
     return { blocked, allowed };
   }
 
-  const api = { domainMatches, sha256File, classifyFiles };
+  // "No blocked hashes" is what a *failure* looks like too (an unreadable protected folder, a lost
+  // native-host registration), so whether the barrier was ever configured on this machine is
+  // durable state of its own, never inferred from the manifest being empty.
+  function resolveProtectionState({ nativeResponse, nativeError, storedHashes, everConfigured }) {
+    const configured = Boolean(everConfigured);
+    if (nativeResponse && !nativeResponse.error && Array.isArray(nativeResponse.blockedHashes)) {
+      return { ok: true, blockedHashes: nativeResponse.blockedHashes, source: 'native', configured: true };
+    }
+    const error = nativeError || nativeResponse?.error || 'native host unavailable';
+    if (Array.isArray(storedHashes)) {
+      return { ok: true, blockedHashes: storedHashes, source: 'imported', warning: error, configured: true };
+    }
+    return { ok: false, blockedHashes: [], error, configured, previouslyConfigured: configured };
+  }
+
+  // 'classify' hash the files and block the protected ones; 'block' refuse the upload outright;
+  // 'warn' let it through with a banner. A machine where the barrier was never installed must
+  // never be blocked by it; one where it was installed and has since broken must not fail open.
+  function uploadDisposition(state) {
+    if (state?.ok) return 'classify';
+    return state?.previouslyConfigured ? 'block' : 'warn';
+  }
+
+  const api = { domainMatches, sha256File, classifyFiles, resolveProtectionState, uploadDisposition };
   root.AIBarrierCore = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

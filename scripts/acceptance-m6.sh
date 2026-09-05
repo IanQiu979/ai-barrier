@@ -61,10 +61,36 @@ if [ ! -s "$LOCAL_MCP_MAIN" ] || ! node --check "$LOCAL_MCP_MAIN" >/dev/null 2>&
   node --check "$LOCAL_MCP_MAIN"
 fi
 
+# The production path: Chrome spawns `ai-barrier browser native-host` over stdio and the
+# extension reads the hash manifest through chrome.runtime.sendNativeMessage. Chrome reads host
+# declarations from <user-data-dir>/NativeMessagingHosts as well as the login user's Chrome
+# directory, so the scratch profile registers the real host without touching the real Chrome.
+PROFILE="$SCRATCH/chrome-profile"
+mkdir -p "$PROFILE/NativeMessagingHosts"
+"$B" browser install --extension "$ROOT/BrowserExtension" --native-host-dir "$PROFILE/NativeMessagingHosts" >/dev/null
+HOST_JSON="$PROFILE/NativeMessagingHosts/dev.ai_barrier.browser.json"
+[ -s "$HOST_JSON" ] || { echo "native messaging host declaration was not written"; exit 1; }
+# Prove the host itself speaks Chrome's framing before Chrome is asked to: 4-byte little-endian
+# length prefix in, one framed JSON object out, exit 0.
+HOST_BIN=$(jq -r .path "$HOST_JSON")
+host_reply=$(python3 - "$HOST_BIN" <<'PYEOF'
+import json, struct, subprocess, sys
+payload = json.dumps({"request": "manifest"}).encode()
+out = subprocess.run([sys.argv[1]], input=struct.pack("<I", len(payload)) + payload,
+                     stdout=subprocess.PIPE, check=True).stdout
+length = struct.unpack("<I", out[:4])[0]
+assert len(out) == length + 4, (len(out), length)
+print(json.dumps(json.loads(out[4:])))
+PYEOF
+)
+printf '%s\n' "$host_reply" | jq -e --arg hash "$PROTECTED_HASH" '.blockedHashes | index($hash) != null' >/dev/null \
+  || { echo "native host did not return the protected hash:"; printf '%s\n' "$host_reply"; exit 1; }
+echo "  [PASS] native messaging host answers Chrome's framing with the protected hash"
+
 export AI_BARRIER_CHROME_AXI="$AXI"
 export CHROME_DEVTOOLS_AXI_MCP_PATH="$ROOT/scripts/chrome-mcp-extensions.mjs"
 export CHROME_DEVTOOLS_AXI_SESSION="$SESSION"
-export CHROME_DEVTOOLS_AXI_USER_DATA_DIR="$SCRATCH/chrome-profile"
+export CHROME_DEVTOOLS_AXI_USER_DATA_DIR="$PROFILE"
 
 axi() { "$AXI" "$@"; }
 snapshot_ref() {
@@ -113,13 +139,12 @@ printf '%s\n' "$extensions" | rg -q 'heading "AI Barrier"' || { echo "extension 
 printf '%s\n' "$extensions" | rg -q 'Unpacked extension' || { echo "extension page did not report an unpacked install:"; printf '%s\n' "$extensions"; exit 1; }
 echo "  [PASS] unpacked extension loaded with its stable ID"
 
+# Ask the service worker, from the extension's own page context, where its blocked hashes came
+# from. `native` proves the whole chain: sendNativeMessage -> Chrome host declaration -> the
+# `ai-barrier browser native-host` wrapper -> the manifest. No offline import exists yet.
 axi_open "chrome-extension://cpimhhlnleepplpojgbdedlmccbbmbmk/options.html" >/dev/null
-manifest_input=$(snapshot_ref "Offline manifest import")
-upload "$manifest_input" "$MANIFEST"
-sleep 0.5
-options_snapshot=$(axi snapshot | tr -d '\000')
-printf '%s\n' "$options_snapshot" | rg -q 'Imported 1 blocked hashes' || { echo "options page did not report the imported manifest:"; printf '%s\n' "$options_snapshot"; exit 1; }
-echo "  [PASS] path-free manifest imported into the isolated Chrome profile"
+assert_eval "NATIVE_SOURCE" "async () => {const stored=await chrome.storage.local.get(['blockedHashes']);const state=await chrome.runtime.sendMessage({type:'getProtectionState'});return state.source==='native'&&state.ok&&!Array.isArray(stored.blockedHashes)&&state.blockedHashes.includes('$PROTECTED_HASH')?'NATIVE_SOURCE':JSON.stringify({state,stored})}"
+echo "  [PASS] extension read the manifest through the real native messaging host"
 
 axi_open "chrome://version" >/dev/null
 assert_eval "HEADLESS_OK" "() => navigator.userAgent.includes('HeadlessChrome') ? 'HEADLESS_OK' : navigator.userAgent"
@@ -156,6 +181,16 @@ PROTECTED_B64=$(base64 < "$MOVED/renamed.bin" | tr -d '\n')
 assert_eval "DROP_BLOCKED" "() => new Promise(resolve=>{document.getElementById('ai-barrier-upload-banner')?.remove();const target=document.createElement('div');let drops=0;target.addEventListener('drop',()=>drops++);document.documentElement.appendChild(target);const bytes=Uint8Array.from(atob('$PROTECTED_B64'),c=>c.charCodeAt(0)),transfer=new DataTransfer();transfer.items.add(new File([bytes],'dragged-renamed.bin'));target.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:transfer}));setTimeout(()=>{const banner=document.getElementById('ai-barrier-upload-banner')?.shadowRoot?.textContent||'';resolve(drops===0&&banner.includes('dragged-renamed.bin')?'DROP_BLOCKED':JSON.stringify({drops,banner}))},700)})"
 echo "  [PASS] drag-and-drop path blocked protected content"
 
+# Documented fallback case, exercised after the production path rather than instead of it: a
+# profile with no reachable native host can still be given the path-free manifest by hand.
+axi_open "chrome-extension://cpimhhlnleepplpojgbdedlmccbbmbmk/options.html" >/dev/null
+manifest_input=$(snapshot_ref "Offline manifest import")
+upload "$manifest_input" "$MANIFEST"
+sleep 0.5
+options_snapshot=$(axi snapshot | tr -d '\000')
+printf '%s\n' "$options_snapshot" | rg -q 'Imported 1 blocked hashes' || { echo "options page did not report the imported manifest:"; printf '%s\n' "$options_snapshot"; exit 1; }
+echo "  [PASS] offline manifest import remains available as a fallback"
+
 available_kb=$(df -Pk "$ROOT" | awk 'NR==2 {print $4}')
 [ "$available_kb" -gt "$minimum_kb" ] || { echo "disk floor breached during acceptance"; exit 1; }
-echo "M6 browser acceptance passed: 6 checks"
+echo "M6 browser acceptance passed: 10 checks"

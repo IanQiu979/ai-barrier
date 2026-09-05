@@ -4,11 +4,14 @@ const defaults = ['chatgpt.com', 'claude.ai', 'gemini.google.com', 'copilot.micr
 const domains = document.getElementById('domains');
 const status = document.getElementById('status');
 
-chrome.storage.local.get(['domains', 'blockedHashes']).then((value) => {
+chrome.storage.local.get(['domains', 'blockedHashes', 'everConfigured']).then((value) => {
   domains.value = (Array.isArray(value.domains) ? value.domains : defaults).join('\n');
-  status.textContent = Array.isArray(value.blockedHashes)
+  const source = Array.isArray(value.blockedHashes)
     ? `Imported fallback contains ${value.blockedHashes.length} blocked hashes.`
     : 'Using the native messaging host.';
+  status.textContent = value.everConfigured
+    ? `${source} This profile has seen AI Barrier working, so uploads on AI domains are refused while it is unreachable.`
+    : `${source} AI Barrier has never answered in this profile, so uploads are not refused while it is unreachable.`;
 });
 
 document.getElementById('save').addEventListener('click', async () => {
@@ -31,6 +34,8 @@ document.getElementById('manifest').addEventListener('change', async (event) => 
 });
 
 document.getElementById('clear').addEventListener('click', async () => {
+  // `everConfigured` deliberately survives: this clears the offline copy, it does not declare that
+  // AI Barrier was never installed here.
   await chrome.storage.local.remove('blockedHashes');
   status.textContent = 'Imported fallback cleared; using the native messaging host.';
 });

@@ -1002,3 +1002,63 @@ rather than inferring a tool from its bundle path. Copilot inside a shared host 
 that mechanism exists for, so this gap has a known fix path and an owner — it is deferred, not
 abandoned.
 
+## M6 (2026-09-05): Spotlight / Apple Intelligence, and the browser upload boundary
+
+### §18 Spotlight and Apple Intelligence
+
+What was tested on this Mac (macOS 15, Apple silicon, ad-hoc-signed binary):
+
+* **`.metadata_never_index`.** An empty file of that name in a directory is the documented,
+  long-standing Spotlight opt-out; `mdutil`/`mdimport` respect it without root and without
+  changing the configured path. `SpotlightProtection.apply(policy: .metadataNeverIndex)` writes
+  exactly that and nothing else. It is an *indexing* control: the bytes stay readable to anything
+  with POSIX access. `doctor` says so in as many words.
+* **`.noindex` directory suffix.** Finder/Spotlight skip a directory whose name ends in
+  `.noindex`. It costs a rename, so the configured path itself changes; `Config.validate` refuses a
+  `noindex-suffix` folder whose path does not end that way, and `init`/`spotlight apply` roll the
+  rename back if anything downstream fails.
+* **Screen Time › Content & Privacy › Intelligence & Siri.** These toggles gate *features*
+  (Writing Tools, Image Creation, Intelligence Extensions), not filesystem access. There is no
+  supported CLI that reports whether every consumer of Apple Intelligence honoured them: the
+  settings live in the ScreenTime/`com.apple.applicationaccess` payload, readable only through
+  MDM/configuration-profile tooling, and no public API exposes "did Writing Tools actually decline
+  to read this file". `defaults read` on a user's ScreenTime domain is not authoritative — it is
+  per-device, per-account, and silently absent when Screen Time is off. So `doctor` reports them
+  as `info` and defense in depth, never as a `pass` that implies enforcement, and never claims
+  they bound access.
+* **The honest primary boundary is the vault.** A `closed-until-human` folder is an unmounted
+  encrypted sparse bundle for almost all of its life. There is no plaintext volume for Spotlight
+  or Apple Intelligence to index, and `doctor` reports that as the pass. Everything above is what
+  is left for the minutes a vault is open, and for `open-until-ai` folders.
+
+### §19 Browser upload boundary (hash matching, not paths)
+
+* **A web page never sees a file path.** `File.name` is a basename and the picker/drop paths are
+  not exposed to page or extension JavaScript at all. Any "block uploads from this folder" scheme
+  in the browser must therefore be content-based: the manifest at
+  `~/.ai-barrier/browser-manifest.json` is SHA-256 digests only, with folder keys that are
+  themselves one-way digests of the realpath. This is why a renamed and moved copy is still
+  blocked — that is the acceptance test, not a nicety.
+* **Two processes, two environments.** The watcher writes the manifest; Chrome launches
+  `ai-barrier browser native-host` with no shell environment at all, as the login user. It
+  therefore only ever reads `~/.ai-barrier/browser-manifest.json`. A `--system` root daemon whose
+  `AI_BARRIER_HOME` is `/var/db/ai-barrier` must write the *captain's* path (hence `--user` in the
+  daemon plist and `Paths.browserManifestPath(home:)`), and a non-default state dir has to be baked
+  into the host wrapper the way shims and launchers bake it in. `Doctor.browserChecks` names the
+  divergence, because every other status output looks healthy while the extension blocks nothing.
+* **"Unreadable" is not "empty".** `FileManager.enumerator` skips directories it cannot open and
+  reports nothing, so a folder locked mode 000 by the watcher during an incident would otherwise
+  refresh to zero hashes — silently unprotecting exactly the files under attack. `hashes(in:)`
+  checks readability up front, installs an error handler, and `refresh` keeps that folder's last
+  known hashes and raises the failure instead of recording a clean empty result.
+* **Fail closed only where the barrier once worked.** The extension keeps a durable
+  `everConfigured` marker in `chrome.storage.local`, set the first time a native-host answer or an
+  offline import is seen. A profile that has never seen AI Barrier stays permissive (someone who
+  never installed it must not be blocked by it); a profile that has, and whose host later becomes
+  unreachable — a Chrome update losing the native-messaging registration is the realistic case —
+  refuses uploads on the configured AI domains. The marker is required precisely because an empty
+  manifest is also what failure looks like.
+* **Egress is not blocked.** `NetworkNoticeMonitor` joins `lsof` sockets to catalogued tool pids
+  and reports connections to known AI endpoints. It resolves those hostnames off the watcher's tick
+  thread and re-resolves on a TTL (they sit behind rotating anycast addresses, so a lifetime cache
+  goes blind). A real block needs a Network Extension; that is M8.

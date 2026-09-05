@@ -405,6 +405,37 @@ public enum Doctor {
         return out
     }
 
+    /// The browser boundary spans two processes with different environments: the watcher writes
+    /// the hash manifest, and Chrome launches the native messaging host as the login user with no
+    /// `AI_BARRIER_HOME`. The host therefore only ever reads `~/.ai-barrier/browser-manifest.json`,
+    /// so a daemon writing anywhere else means the extension blocks nothing while everything else
+    /// reports healthy. That divergence is exactly what this check names.
+    public static func browserChecks(layout: SystemLayout, account: Account,
+                                     exists: (String) -> Bool = Paths.exists,
+                                     isReadable: (String) -> Bool = { access($0, R_OK) == 0 }) -> [Check] {
+        var out: [Check] = []
+        let name = "browser manifest"
+        let hostReads = Paths.browserManifestPath(home: account.home)
+        let daemonState = layout.stateDir + "/browser-manifest.json"
+        let host = BrowserNativeHost.manifestPath(home: account.home)
+        if !exists(host) {
+            out.append(Check(.info, "browser native host",
+                             "not registered with Chrome; `ai-barrier browser install --extension <BrowserExtension>` as \(account.name)"))
+        } else {
+            out.append(Check(.pass, "browser native host", "\(host) (reads \(hostReads))"))
+        }
+        if layout.isInstalled && exists(daemonState) && !exists(hostReads) {
+            out.append(Check(.fail, name, "the root daemon wrote \(daemonState), but Chrome's native messaging host reads \(hostReads), which does not exist — the browser upload boundary is blocking nothing. Re-run `sudo ai-barrier install --system` so the daemon knows the login user."))
+        } else if exists(hostReads) && !isReadable(hostReads) {
+            out.append(Check(.fail, name, "\(hostReads) is not readable by \(account.name), so Chrome's native messaging host answers with no blocked hashes"))
+        } else if exists(hostReads) {
+            out.append(Check(.pass, name, hostReads))
+        } else {
+            out.append(Check(.info, name, "no protected hashes recorded yet; run `ai-barrier browser refresh`"))
+        }
+        return out
+    }
+
     public static func run(config: Config?, layout: SystemLayout, account: Account) -> [Check] {
         var out = systemChecks(layout: layout, account: account, config: config)
         if let c = config {
@@ -416,6 +447,7 @@ public enum Doctor {
                                   systemDaemonInstalled: layout.isInstalled,
                                   identity: { Installers.launcherIdentity(ofExecutable: $0, stateDir: Paths.stateDir(home: account.home)) },
                                   barrierReachable: { LauncherInvocation(barrier: $0, toolId: "").resolvedBarrier(home: account.home) != nil })
+            out += browserChecks(layout: layout, account: account)
         } else {
             out.append(Check(.warn, "config", "no user config; `ai-barrier init --folder <path>`"))
         }

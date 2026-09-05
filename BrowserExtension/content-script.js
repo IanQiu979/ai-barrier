@@ -62,7 +62,12 @@
     if (input) input.value = '';
     try {
       const state = await chrome.runtime.sendMessage({ type: 'getProtectionState' });
-      if (!state?.ok) {
+      const disposition = AIBarrierCore.uploadDisposition(state);
+      if (disposition === 'block') {
+        banner(`AI Barrier blocked this upload: protection was configured on this machine but is now unreachable (${state?.error || 'native host unavailable'}). Re-run \`ai-barrier browser install\` to restore it.`);
+        return;
+      }
+      if (disposition === 'warn') {
         banner(`AI Barrier could not check this upload (${state?.error || 'native host unavailable'}). The file was not classified.`, true);
         if (input) replayChange(input, files); else replayDrop(event.target, files);
         return;
@@ -75,6 +80,14 @@
       }
       if (input) replayChange(input, files); else replayDrop(event.target, files);
     } catch (error) {
+      // A Chrome update can invalidate the extension context mid-page, which rejects here rather
+      // than returning an unreachable-host state; consult the durable marker directly so that
+      // failure is still a regression to fail closed on.
+      const stored = await chrome.storage.local.get(['everConfigured']).catch(() => ({}));
+      if (stored?.everConfigured) {
+        banner(`AI Barrier blocked this upload: protection was configured on this machine but is now unreachable (${error}).`);
+        return;
+      }
       banner(`AI Barrier could not hash this upload (${error}). The file was not classified.`, true);
       if (input) replayChange(input, files); else replayDrop(event.target, files);
     }

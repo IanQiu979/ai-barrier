@@ -79,7 +79,20 @@ public final class NetworkNoticeMonitor {
     public let config: NetworkNoticeConfig
     public var connections: () throws -> [LsofConnection]
     public var resolve: (String) throws -> Set<String>
+    /// How long a resolved endpoint address set is trusted. These hosts sit behind rotating anycast
+    /// addresses, so a cache with no expiry goes quietly blind to real connections after a while.
+    public var resolveTTL: TimeInterval = 300
+
+    private let addresses = NSLock()
     private var resolved: [String: Set<String>] = [:]
+    private var resolvedAt: Date?
+    private var resolving = false
+    private var resolveFailureReported = false
+    /// `getaddrinfo` blocks, and there are ~11 endpoints; doing that on the watcher's tick thread
+    /// stalls offender detection behind a slow or unreachable resolver.
+    private let resolver = DispatchQueue(label: "dev.ai-barrier.network-notice.resolve")
+    private let resolverGroup = DispatchGroup()
+
     private var seen = Set<String>()
     private var lastPoll: Date?
     private var failureReported = false
@@ -92,6 +105,48 @@ public final class NetworkNoticeMonitor {
         self.resolve = resolve
     }
 
+    /// Join the background resolution kicked off by `poll`. Tests use it so the asynchronous path
+    /// is the one being exercised rather than a synchronous stand-in.
+    public func waitForPendingResolution() { resolverGroup.wait() }
+
+    /// The address table as it stands right now, refreshing it in the background when it is missing
+    /// or older than `resolveTTL`. Never blocks: a poll before the first answer simply reports
+    /// nothing, and the next poll sees the table.
+    private func addressTable(at instant: Date, sink: EventSink) -> [String: Set<String>] {
+        addresses.lock()
+        let table = resolved
+        let stale = resolvedAt.map { instant.timeIntervalSince($0) >= resolveTTL } ?? true
+        let start = stale && !resolving
+        if start { resolving = true }
+        addresses.unlock()
+        guard start else { return table }
+        let endpoints = config.endpoints
+        resolver.async(group: resolverGroup) { [weak self] in
+            guard let self else { return }
+            var next: [String: Set<String>] = [:]
+            var failure: Error?
+            for endpoint in endpoints {
+                do { next[endpoint] = try self.resolve(endpoint) }
+                catch { failure = error }
+            }
+            self.addresses.lock()
+            // A failed lookup keeps its previous answer rather than dropping the endpoint: going
+            // blind to an endpoint is the failure mode this monitor exists to avoid.
+            for (endpoint, previous) in self.resolved where next[endpoint] == nil { next[endpoint] = previous }
+            self.resolved = next
+            if !next.isEmpty { self.resolvedAt = instant }
+            self.resolving = false
+            let report = failure.map { _ in !self.resolveFailureReported } ?? false
+            if report { self.resolveFailureReported = true }
+            if failure == nil { self.resolveFailureReported = false }
+            self.addresses.unlock()
+            if report, let failure {
+                sink.emit(Event(kind: "network-notice-error", detail: "could not resolve every AI endpoint: \(failure); connections to it are not reported (nothing was blocked either way)"))
+            }
+        }
+        return table
+    }
+
     public func poll(hits: [ToolMatcher.Hit], sink: EventSink, at instant: Date = Date()) {
         guard config.enabled else { return }
         if let lastPoll, instant.timeIntervalSince(lastPoll) < TimeInterval(config.pollIntervalSec) { return }
@@ -102,13 +157,11 @@ public final class NetworkNoticeMonitor {
                                       uniquingKeysWith: { first, _ in first })
             let relevant = sockets.filter { hitByPid[$0.pid] != nil }
             guard !relevant.isEmpty else { seen.removeAll(); failureReported = false; return }
-            for endpoint in config.endpoints where resolved[endpoint] == nil {
-                resolved[endpoint] = try resolve(endpoint)
-            }
+            let table = addressTable(at: instant, sink: sink)
             var current = Set<String>()
             for socket in relevant {
                 guard let hit = hitByPid[socket.pid],
-                      let endpoint = config.endpoints.first(where: { resolved[$0]?.contains(socket.remoteAddress) == true }) else { continue }
+                      let endpoint = config.endpoints.first(where: { table[$0]?.contains(socket.remoteAddress) == true }) else { continue }
                 let key = "\(hit.tool.id)|\(socket.pid)|\(endpoint)|\(socket.remoteAddress)"
                 current.insert(key)
                 if seen.insert(key).inserted {
