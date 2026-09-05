@@ -905,28 +905,49 @@ unregistered and removed, the previous wrapper is restored and re-registered, an
 record is never removed. A post-update remedy therefore fails loudly without silently exposing the
 original app.
 
-### 18.5 Recognising the barrier's own wrapper cannot be a path comparison
+### 18.5 Recognising the barrier's own wrapper: what it takes, and three things that fail
 
 A takeover wrapper is installed as `~/Applications/<Tool>.app`, so its helper's executable path
 contains the tool's own `pathPatterns` (`/Cursor.app/`). Matching it would report the barrier's
 wrapper as the tool running outside the barrier and apply the block action to the launch it is
-routing *into* the barrier. Excluding it by "the bundle sits in `~/Applications`" fails in exactly
-the mode that matters most: `watch --system` runs as root, `Paths.home` is then `/var/root`, and
-the daemon scans every user's processes, so the captain's wrappers stop being recognised.
+routing *into* the barrier. Three candidate identities were tried and rejected in turn:
 
-The identity is therefore intrinsic to the bundle *and* stable across releases: the marker keys and
-`dev.ai-barrier.launcher.<tool>` bundle identifier `installLauncher` writes, plus the launcher
-helper's own compiled-in marker in the running executable (`AI_BARRIER_LAUNCHER_IDENTITY=1
-ai-barrier-launcher` prints it). Copying the plist keys is not enough — an impersonator would have
-to run our helper, which does nothing but re-enter the barrier.
+1. **"The bundle sits in `~/Applications`."** Fails in the mode that matters most: `watch --system`
+   runs as root, `Paths.home` is then `/var/root`, and the daemon scans every user's processes, so
+   the captain's wrappers stop being recognised exactly where the damage is done as root.
+2. **"The executable is byte-identical to the helper recorded in the wrapper's plist."** The
+   wrapper's copy is made once at install time and nothing re-stages it, so upgrading `ai-barrier`
+   — overwriting `~/.local/bin/ai-barrier-launcher`, or moving it in the Homebrew Cellar — stops
+   every wrapper on the machine from being recognised, and the next Spotlight launch is answered by
+   locking the folder.
+3. **"The executable contains the helper's marker string."** Not an identity at all: a string in a
+   file says nothing about what the file is. Any tool wanting out of the barrier could paste the
+   constant into its own binary, wear the plist keys, and stop being monitored.
 
-Comparing the wrapper's executable against the *currently installed* helper was tried and is wrong:
-the wrapper's copy is made once at install time and nothing re-stages it, so upgrading `ai-barrier`
-— overwriting `~/.local/bin/ai-barrier-launcher`, or moving it entirely in the Homebrew Cellar —
-would silently stop every wrapper on the machine from being recognised, and the next Spotlight
-launch would be answered by locking the folder. `ai-barrier doctor` warns when a wrapper's
-executable is not the helper, so the unrecognisable case is reported instead of being discovered as
-an offender.
+What ships is a claim plus a proof. The claim — marker keys, `AIBarrierToolID`, and a matching
+`dev.ai-barrier.launcher.<tool>` bundle identifier — is only what a bundle *says*, and anyone can
+copy it. The proof is either of two things that a copy cannot fake:
+
+* the executable is byte-for-byte the `ai-barrier-launcher` beside the `ai-barrier` **running the
+  check** (not the one recorded at install time): being identical to our helper is being it; or
+* our own takeover record in the state dir names that wrapper. We wrote it down when we installed
+  it, which is what carries a good wrapper across an `ai-barrier` upgrade. The root daemon is handed
+  the captain's state dir, since its own is root's.
+
+A bundle that claims and cannot prove is *not* excluded: it stays monitored, so impersonation buys
+nothing, and `ai-barrier doctor` reports it ("launcher wrapper identity") so a wrapper stale after
+an upgrade is named rather than discovered as an offender. An ordinary app the user installed at the
+same path — `~/Applications/Zed.app`, which Zed's own installer offers — makes no claim at all and
+is ignored entirely.
+
+`ai-barrier-launcher --identity` prints the build marker. That is a diagnostic for a human holding a
+binary; nothing in the matcher or doctor decides anything from it, and it is an explicit lone
+argument rather than an environment variable precisely so a LaunchServices launch can never trip it.
+
+The real upgrade path for this is code-signing identity: once a later milestone ships Developer ID
+signing (today's binaries are unsigned or ad-hoc signed, so there is no stable signing identity to
+check), the wrapper can be identified by signing identity / cdhash, and the Endpoint Security client
+noted in §18.6 can attribute processes the same way instead of by path.
 
 ### 18.6 VS Code Copilot was added, then REMOVED from the catalog — an acknowledged deviation
 

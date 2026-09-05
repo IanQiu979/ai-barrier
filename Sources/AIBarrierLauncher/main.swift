@@ -101,9 +101,10 @@ private final class LauncherDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-// The marker the barrier looks for in this binary to tell its own wrapper apart from the tool the
-// wrapper stands in for. Printing it on demand is what keeps it in every build.
-if ProcessInfo.processInfo.environment[Installers.launcherIdentityEnvVar] != nil {
+// A diagnostic for a human holding a binary and asking what it is. It must never be reachable from
+// a LaunchServices launch, which passes documents rather than flags and inherits whatever the
+// per-user launchd environment happens to hold, so it keys off this exact lone argument only.
+if Array(CommandLine.arguments.dropFirst()) == [Installers.launcherIdentityFlag] {
     print(Installers.launcherHelperMarker)
     exit(0)
 }

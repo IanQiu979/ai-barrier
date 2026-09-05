@@ -193,19 +193,23 @@ public enum Doctor {
 
     public static func launcherChecks(config: Config, dir: String = Installers.launchersDir(),
                                       systemDaemonInstalled: Bool = false,
-                                      isHelper: (String) -> Bool = Installers.executableCarriesHelperMarker) -> [Check] {
+                                      identity: (String) -> Installers.LauncherIdentity
+                                          = { Installers.launcherIdentity(ofExecutable: $0) }) -> [Check] {
         var out: [Check] = []
-        // A wrapper the matcher cannot recognise is the dangerous case: the watcher would read the
-        // barrier's own launch as the tool escaping it and lock the folder. Say so before that.
-        let unrecognised = config.tools.filter { tool in
+        // Only a bundle wearing our plist keys that cannot be proven ours: either a wrapper whose
+        // executable is no longer the helper, or something impersonating one. The matcher does not
+        // trust it, so its launches are treated as the tool running loose — say why before the
+        // watcher does. An ordinary app installed at the same path (`~/Applications/Zed.app`) is
+        // `.foreign` and none of the barrier's business.
+        let unverified = config.tools.filter { tool in
             [Installers.takeoverLauncherPath(for: tool, dir: dir), Installers.launcherPath(for: tool, dir: dir)]
-                .contains { Paths.exists($0) && !isHelper($0 + "/Contents/MacOS/launch") }
+                .contains { Paths.exists($0) && identity($0 + "/Contents/MacOS/launch") == .unverified }
         }.map { $0.id }
-        if !unrecognised.isEmpty {
-            out.append(Check(.warn, "launcher wrapper executable",
-                             "\(unrecognised.joined(separator: ", ")): the wrapper's executable is not the ai-barrier launcher helper, "
-                                + "so the watcher would treat its launches as the tool running outside the barrier — "
-                                + "reinstall with `ai-barrier launcher install`"))
+        if !unverified.isEmpty {
+            out.append(Check(.warn, "launcher wrapper identity",
+                             "\(unverified.joined(separator: ", ")): a bundle at the wrapper path claims to be an AI Barrier launcher "
+                                + "but cannot be proven one, so the watcher treats its launches as the tool running outside the barrier — "
+                                + "reinstall with `ai-barrier launcher install [--takeover]`, or remove the bundle if you did not install it"))
         }
         let missing = config.tools.filter {
             $0.mode != .off && $0.appPath != nil && $0.isInstalled
@@ -359,7 +363,8 @@ public enum Doctor {
             out += agentUserChecks(config: c, account: account, grants: Grants.load(path: Grants.path(stateDir: Paths.stateDir(home: account.home))))
             out += shimChecks(config: c)
             out += launcherChecks(config: c, dir: Installers.launchersDir(home: account.home),
-                                  systemDaemonInstalled: layout.isInstalled)
+                                  systemDaemonInstalled: layout.isInstalled,
+                                  identity: { Installers.launcherIdentity(ofExecutable: $0, stateDir: Paths.stateDir(home: account.home)) })
         } else {
             out.append(Check(.warn, "config", "no user config; `ai-barrier init --folder <path>`"))
         }

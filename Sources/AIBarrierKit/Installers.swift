@@ -398,41 +398,68 @@ public enum Installers {
         return bundle.hasSuffix(".app") ? bundle : nil
     }
 
-    /// True when `path` is the executable of a wrapper bundle *this* installer created.
+    /// What a bundle claiming to be one of ours actually is.
+    public enum LauncherIdentity: Equatable {
+        /// Not a wrapper bundle at all — an ordinary app (`~/Applications` is a normal place to
+        /// install Zed or Windsurf, and those bundles sit at exactly the takeover wrapper's path).
+        case foreign
+        /// A wrapper this barrier created, proven so.
+        case verified
+        /// Carries our plist keys but cannot be proven ours. Never trusted, always reported.
+        case unverified
+    }
+
+    /// Whether the executable at `path` belongs to a wrapper bundle *this* barrier created.
     ///
-    /// Every part of this is intrinsic to the bundle and stable across releases, never relative to
-    /// whoever is asking and never pinned to one build: the plist marker keys and bundle identifier
-    /// `installLauncher` writes, plus the launcher helper's own compiled-in marker in the running
-    /// executable. Comparing the executable against the *currently installed* helper instead would
-    /// stop recognising every wrapper the moment `ai-barrier` is upgraded — the wrapper's copy is
-    /// made once at install time — and a Homebrew upgrade even moves the recorded helper out from
-    /// under it. Comparing against `Paths.home + "/Applications"` fails the same way for the root
-    /// daemon, whose home is `/var/root` while it scans the captain's processes. Either miss ends
-    /// the same way: the watcher treats the barrier's own wrapper as the tool escaping it and fires
-    /// the block action on the launch the wrapper is routing into the barrier.
-    public static func isBarrierLauncherExecutable(_ path: String,
-                                                   executableIsHelper: (String) -> Bool = executableCarriesHelperMarker) -> Bool {
-        guard let bundle = enclosingAppBundle(ofExecutable: path), let info = appInfo(bundle) else { return false }
+    /// Claiming to be ours is only the plist half: the marker keys, the `AIBarrierToolID` and the
+    /// matching `dev.ai-barrier.launcher.<tool>` bundle identifier, all of which anyone can copy.
+    /// Proof is one of two things that a copy cannot fake:
+    ///
+    /// - the executable is byte-for-byte the `ai-barrier-launcher` beside the `ai-barrier` binary
+    ///   running this check — being identical to our helper *is* being our helper; or
+    /// - our own takeover record in the state dir names this wrapper. We wrote the wrapper down
+    ///   when we installed it, and an upgrade replaces the installed helper without re-staging the
+    ///   wrapper's copy, so the record is what keeps a perfectly good wrapper recognisable after
+    ///   `ai-barrier` is upgraded (Homebrew even moves the old helper out from under it).
+    ///
+    /// Neither half may be a path relative to `Paths.home`: the root daemon's home is `/var/root`
+    /// while it scans the captain's processes, so `stateDir` is passed in for that case.
+    public static func launcherIdentity(ofExecutable path: String,
+                                        helper: String? = nil,
+                                        stateDir: String = Paths.stateDir) -> LauncherIdentity {
+        guard let bundle = enclosingAppBundle(ofExecutable: path), let info = appInfo(bundle) else { return .foreign }
         guard info[launcherMarkerKey] as? Bool == true || info[takeoverMarkerKey] as? Bool == true,
               let toolId = info[launcherToolIDKey] as? String,
               info["CFBundleIdentifier"] as? String == launcherBundleIdentifier(toolId: toolId),
-              info[launcherBarrierPathKey] is String else { return false }
-        return executableIsHelper(path)
+              info[launcherBarrierPathKey] is String else { return .foreign }
+        if filesHaveIdenticalContents(path, helper ?? launcherHelperPath(barrier: selfPath())) { return .verified }
+        if let record = takeoverRecord(toolId: toolId, stateDir: stateDir),
+           Paths.realpath(record.wrapperPath) == Paths.realpath(bundle) { return .verified }
+        return .unverified
     }
 
-    /// The marker every build of `ai-barrier-launcher` carries (it prints it on demand, so it is
-    /// always in the binary). Copying the plist keys is not enough to be mistaken for the barrier's
-    /// wrapper; the process has to be running the helper, which does nothing but re-enter the
-    /// barrier.
+    /// A marker every build of `ai-barrier-launcher` carries, printed by `ai-barrier-launcher
+    /// --identity`. Diagnostics only: a string in a file proves nothing about what that file is, so
+    /// nothing in the matcher or doctor decides anything from it.
     public static let launcherHelperMarker = "ai-barrier-launcher-helper:dev.ai-barrier.launcher:1"
 
-    /// Set on the helper to make it print `launcherHelperMarker` and exit.
-    public static let launcherIdentityEnvVar = "AI_BARRIER_LAUNCHER_IDENTITY"
+    public static let launcherIdentityFlag = "--identity"
 
-    public static func executableCarriesHelperMarker(_ path: String) -> Bool {
-        guard let needle = launcherHelperMarker.data(using: .utf8),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else { return false }
-        return data.range(of: needle) != nil
+    public static func filesHaveIdenticalContents(_ a: String, _ b: String) -> Bool {
+        let fm = FileManager.default
+        guard let sizeA = (try? fm.attributesOfItem(atPath: a))?[.size] as? NSNumber,
+              let sizeB = (try? fm.attributesOfItem(atPath: b))?[.size] as? NSNumber,
+              sizeA == sizeB,
+              let dataA = try? Data(contentsOf: URL(fileURLWithPath: a), options: .mappedIfSafe),
+              let dataB = try? Data(contentsOf: URL(fileURLWithPath: b), options: .mappedIfSafe) else { return false }
+        return dataA == dataB
+    }
+
+    /// An unverifiable bundle is *not* excluded from matching. Only a proven wrapper is, so a copy
+    /// of the tool wearing our plist keys stays monitored; `Doctor` reports the unverified case.
+    public static func isBarrierLauncherExecutable(_ path: String, helper: String? = nil,
+                                                   stateDir: String = Paths.stateDir) -> Bool {
+        launcherIdentity(ofExecutable: path, helper: helper, stateDir: stateDir) == .verified
     }
 
     public static func isBarrierLauncherProcess(_ p: ProcessRecord) -> Bool {

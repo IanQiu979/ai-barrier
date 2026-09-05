@@ -357,6 +357,8 @@ func cmdWatch(_ o: Options) {
         // Not a resolvable-home problem: see docs/FINDINGS.md §18.4. Nothing this daemon could do
         // to the captain's registrations would take effect, so it says so instead of pretending.
         sink.emit(Event(kind: "takeover-repair-unavailable", detail: Installers.systemModeReconcileLimitation))
+        let captainState = Paths.stateDir(home: captainAccount(o).home)
+        w.isBarrierLauncher = { Installers.isBarrierLauncherExecutable($0.path, stateDir: captainState) }
     } else {
         let launcherDir = Installers.launchersDir(home: Paths.home)
         w.takeoverReconciler = { Installers.reconcileTakeovers(config: cfg, dir: launcherDir) }

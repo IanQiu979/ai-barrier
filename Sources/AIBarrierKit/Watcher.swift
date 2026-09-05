@@ -39,6 +39,11 @@ public final class Watcher {
     /// M4: production injects version-based LaunchServices takeover reconciliation. It is a no-op
     /// by default so unit users of Watcher never touch the live registration database.
     public var takeoverReconciler: () throws -> Installers.TakeoverReconciliation = { .init() }
+    /// Recognises the barrier's own wrapper bundles. The root daemon scans the captain's processes
+    /// while its own home and state dir are root's, so `watch --system` replaces this with one that
+    /// reads the captain's takeover records; otherwise a wrapper the captain installed before an
+    /// upgrade reads as the tool escaping the barrier and the daemon locks the folder it is opening.
+    public var isBarrierLauncher: (ProcessRecord) -> Bool = Installers.isBarrierLauncherProcess
     /// How often `takeoverReconciler` may run, in seconds; it is not part of enforcement.
     public var takeoverReconcileInterval: TimeInterval = 300
 
@@ -147,7 +152,7 @@ public final class Watcher {
         openPathsCache.removeAll(keepingCapacity: true)
         var r = TickResult()
         let procs = snapshot(allUsers ? nil : Int(getuid()))
-        r.hits = ToolMatcher.hits(in: procs, tools: config.tools, ignoring: ignoredPids)
+        r.hits = ToolMatcher.hits(in: procs, tools: config.tools, ignoring: ignoredPids, isBarrierLauncher: isBarrierLauncher)
         processAccessRecords(procs: procs, hits: r.hits, folders: config.folders.map(\.folder))
         let current = Set(r.hits.map { $0.process.pid })
         let previousToolIDs = Set(offendingTools.union(containedTools).union(alertingTools).compactMap(toolID(from:)))
