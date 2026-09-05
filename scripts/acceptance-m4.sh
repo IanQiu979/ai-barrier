@@ -258,7 +258,6 @@ pgrep -f "$APP/Contents/MacOS/Probe" >/dev/null 2>&1 && bad 'scratch helper proc
 ok 'no scratch registration, helper process, wrapper, or Cursor copy remains'
 
 say 'Real Cursor safety check'
-open -Rga Cursor
 "$LSR" -dump | grep -qE '^path: +/Applications/Cursor\.app' || bad 'real Cursor registration missing'
 test "$(claims_of /Applications/Cursor.app)" = "$CURSOR_CLAIMS_BEFORE" \
     || bad 'the real Cursor claimed UTIs or schemes changed during this run'

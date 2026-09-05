@@ -59,7 +59,7 @@ final class ConfigTests: XCTestCase {
         let data = try cfg.encoded()
         let back = try Config.decode(data)
         XCTAssertEqual(cfg, back)
-        XCTAssertEqual(back.tools.map { $0.id }, ["claude-code", "cursor", "chatgpt", "codex", "opencode", "qwen", "kimi", "pi", "gemini", "github-copilot", "windsurf", "zed", "vscode-copilot", "warp-agent"])
+        XCTAssertEqual(back.tools.map { $0.id }, ["claude-code", "cursor", "chatgpt", "codex", "opencode", "qwen", "kimi", "pi", "gemini", "github-copilot", "windsurf", "zed", "warp-agent"])
         XCTAssertTrue(back.tools.allSatisfy { $0.blockAction == nil }, "no per-tool override by default")
     }
 
@@ -265,7 +265,6 @@ final class MatcherTests: XCTestCase {
                            args: [node, "/Users/me/.npm-global/lib/node_modules/@github/copilot/index.js"]), "github-copilot"),
             (rec("/Applications/Windsurf.app/Contents/Frameworks/Windsurf Helper (Plugin).app/Contents/MacOS/Windsurf Helper (Plugin)"), "windsurf"),
             (rec("/Applications/Zed.app/Contents/MacOS/zed"), "zed"),
-            (rec("/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)"), "vscode-copilot"),
             (rec("/opt/homebrew/bin/oz"), "warp-agent"),
         ]
         for (process, expected) in cases {
@@ -277,8 +276,12 @@ final class MatcherTests: XCTestCase {
         let vim = ProcessRecord(pid: 20, ppid: 0, uid: 501, name: "vim", path: "/usr/bin/vim",
                                 args: ["vim", "/Users/me/.npm-global/lib/node_modules/@github/copilot/index.js"])
         XCTAssertNil(ToolMatcher.match(vim, tools: tools))
-        XCTAssertNil(ToolMatcher.match(rec("/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Renderer).app/Contents/MacOS/Code Helper (Renderer)"), tools: tools),
-                     "only VS Code's plugin/extension host contains the in-process Copilot agent")
+        // Copilot shares VS Code's one extension host with every other extension, so neither the
+        // host nor a renderer may be matched: doing so would call any VS Code user an agent.
+        for helper in ["Code Helper (Plugin)", "Code Helper (Renderer)"] {
+            XCTAssertNil(ToolMatcher.match(rec("/Applications/Visual Studio Code.app/Contents/Frameworks/\(helper).app/Contents/MacOS/\(helper)"), tools: tools),
+                         helper)
+        }
     }
 
     func testIgnoresUnrelatedAndOffTools() {
@@ -440,6 +443,22 @@ final class LauncherRelayTests: XCTestCase {
         XCTAssertNil(deadline.terminateAfter)
     }
 
+    /// While the wrapper waits out the grace window, LaunchServices answers a second launch by name
+    /// with `kAEReopenApplication` instead of starting a new wrapper. Dropping it would make the
+    /// second Spotlight launch do nothing at all.
+    func testAReopenDuringTheGraceWindowStillReachesTheBarrier() {
+        let relay = LauncherRelay(lateURLGrace: 5)
+        XCTAssertEqual(relay.handle(.idleDeadline).terminateAfter, 5)
+
+        let reopen = relay.handle(.reopen)
+        XCTAssertEqual(reopen.passthrough, [], "a repeat launch by name must reach `ai-barrier launch` again")
+        XCTAssertNotNil(reopen.terminateAfter, "the wrapper must still be scheduled to exit")
+
+        let second = relay.handle(.reopen)
+        XCTAssertEqual(second.passthrough, [], "every reopen is a fresh user action, not a duplicate event")
+        XCTAssertNil(second.note)
+    }
+
     func testARepeatedEventIsReportedRatherThanSilentlySwallowed() {
         let relay = LauncherRelay()
 
@@ -483,6 +502,18 @@ final class InstallerTests: XCTestCase {
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             .write(to: URL(fileURLWithPath: path + "/Contents/Info.plist"))
         try "icns".write(toFile: path + "/Contents/Resources/Fake.icns", atomically: true, encoding: .utf8)
+    }
+
+    /// An `ai-barrier` with its `ai-barrier-launcher` sibling, the layout every wrapper records and
+    /// the barrier verifies a wrapper's executable against.
+    private func installedBarrier(in bin: String) throws -> String {
+        try FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
+        let barrier = bin + "/ai-barrier"
+        let helper = bin + "/ai-barrier-launcher"
+        try "barrier".write(toFile: barrier, atomically: true, encoding: .utf8)
+        try "compiled-launcher-helper".write(toFile: helper, atomically: true, encoding: .utf8)
+        chmod(helper, 0o755)
+        return barrier
     }
 
     private func plist(_ path: String) throws -> [String: Any] {
@@ -830,59 +861,67 @@ final class InstallerTests: XCTestCase {
     /// A takeover wrapper is installed under the tool's own name, so its helper's executable path
     /// carries the tool's `pathPatterns`. Matching it would report the barrier's own wrapper as the
     /// tool running loose and fire the block action on the launch it is routing into the barrier.
+    /// A takeover wrapper is installed under the tool's own name, so its helper's executable path
+    /// carries the tool's `pathPatterns`. Matching it would report the barrier's own wrapper as the
+    /// tool running loose and fire the block action on the launch it is routing into the barrier.
+    /// The wrapper here lives under *another* user's home, which is what the root daemon scans:
+    /// recognising it must not depend on the home of whichever process is asking.
     func testTheBarriersOwnWrapperIsNeverMatchedAsTheToolItWraps() throws {
         let dir = NSTemporaryDirectory() + "aib-wrapper-match-\(getpid())"
         defer { try? FileManager.default.removeItem(atPath: dir) }
+        let captainApplications = Installers.launchersDir(home: dir + "/Users/captain")
+        try FileManager.default.createDirectory(atPath: captainApplications, withIntermediateDirectories: true)
+        let barrier = try installedBarrier(in: dir + "/opt")
         let original = dir + "/Original/Cursor.app"
         try makeFakeApp(original)
         let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: original,
                             pathPatterns: ["/Cursor.app/"])
-        let wrapper = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo",
-                                                     dir: dir, stateDir: dir + "/state",
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: barrier, dir: captainApplications,
+                                                     stateDir: dir + "/state",
                                                      runner: { _ in .init(status: 0, output: "") })
-        let dock = try Installers.installLauncher(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir)
-        let isOurs: (ProcessRecord) -> Bool = { Installers.isBarrierLauncherExecutable($0.path, dir: dir) }
+        let dock = try Installers.installLauncher(tool: tool, barrier: barrier, dir: captainApplications)
         func proc(_ path: String) -> ProcessRecord {
             ProcessRecord(pid: 1, ppid: 0, uid: 501, name: (path as NSString).lastPathComponent, path: path)
         }
 
         let wrapperHelper = proc(wrapper + "/Contents/MacOS/launch")
-        XCTAssertEqual(ToolMatcher.match(wrapperHelper, tools: [tool])?.id, "cursor",
-                       "without the marker the wrapper's path alone matches the tool's pathPatterns")
-        XCTAssertNil(ToolMatcher.match(wrapperHelper, tools: [tool], isBarrierLauncher: isOurs))
-        XCTAssertTrue(ToolMatcher.hits(in: [wrapperHelper], tools: [tool], isBarrierLauncher: isOurs).isEmpty)
-        XCTAssertTrue(Installers.isBarrierLauncherExecutable(dock + "/Contents/MacOS/launch", dir: dir),
-                      "the Dock launcher carries the same marker, so a renamed tool cannot resurrect the match")
+        XCTAssertEqual(ToolMatcher.match(wrapperHelper, tools: [tool], isBarrierLauncher: { _ in false })?.id, "cursor",
+                       "without the exclusion the wrapper's path alone matches the tool's pathPatterns")
+        XCTAssertTrue(Installers.isBarrierLauncherProcess(wrapperHelper),
+                      "a wrapper in another user's home is still ours; the daemon scans exactly those")
+        XCTAssertNil(ToolMatcher.match(wrapperHelper, tools: [tool]))
+        XCTAssertTrue(ToolMatcher.hits(in: [wrapperHelper], tools: [tool]).isEmpty)
+        XCTAssertTrue(Installers.isBarrierLauncherExecutable(dock + "/Contents/MacOS/launch"),
+                      "the Dock launcher carries the same identity, so a renamed tool cannot resurrect the match")
 
         let real = proc(original + "/Contents/MacOS/Cursor")
-        XCTAssertEqual(ToolMatcher.match(real, tools: [tool], isBarrierLauncher: isOurs)?.id, "cursor",
+        XCTAssertEqual(ToolMatcher.match(real, tools: [tool])?.id, "cursor",
                        "the app the wrapper starts is still the monitored tool")
     }
 
-    /// The marker alone would be a bypass: any app could copy the key into its own Info.plist. Only
-    /// a bundle sitting in the launcher directory the barrier installs into is treated as ours.
-    func testAMarkerCopiedIntoAnAppOutsideTheLauncherDirectoryIsStillMatched() throws {
+    /// The plist keys alone would be a bypass: any app could copy them into its own Info.plist, and
+    /// park itself in the launcher directory too. Being ours means *being* the launcher helper.
+    func testAnAppThatOnlyCopiesTheWrapperKeysIsStillMatched() throws {
         let dir = NSTemporaryDirectory() + "aib-wrapper-spoof-\(getpid())"
         defer { try? FileManager.default.removeItem(atPath: dir) }
-        let launchers = dir + "/Applications"
-        let imposter = dir + "/elsewhere/Cursor.app"
+        let barrier = try installedBarrier(in: dir + "/opt")
+        let imposter = Installers.launchersDir(home: dir + "/Users/captain") + "/Cursor.app"
         try FileManager.default.createDirectory(atPath: imposter + "/Contents/MacOS", withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(atPath: launchers, withIntermediateDirectories: true)
         let info: [String: Any] = [
             Installers.launcherMarkerKey: true,
             Installers.takeoverMarkerKey: true,
             Installers.launcherToolIDKey: "cursor",
+            Installers.launcherBarrierPathKey: barrier,
         ]
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: URL(fileURLWithPath: imposter + "/Contents/Info.plist"))
+        try "not the launcher helper".write(toFile: imposter + "/Contents/MacOS/Cursor", atomically: true, encoding: .utf8)
         let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: "/Applications/Cursor.app",
                             pathPatterns: ["/Cursor.app/"])
         let p = ProcessRecord(pid: 1, ppid: 0, uid: 501, name: "Cursor", path: imposter + "/Contents/MacOS/Cursor")
 
-        XCTAssertFalse(Installers.isBarrierLauncherExecutable(p.path, dir: launchers))
-        XCTAssertEqual(ToolMatcher.match(p, tools: [tool],
-                                         isBarrierLauncher: { Installers.isBarrierLauncherExecutable($0.path, dir: launchers) })?.id,
-                       "cursor")
+        XCTAssertFalse(Installers.isBarrierLauncherProcess(p))
+        XCTAssertEqual(ToolMatcher.match(p, tools: [tool])?.id, "cursor")
     }
 
     func testDoctorTreatsTakeoverAsAnInstalledLauncher() throws {
@@ -1054,8 +1093,8 @@ final class InstallerTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: domain + "/Zed.app", withIntermediateDirectories: true)
         XCTAssertFalse(cli.isInstalled(applicationDomains: [domain]),
                        "a shimmed CLI tool is present when its command is, not when a bundle name matches")
-        XCTAssertNil(Config.defaultTools().first { $0.id == "vscode-copilot" }?.appPath,
-                     "presence must not be bought by claiming the whole editor")
+        XCTAssertTrue(Config.defaultTools().allSatisfy { $0.appPath != nil || !$0.executables.isEmpty || !$0.shims.isEmpty },
+                      "no shipped tool may rest on a bundle pattern alone; that is how a shared extension host gets blocked")
     }
 
     /// `~/Applications` holds both real apps and the barrier's own same-name takeover wrappers.

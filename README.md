@@ -1,8 +1,8 @@
 # AI Barrier
 
 Keeps local AI agent tools (Claude Code / Claude desktop, Cursor, ChatGPT desktop, Codex CLI,
-Opencode, Qwen Code, Kimi Code, Pi, Gemini CLI, GitHub Copilot CLI, Windsurf, Zed, VS Code
-Copilot, and Warp's Oz agent) out of designated folders on macOS. The SwiftUI app is a
+Opencode, Qwen Code, Kimi Code, Pi, Gemini CLI, GitHub Copilot CLI, Windsurf, Zed, and Warp's Oz
+agent) out of designated folders on macOS. The SwiftUI app is a
 dark-vault control center for folder state, live access verdicts, tool policy and the audit log;
 the CLI exposes the same `AIBarrierKit` enforcement engine.
 
@@ -80,6 +80,12 @@ Publishing is a separate, deliberate act:
 3. Re-run the workflow manually (**Run workflow**) with the tag selected as the ref and
    `publish` set to `true`. Only that run calls `gh release create`, and it refuses to publish
    from anything other than a tag ref.
+
+Not covered: **VS Code Copilot**. Copilot has no process of its own — it runs inside
+`Code Helper (Plugin).app`, the one extension host VS Code shares with every installed extension —
+so path matching cannot attribute activity to Copilot without also treating an ESLint or Python
+workspace as an AI agent. It is left out rather than shipped over-broad
+([FINDINGS §18.6](docs/FINDINGS.md)); the GitHub Copilot **CLI** is catalogued as usual.
 
 ## Quick start
 

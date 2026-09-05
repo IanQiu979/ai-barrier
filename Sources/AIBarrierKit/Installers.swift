@@ -396,16 +396,32 @@ public enum Installers {
         return bundle.hasSuffix(".app") ? bundle : nil
     }
 
-    /// True when `path` is the executable of a wrapper bundle *this* installer created. Both halves
-    /// are required: the marker key (which only `installLauncher` writes) and residence in the
-    /// launcher directory, so an app cannot dodge the watcher by copying the key into its own plist.
-    public static func isBarrierLauncherExecutable(_ path: String, dir: String = launchersDir()) -> Bool {
-        guard let bundle = enclosingAppBundle(ofExecutable: path) else { return false }
-        let parent = (bundle as NSString).deletingLastPathComponent
-        guard Paths.realpath(parent) == Paths.realpath(dir) else { return false }
-        guard let info = appInfo(bundle) else { return false }
-        return (info[launcherMarkerKey] as? Bool == true || info[takeoverMarkerKey] as? Bool == true)
-            && info[launcherToolIDKey] is String
+    /// True when `path` is the executable of a wrapper bundle *this* installer created.
+    ///
+    /// Both halves are intrinsic to the bundle, never relative to whoever is asking: the marker key
+    /// (which only `installLauncher` writes) and proof that the executable really is a copy of the
+    /// `ai-barrier-launcher` helper sibling of the `ai-barrier` the bundle points at. A tool cannot
+    /// escape matching by copying the keys into its own plist — it would have to run our helper,
+    /// which does nothing but re-enter the barrier. The root daemon scans other users' homes, so a
+    /// launcher-directory comparison against `Paths.home` would silently stop excluding the
+    /// captain's wrappers there and fire the block action on the launch they are routing.
+    public static func isBarrierLauncherExecutable(_ path: String,
+                                                   sameFile: (String, String) -> Bool = filesHaveIdenticalContents) -> Bool {
+        guard let bundle = enclosingAppBundle(ofExecutable: path), let info = appInfo(bundle) else { return false }
+        guard info[launcherMarkerKey] as? Bool == true || info[takeoverMarkerKey] as? Bool == true,
+              info[launcherToolIDKey] is String,
+              let barrier = info[launcherBarrierPathKey] as? String else { return false }
+        return sameFile(path, launcherHelperPath(barrier: barrier))
+    }
+
+    public static func filesHaveIdenticalContents(_ a: String, _ b: String) -> Bool {
+        let fm = FileManager.default
+        guard let sizeA = (try? fm.attributesOfItem(atPath: a))?[.size] as? NSNumber,
+              let sizeB = (try? fm.attributesOfItem(atPath: b))?[.size] as? NSNumber,
+              sizeA == sizeB,
+              let dataA = try? Data(contentsOf: URL(fileURLWithPath: a), options: .mappedIfSafe),
+              let dataB = try? Data(contentsOf: URL(fileURLWithPath: b), options: .mappedIfSafe) else { return false }
+        return dataA == dataB
     }
 
     public static func isBarrierLauncherProcess(_ p: ProcessRecord) -> Bool {

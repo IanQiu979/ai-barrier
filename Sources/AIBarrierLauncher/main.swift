@@ -70,6 +70,11 @@ private final class LauncherDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        apply(relay.handle(.reopen))
+        return true
+    }
+
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
         apply(relay.handle(.openFiles(filenames)))
         sender.reply(toOpenOrPrint: .success)

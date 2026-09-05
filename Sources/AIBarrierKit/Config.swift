@@ -154,10 +154,11 @@ public struct ToolSpec: Codable, Equatable {
     /// shim dir is skipped so an installed shim never counts as the tool being installed.
     public var isInstalled: Bool { isInstalled(applicationDomains: ToolSpec.applicationDomains) }
 
-    /// A plugin host inside somebody else's editor (VS Code Copilot) has no `appPath` of its own —
-    /// giving it one would make `ToolMatcher` classify every renderer of that editor — and no
-    /// command on PATH. Its bundle-path pattern resolving inside an application domain is then the
-    /// only honest evidence that it is installed.
+    /// A configured plugin host inside somebody else's editor has no `appPath` of its own — giving
+    /// it one would make `ToolMatcher` classify every renderer of that editor — and no command on
+    /// PATH. Its bundle-path pattern resolving inside an application domain is then the only honest
+    /// evidence that it is installed. The shipped catalog has no such entry (see the VS Code
+    /// Copilot note in `defaultTools()`); this serves a hand-written one.
     ///
     /// Only such a tool may use that fallback. A tool that declares an `appPath`, an executable or
     /// a shim is present exactly when *that* is present: `~/Applications` also holds the barrier's
@@ -446,12 +447,10 @@ public struct Config: Codable, Equatable {
                      executables: ["zed"],
                      pathPatterns: ["/Zed.app/"],
                      shims: ["zed"]),
-            // VS Code's Copilot agent host is a Code Helper (Plugin) utility process. Match its
-            // bundle path, not the generic helper basename (Cursor and other Electron apps use it
-            // too), and do not classify the whole editor as an agent.
-            ToolSpec(id: "vscode-copilot", name: "VS Code Copilot", mode: .block,
-                     pathPatterns: ["/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/"],
-                     shims: []),
+            // VS Code Copilot is deliberately absent: Copilot and every other VS Code extension
+            // share one `Code Helper (Plugin).app` extension host, so matching that host would
+            // classify a workspace running only Python or ESLint as an agent and block-lock the
+            // folder. No per-extension signal was found; docs/FINDINGS.md §18.6 records the gap.
             // Warp's agent CLI is `oz` (`warp-cli` was its deprecated predecessor). Deliberately
             // do not match Warp.app: that would classify every ordinary terminal as an agent.
             ToolSpec(id: "warp-agent", name: "Warp Agent", mode: .block,

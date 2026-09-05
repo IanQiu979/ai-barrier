@@ -904,3 +904,32 @@ wrapper moved aside and the replacement registered. If any later step fails, the
 unregistered and removed, the previous wrapper is restored and re-registered, and its takeover
 record is never removed. A post-update remedy therefore fails loudly without silently exposing the
 original app.
+
+### 18.5 Recognising the barrier's own wrapper cannot be a path comparison
+
+A takeover wrapper is installed as `~/Applications/<Tool>.app`, so its helper's executable path
+contains the tool's own `pathPatterns` (`/Cursor.app/`). Matching it would report the barrier's
+wrapper as the tool running outside the barrier and apply the block action to the launch it is
+routing *into* the barrier. Excluding it by "the bundle sits in `~/Applications`" fails in exactly
+the mode that matters most: `watch --system` runs as root, `Paths.home` is then `/var/root`, and
+the daemon scans every user's processes, so the captain's wrappers stop being recognised.
+
+The identity is therefore intrinsic to the bundle: the marker key `installLauncher` writes, plus
+proof that the running executable is byte-identical to the `ai-barrier-launcher` helper beside the
+`ai-barrier` the bundle records. Copying the plist keys is not enough — an impersonator would have
+to run our helper, which does nothing but re-enter the barrier.
+
+### 18.6 VS Code Copilot is not in the catalog: there is no per-extension process
+
+Copilot inside VS Code has no process of its own. It runs in `Code Helper (Plugin).app`, the single
+extension host VS Code shares between *every* installed extension, so a path match on that helper
+would classify a workspace running only Python or ESLint as an AI agent — and with the catalog's
+default `block` mode, chmod-000 the protected folder for a user who has never installed Copilot.
+That is the same rule that keeps `Warp.app` out of the catalog (only its `oz` agent CLI is matched).
+
+No reliable per-extension signal was found: the host's bundle path is shared, and its argv names the
+extension host, not the extension. VS Code Copilot is therefore an explicit coverage gap rather than
+an over-broad entry. Re-adding it requires real evidence of a Copilot-specific helper bundle or argv
+from an actual installation. The GitHub Copilot **CLI** (`copilot`, `@github/copilot`) is unaffected
+and remains catalogued.
+

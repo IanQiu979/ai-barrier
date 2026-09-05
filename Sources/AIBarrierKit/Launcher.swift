@@ -51,6 +51,8 @@ public final class LauncherRelay {
         case openFiles([String])
         /// The GetURL Apple Event.
         case url(String)
+        /// `kAEReopenApplication`: a second launch by name while this wrapper is still alive.
+        case reopen
         /// The fallback deadline after an argument-free start elapsed.
         case idleDeadline
     }
@@ -90,6 +92,12 @@ public final class LauncherRelay {
             return forward(files)
         case .url(let url):
             return forward([url])
+        case .reopen:
+            // A repeat launch by name is a fresh user action, not a duplicate event: it must reach
+            // `ai-barrier launch`, which hands off to the barrier'd instance or refuses out loud.
+            // Without this the wrapper would silently swallow it for the whole grace window.
+            launchedBare = true
+            return Outcome(passthrough: [], terminateAfter: lateURLGrace)
         case .idleDeadline:
             guard !launchedBare, forwarded.isEmpty else { return Outcome() }
             launchedBare = true
