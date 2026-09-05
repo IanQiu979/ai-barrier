@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>AI Barrier settings</title>
+  <style>
+    body{font:15px/1.5 -apple-system,BlinkMacSystemFont,sans-serif;max-width:720px;margin:40px auto;padding:0 24px;color:#17212b;background:#f7f8fa}h1{font-size:28px}label{font-weight:650}textarea{box-sizing:border-box;width:100%;min-height:180px;margin:8px 0 14px;padding:12px;border:1px solid #bcc5cf;border-radius:8px;font:14px/1.5 ui-monospace,monospace}button{border:0;border-radius:8px;padding:9px 14px;background:#126c63;color:#fff;font-weight:650;cursor:pointer}.secondary{background:#4c5968}section{background:#fff;padding:20px;margin:18px 0;border-radius:12px;box-shadow:0 3px 16px #15202b12}.status{min-height:24px;color:#506070}
+  </style>
+</head>
+<body>
+  <h1>AI Barrier</h1>
+  <p>Uploads on these domains are compared by SHA-256 content hash. Paths are never sent to web pages or the extension.</p>
+  <section>
+    <label for="domains">AI domains (one per line)</label>
+    <textarea id="domains"></textarea>
+    <button id="save">Save domains</button>
+  </section>
+  <section>
+    <label for="manifest">Offline manifest import</label>
+    <p>Normally the native host reads <code>~/.ai-barrier/browser-manifest.json</code>. Import that path-free JSON file only when the native host is unavailable.</p>
+    <input id="manifest" type="file" accept="application/json,.json">
+    <button id="clear" class="secondary">Clear imported manifest</button>
+  </section>
+  <div id="status" class="status" role="status"></div>
+  <script src="options.js"></script>
+</body>
+</html>

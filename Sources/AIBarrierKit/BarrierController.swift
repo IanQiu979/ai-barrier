@@ -203,6 +203,7 @@ public final class BarrierController {
         let originalMode = Paths.mode(of: folder)
         do {
             try sealAgainstAgent(folder: folder, config: config)
+            _ = try SpotlightProtection.apply(to: folder, policy: .metadataNeverIndex)
             try config.save(path: configPath)
         } catch {
             if let originalMode { chmod(folder, originalMode) }

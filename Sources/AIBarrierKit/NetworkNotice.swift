@@ -1,0 +1,127 @@
+import Foundation
+import Darwin
+
+public struct LsofConnection: Equatable {
+    public var pid: pid_t
+    public var remoteAddress: String
+
+    public init(pid: pid_t, remoteAddress: String) {
+        self.pid = pid
+        self.remoteAddress = remoteAddress
+    }
+
+    /// Parse `lsof -nP -iTCP -sTCP:ESTABLISHED -Fpcn` records.
+    public static func parse(_ text: String) -> [LsofConnection] {
+        var pid: pid_t?
+        var result: [LsofConnection] = []
+        for line in text.split(whereSeparator: \ .isNewline).map(String.init) {
+            guard let field = line.first else { continue }
+            let value = String(line.dropFirst())
+            if field == "p" { pid = pid_t(value) }
+            guard field == "n", let pid, let arrow = value.range(of: "->") else { continue }
+            let remote = String(value[arrow.upperBound...])
+            let address: String
+            if remote.hasPrefix("["), let close = remote.firstIndex(of: "]") {
+                address = String(remote[remote.index(after: remote.startIndex)..<close])
+            } else if let colon = remote.lastIndex(of: ":") {
+                address = String(remote[..<colon])
+            } else {
+                address = remote
+            }
+            if !address.isEmpty { result.append(LsofConnection(pid: pid, remoteAddress: address)) }
+        }
+        return result
+    }
+
+    public static func snapshot() throws -> [LsofConnection] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        process.arguments = ["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-Fpcn"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        if process.terminationStatus != 0 && !data.isEmpty {
+            throw BarrierError.message("lsof exited \(process.terminationStatus)")
+        }
+        return parse(String(decoding: data, as: UTF8.self))
+    }
+}
+
+public enum NetworkEndpointResolver {
+    public static func resolve(_ hostname: String) throws -> Set<String> {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        var head: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(hostname, nil, &hints, &head)
+        guard status == 0 else {
+            throw BarrierError.message("cannot resolve \(hostname): \(String(cString: gai_strerror(status)))")
+        }
+        defer { if let head { freeaddrinfo(head) } }
+        var result = Set<String>()
+        var cursor = head
+        while let info = cursor?.pointee {
+            var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(info.ai_addr, info.ai_addrlen, &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 {
+                result.insert(String(cString: buffer))
+            }
+            cursor = info.ai_next
+        }
+        return result
+    }
+}
+
+/// Joins observed sockets to already-catalogued tool pids and emits notices. There is deliberately
+/// no enforcement callback in this type: a Network Extension is the M8 boundary.
+public final class NetworkNoticeMonitor {
+    public let config: NetworkNoticeConfig
+    public var connections: () throws -> [LsofConnection]
+    public var resolve: (String) throws -> Set<String>
+    private var resolved: [String: Set<String>] = [:]
+    private var seen = Set<String>()
+    private var lastPoll: Date?
+    private var failureReported = false
+
+    public init(config: NetworkNoticeConfig,
+                connections: @escaping () throws -> [LsofConnection] = LsofConnection.snapshot,
+                resolve: @escaping (String) throws -> Set<String> = NetworkEndpointResolver.resolve) {
+        self.config = config
+        self.connections = connections
+        self.resolve = resolve
+    }
+
+    public func poll(hits: [ToolMatcher.Hit], sink: EventSink, at instant: Date = Date()) {
+        guard config.enabled else { return }
+        if let lastPoll, instant.timeIntervalSince(lastPoll) < TimeInterval(config.pollIntervalSec) { return }
+        lastPoll = instant
+        do {
+            let sockets = try connections()
+            let hitByPid = Dictionary(hits.filter { $0.tool.mode != .off }.map { ($0.process.pid, $0) },
+                                      uniquingKeysWith: { first, _ in first })
+            let relevant = sockets.filter { hitByPid[$0.pid] != nil }
+            guard !relevant.isEmpty else { seen.removeAll(); failureReported = false; return }
+            for endpoint in config.endpoints where resolved[endpoint] == nil {
+                resolved[endpoint] = try resolve(endpoint)
+            }
+            var current = Set<String>()
+            for socket in relevant {
+                guard let hit = hitByPid[socket.pid],
+                      let endpoint = config.endpoints.first(where: { resolved[$0]?.contains(socket.remoteAddress) == true }) else { continue }
+                let key = "\(hit.tool.id)|\(socket.pid)|\(endpoint)|\(socket.remoteAddress)"
+                current.insert(key)
+                if seen.insert(key).inserted {
+                    sink.emit(Event(kind: "network-notice", tool: hit.tool.id, pid: socket.pid,
+                                    detail: "outbound connection to \(endpoint) (\(socket.remoteAddress)); alert only — AI Barrier does not block network egress"),
+                              banner: "\(hit.tool.name) connected to \(endpoint) — alert only")
+                }
+            }
+            seen.formIntersection(current)
+            failureReported = false
+        } catch where !failureReported {
+            failureReported = true
+            sink.emit(Event(kind: "network-notice-error", detail: "network observation unavailable: \(error); no egress traffic was blocked"))
+        } catch {}
+    }
+}

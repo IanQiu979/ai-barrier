@@ -17,6 +17,7 @@ public enum Paths {
     public static var shimDir: String { stateDir + "/bin" }
     public static var lockStatePath: String { stateDir + "/lock.json" }
     public static var eventLogPath: String { stateDir + "/events.log" }
+    public static var browserManifestPath: String { stateDir + "/browser-manifest.json" }
 
     public static func expand(_ p: String, home: String = Paths.home) -> String {
         var s = p

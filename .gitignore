@@ -4,5 +4,9 @@
 .DS_Store
 dist/
 
+# M6 browser acceptance scratch (scripts/acceptance-m6.sh): scratch config/state trees,
+# and any local dependency cache used to avoid the shared machine-wide npx cache.
+/.m6-*
+
 # per-session handoff notes
 .claude/HANDOFF.md

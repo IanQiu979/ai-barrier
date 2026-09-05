@@ -379,9 +379,36 @@ public enum Doctor {
         return out
     }
 
+    /// Spotlight is a discoverability boundary, not an access boundary. Screen Time's documented
+    /// controls disable intelligence features, but they neither unmount nor make a folder unreadable.
+    public static func spotlightAndIntelligenceChecks(
+        config: Config,
+        isMounted: (String) -> Bool = Vault.isMounted
+    ) -> [Check] {
+        var out: [Check] = []
+        for item in config.folders {
+            let name = "Spotlight (\(item.name))"
+            if item.isVault && !isMounted(item.folder) {
+                out.append(Check(.pass, name, "vault is unmounted; no plaintext volume exists for Spotlight to index (primary boundary)"))
+            } else if SpotlightProtection.isApplied(to: item) {
+                let mechanism = item.indexing == .noIndexSuffix ? ".noindex suffix" : ".metadata_never_index marker"
+                out.append(Check(.pass, name, "\(mechanism) is present; this prevents indexing, not direct file access"))
+            } else {
+                let repair = item.indexing == .noIndexSuffix
+                    ? "run `ai-barrier spotlight apply --folder \(item.folder) --noindex`"
+                    : "run `ai-barrier spotlight apply --folder \(item.folder)`"
+                out.append(Check(.fail, name, "indexing exclusion is missing; \(repair)"))
+            }
+        }
+        out.append(Check(.info, "Apple Intelligence / Screen Time",
+                         "Content & Privacy › Intelligence & Siri provides feature gates for Writing Tools, Image Creation, and Intelligence Extensions, not a folder boundary; Apple exposes no supported CLI proof that every consumer enforced them. Use this as defense in depth, not instead of an unmounted vault and Spotlight exclusion."))
+        return out
+    }
+
     public static func run(config: Config?, layout: SystemLayout, account: Account) -> [Check] {
         var out = systemChecks(layout: layout, account: account, config: config)
         if let c = config {
+            out += spotlightAndIntelligenceChecks(config: c)
             out += vaultChecks(config: c)
             out += agentUserChecks(config: c, account: account, grants: Grants.load(path: Grants.path(stateDir: Paths.stateDir(home: account.home))))
             out += shimChecks(config: c)

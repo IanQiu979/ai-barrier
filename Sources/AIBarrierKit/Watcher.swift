@@ -46,6 +46,10 @@ public final class Watcher {
     public var isBarrierLauncher: (ProcessRecord) -> Bool = Installers.isBarrierLauncherProcess
     /// How often `takeoverReconciler` may run, in seconds; it is not part of enforcement.
     public var takeoverReconcileInterval: TimeInterval = 300
+    /// Browser upload hashes are refreshed independently of the fast process polling cadence.
+    public var browserManifestRefresh: () throws -> Void
+    public var browserManifestInterval: TimeInterval = 10
+    public var networkNoticePoll: ([ToolMatcher.Hit]) -> Void
 
     // Vault mode; overridable so tests can simulate a mounted vault without hdiutil.
     public var vaultIsMounted: (String) -> Bool = Vault.isMounted
@@ -70,6 +74,8 @@ public final class Watcher {
     private var openPathsCache: [pid_t: (cwd: String, open: [String])] = [:]
     private var reportedMissingFolders: Set<String> = []
     private var lockedByUs: Set<String> = []
+    private var lastBrowserManifestRefresh: Date?
+    private var browserManifestFailureReported = false
     public private(set) var ticks = 0
 
     /// What the watcher does when `tool` runs outside the barrier: the tool's own `blockAction`
@@ -81,6 +87,9 @@ public final class Watcher {
 
     public init(config: Config, sink: EventSink, ignoredPids: Set<pid_t> = []) {
         self.config = config; self.sink = sink
+        self.browserManifestRefresh = { _ = try BrowserProtection.refresh(config: config) }
+        let networkMonitor = NetworkNoticeMonitor(config: config.network)
+        self.networkNoticePoll = { networkMonitor.poll(hits: $0, sink: sink) }
         var ignore = ignoredPids
         ignore.insert(getpid())
         // Never react to the shell/terminal/agent that launched the watcher itself.
@@ -149,10 +158,12 @@ public final class Watcher {
     public func tick() -> TickResult {
         ticks += 1
         reconcileTakeoversIfDue()
+        refreshBrowserManifestIfNeeded()
         openPathsCache.removeAll(keepingCapacity: true)
         var r = TickResult()
         let procs = snapshot(allUsers ? nil : Int(getuid()))
         r.hits = ToolMatcher.hits(in: procs, tools: config.tools, ignoring: ignoredPids, isBarrierLauncher: isBarrierLauncher)
+        networkNoticePoll(r.hits)
         processAccessRecords(procs: procs, hits: r.hits, folders: config.folders.map(\.folder))
         let current = Set(r.hits.map { $0.process.pid })
         let previousToolIDs = Set(offendingTools.union(containedTools).union(alertingTools).compactMap(toolID(from:)))
@@ -313,6 +324,20 @@ public final class Watcher {
         }
         knownPids = current
         return r
+    }
+
+    private func refreshBrowserManifestIfNeeded() {
+        let instant = now()
+        if let last = lastBrowserManifestRefresh,
+           instant.timeIntervalSince(last) < browserManifestInterval { return }
+        lastBrowserManifestRefresh = instant
+        do {
+            try browserManifestRefresh()
+            browserManifestFailureReported = false
+        } catch where !browserManifestFailureReported {
+            browserManifestFailureReported = true
+            sink.emit(Event(kind: "browser-manifest-error", detail: "could not refresh protected file hashes: \(error)"))
+        } catch {}
     }
 
     /// Root mode: every traced syscall on a path inside the folder becomes one `access` event per
