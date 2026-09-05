@@ -1065,3 +1065,60 @@ What was tested on this Mac (macOS 15, Apple silicon, ad-hoc-signed binary):
   and reports connections to known AI endpoints. It resolves those hostnames off the watcher's tick
   thread and re-resolves on a TTL (they sit behind rotating anycast addresses, so a lifetime cache
   goes blind). A real block needs a Network Extension; that is M8.
+
+## M7 (2026-09-05): Linux — environment-qualified evidence
+
+### §20 Linux mechanisms
+
+M7 adds a separate C11 Linux executable rather than pretending the macOS Swift/AppKit product is
+portable. It reads the shared folder/tool policy fields and supplies four Linux mechanisms:
+Landlock before `execve`, `/proc` process and ancestor attribution, a separate locked-password AI
+account with explicit ACL grants, and root fanotify permission responses. Static tar, Debian, and
+Nix package definitions are included.
+
+The run below used Ubuntu 24.04.4 LTS **userland inside Docker Desktop**, aarch64, on LinuxKit
+6.12.76. It was not an Ubuntu host or VM. The full generated table and reproduction notes are in
+[`docs/evidence/m7-linux-ubuntu.md`](evidence/m7-linux-ubuntu.md).
+
+| Mechanism / proof | Result | Where this result applies |
+|---|---|---|
+| Config and direct/interpreter `/proc` attribution | **PASS** | Ubuntu userland in Docker on LinuxKit |
+| Landlock file read/write denial, descendant inheritance, symlink denial, outside sibling access | **PASS**, ABI 6 | LinuxKit kernel in Docker; this is genuine kernel enforcement, but not bare-metal Ubuntu evidence |
+| `/proc` watcher detects a unique fixture and restores its scratch lock after exit | **PASS** | Ubuntu userland in Docker on LinuxKit |
+| AI-user structural denial, constrained sudoers, ACL grant/default inheritance/revoke, cleanup | **PASS** | Ubuntu userland in Docker, running as container root |
+| Static executable, tar archive, and `.deb` scratch-dpkg install | **PASS** | Ubuntu 24.04.4 arm64 container |
+| Nix flake evaluation/build | **UNPROVEN** | Nix was unavailable and disk headroom was reserved; the flake ships but was not claimed to build |
+| Claude Code 2.1.261 and Codex CLI 0.153.4 start through block-mode `run` | **PASS** | The real installed binaries executed under Landlock in Docker |
+| Authenticated real Claude/Codex protected-file attempts | **UNPROVEN** | No Anthropic/OpenAI credential was supplied to the container; no proxy fixture was substituted |
+| fanotify `FAN_OPEN_PERM` attributed `FAN_DENY` | **UNPROVEN** | Ordinary Docker lacked `CAP_SYS_ADMIN`; privileged LinuxKit rejected `fanotify_mark(FAN_MARK_MOUNT, FAN_OPEN_PERM, …)` with `EINVAL` on both overlayfs and tmpfs |
+| Ubuntu LTS bare metal or full VM | **UNPROVEN** | No suitable host/VM was available |
+
+### §20.1 Landlock is the proven Linux launch-path boundary
+
+`ai-barrier run` queries the kernel ABI, handles every supported filesystem right, builds an
+allow-list complement around each canonical protected tree, sets `PR_SET_NO_NEW_PRIVS`, calls
+`landlock_restrict_self`, then `execve`s the tool. The integration test would fail if the direct
+read, a child-shell read, a symlink read, or a protected write succeeds; it also fails if the
+outside sibling cannot be read and written. Block mode refuses the launch if setup fails. The one
+deliberate limit is directory enumeration: allowing `READ_DIR` on an ancestor also allows it below
+a protected child, so M7 does not claim to hide protected entry names.
+
+### §20.2 fanotify needs a real Ubuntu follow-up
+
+The implementation initializes a content-class fanotify group, mount-marks each protected
+filesystem for `FAN_OPEN_PERM`, resolves the event fd, attributes the event PID through `/proc`
+ancestors, and writes `FAN_DENY` for a block tool or `FAN_ALLOW` otherwise. The scratch test uses a
+uniquely copied executable, verifies an unrelated reader first, and requires both `EACCES` and a
+`fanotify-denied` event from the attributed open.
+
+That behavioral test could not run here. With ordinary Docker it stopped at missing
+`CAP_SYS_ADMIN`. With `--privileged`, both an overlayfs scratch directory and a tmpfs scratch
+directory produced the same exact startup failure:
+
+```text
+ai-barrier: fanotify_mark mount for …/protected: Invalid argument
+```
+
+This is neither a pass nor evidence against Ubuntu hardware. The known follow-up is to run
+`sudo make test-fanotify` and `scripts/acceptance-m7.sh` on a real Ubuntu LTS host or full VM, then
+replace the unproven row only if the attributed probe receives `EACCES` before its open completes.

@@ -2,9 +2,10 @@
 
 Keeps local AI agent tools (Claude Code / Claude desktop, Cursor, ChatGPT desktop, Codex CLI,
 Opencode, Qwen Code, Kimi Code, Pi, Gemini CLI, GitHub Copilot CLI, Windsurf, Zed, and Warp's Oz
-agent) out of designated folders on macOS. The SwiftUI app is a
+agent) out of designated folders. On macOS, the SwiftUI app is a
 dark-vault control center for folder state, live access verdicts, tool policy and the audit log;
-the CLI exposes the same `AIBarrierKit` enforcement engine.
+the CLI exposes the same `AIBarrierKit` enforcement engine. On Linux, a native static CLI uses
+Landlock, `/proc`, fanotify, and a separate AI account.
 
 The enforcement question is answered and both answers are shipped.
 
@@ -31,6 +32,10 @@ The enforcement question is answered and both answers are shipped.
   the original app's bundle version changes. LaunchServices registrations are per user, so the root
   daemon from `install --system` cannot do that repair — reassert it yourself with
   `launcher install --takeover` after such an app updates ([FINDINGS §18.4](docs/FINDINGS.md)).
+* **Linux enforcement** (M7): block-mode `ai-barrier run` applies an unprivileged Landlock policy
+  before `execve`, inherited by descendants. The separate-user model is ported with mode-700
+  protected folders and explicit POSIX ACL grants; `/proc` supplies process attribution. Root
+  `watch --system` uses fanotify `FAN_OPEN_PERM` to deny attributed opens.
 * File permissions/ACLs alone **cannot** do this per *process* on macOS, only per *user*; see
   [docs/FINDINGS.md](docs/FINDINGS.md) for the evidence and the limitations of each layer.
 
@@ -44,6 +49,35 @@ cp .build/release/ai-barrier .build/release/ai-barrier-launcher ~/.local/bin/
 swift test                                        # unit tests
 scripts/build-app.sh                              # dist/AI Barrier.app, ad-hoc signed
 ```
+
+### Linux
+
+Requires a C11 compiler and Linux kernel 5.13 or newer for Landlock. Debian/Ubuntu packaging tests
+also use `file`, `dpkg`, `acl`, and `sudo`.
+
+```sh
+make linux                 # build/ai-barrier
+make test                  # scratch-only Linux integration suite
+make linux-static          # statically linked build/ai-barrier
+scripts/package-linux.sh   # static tarball + .deb in dist/
+nix build                  # same static CLI through flake.nix
+```
+
+```sh
+ai-barrier init --folder "$HOME/Private"
+ai-barrier run --tool claude-code -- claude       # Landlock, inherited by children
+ai-barrier watch                                  # /proc detect-and-react fallback
+sudo ai-barrier watch --system                    # fanotify FAN_OPEN_PERM
+sudo ai-barrier user create                       # separate account `ai`
+ai-barrier grant "$HOME/src/project"              # explicit collaboration tree
+```
+
+A block-mode `run` fails closed if Landlock is unavailable. The system watcher needs root and
+`CAP_SYS_ADMIN`; the `.deb` includes its opt-in systemd unit. Create `/etc/ai-barrier/config.json`
+before enabling `ai-barrier.service`. Landlock does not hide directory names: granting `READ_DIR`
+on a parent would expose protected descendants, so the policy denies protected file opens,
+execution and mutation but does not claim to conceal names. Run `scripts/acceptance-m7.sh` on the
+target and compare with the [qualified Ubuntu evidence](docs/evidence/m7-linux-ubuntu.md).
 
 ## Install packages
 
@@ -291,6 +325,12 @@ package directory (`pathPatterns`, checked against the symlink-resolved path too
 processes are visible.
 
 ## What it cannot do (yet)
+
+The M7 Ubuntu evidence is Docker-qualified, not hardware-qualified. LinuxKit returned `EINVAL` at
+fanotify `fanotify_mark` even in privileged containers on overlayfs and tmpfs, so deny-at-open
+needs verification on a real Ubuntu LTS host/VM. Authenticated protected-file attempts by the real
+Claude Code and Codex CLI and `nix flake check` were also unproven because the container had no
+credentials or Nix installation. Their exact status is preserved in the evidence table.
 
 * Stop a tool that was started outside the barrier from reading the folder *before* the watcher's
   next poll. Without the root install it also cannot stop a same-user process from `chmod`-ing the

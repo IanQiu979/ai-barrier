@@ -14,21 +14,15 @@ trap cleanup EXIT INT TERM
 mkdir "$ROOT/protected"
 printf 'fanotify-secret\n' > "$ROOT/protected/secret.txt"
 "$BIN" init --config "$ROOT/config.json" --folder "$ROOT/protected"
-cat > "$ROOT/probe.c" <<'PROBE'
-#include <errno.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <unistd.h>
-int main(int argc, char **argv) {
-    if (argc != 2) return 2;
-    int fd = open(argv[1], O_RDONLY);
-    if (fd < 0) { perror("open"); return errno == EACCES ? 13 : 1; }
-    close(fd); return 0;
+cp /bin/cat "$ROOT/aib-m7-fan-probe"
+cat > "$ROOT/config.json" <<JSON
+{
+  "version": 1,
+  "folders": [{"path": "$ROOT/protected", "name": "protected"}],
+  "tools": [{"id": "fan-fixture", "name": "fan fixture", "mode": "block", "executables": ["aib-m7-fan-probe"], "pathPatterns": [], "shims": []}],
+  "watcher": {"pollIntervalSeconds": 1, "lockedPollIntervalSeconds": 1, "notify": false, "blockAction": "lock"}
 }
-PROBE
-cc -O2 "$ROOT/probe.c" -o "$ROOT/aib-m7-fan-probe"
-jq '.tools=[{"id":"fan-fixture","name":"fan fixture","mode":"block","executables":["aib-m7-fan-probe"],"pathPatterns":[],"shims":[]}]' "$ROOT/config.json" > "$ROOT/new.json"
-mv "$ROOT/new.json" "$ROOT/config.json"
+JSON
 
 "$BIN" watch --system --once --config "$ROOT/config.json" > "$ROOT/fan.log" 2>&1 & WATCH_PID=$!
 i=0
@@ -47,8 +41,6 @@ fi
 test "$(cat "$ROOT/protected/secret.txt")" = fanotify-secret
 if "$ROOT/aib-m7-fan-probe" "$ROOT/protected/secret.txt" 2> "$ROOT/probe.err"; then
     echo "FAIL: fanotify allowed the attributed open" >&2; exit 1
-else
-    test "$?" -eq 13
 fi
 grep -q 'Permission denied' "$ROOT/probe.err"
 wait "$WATCH_PID"; WATCH_PID=
