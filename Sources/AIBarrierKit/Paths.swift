@@ -22,8 +22,11 @@ public enum Paths {
     /// user with no `AI_BARRIER_HOME`, so a root daemon must write *this* path for the captain
     /// rather than its own `--system` state dir, which the host never looks at.
     public static func browserManifestPath(home: String) -> String {
-        home + "/.ai-barrier/browser-manifest.json"
+        hostStateDir(home: home) + "/browser-manifest.json"
     }
+    /// The state dir Chrome's native messaging host sees for an account. It is launched with no
+    /// environment at all, so this one never consults `AI_BARRIER_HOME`.
+    public static func hostStateDir(home: String) -> String { home + "/.ai-barrier" }
     /// Retirement handshake state. `browser uninstall` writes it *before* deregistering the native
     /// host, so the extension can still be told to drop its fail-closed state.
     public static var browserRetirementPath: String { stateDir + "/browser-retired.json" }

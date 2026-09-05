@@ -537,16 +537,15 @@ final class M6BrowserProtectionTests: XCTestCase {
                        "one failing refresh must be reported once, not every cadence")
     }
 
-    /// review7-3: `browser uninstall` must announce the retirement where the *installed* native
-    /// host reads it. The host wrapper bakes in the AI_BARRIER_HOME it was installed with; a later
-    /// CLI run with a different environment that writes its own state dir announces a retirement
-    /// nothing ever serves, and the handshake can then never complete.
+    /// review7-3: with nothing set explicitly, `browser uninstall` must announce the retirement
+    /// where the *installed* native host reads it. The host wrapper bakes in the AI_BARRIER_HOME it
+    /// was installed with; a CLI run that writes its own default state dir instead announces a
+    /// retirement nothing ever serves, and the handshake can then never complete.
     func testUninstallAnnouncesRetirementWhereTheInstalledHostReadsIt() throws {
         let root = try scratch("retirement-installed-home")
         let binary = productsDirectory.appendingPathComponent("ai-barrier").path
         try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binary), "CLI not built")
         let hostHome = root + "/host-state"
-        let ambient = root + "/other-state"
         let hostDir = root + "/native-hosts"
 
         setenv("AI_BARRIER_HOME", hostHome, 1)
@@ -557,18 +556,18 @@ final class M6BrowserProtectionTests: XCTestCase {
                                       path: hostHome + "/browser-manifest.json")
 
         let announced = try runCLI(binary: binary, arguments: ["browser", "uninstall", "--native-host-dir", hostDir],
-                                   home: ambient)
+                                   home: nil)
 
         XCTAssertNotNil(BrowserRetirement.load(path: hostHome + "/browser-retired.json"),
                         "the record must land in the state dir baked into the host wrapper: \(announced)")
-        XCTAssertFalse(Paths.exists(ambient + "/browser-retired.json"),
-                       "the caller's own state dir is not what the host reads")
+        XCTAssertFalse(Paths.exists(Paths.hostStateDir(home: root) + "/browser-retired.json"),
+                       "with nothing set explicitly, the account default is not what the host reads")
         XCTAssertTrue(Paths.exists(declaration), "the host stays registered until the extension answers")
 
         // The registered host serves the retirement, which is what unlocks deregistering it.
         XCTAssertEqual(try nativeHostReply(binary: binary, stateDir: hostHome)["retired"] as? Bool, true)
         _ = try runCLI(binary: binary, arguments: ["browser", "uninstall", "--native-host-dir", hostDir],
-                       home: ambient)
+                       home: nil)
         XCTAssertFalse(Paths.exists(declaration), "an acknowledged retirement finishes the teardown")
     }
 
@@ -580,7 +579,6 @@ final class M6BrowserProtectionTests: XCTestCase {
         let binary = productsDirectory.appendingPathComponent("ai-barrier").path
         try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binary), "CLI not built")
         let hostHome = root + "/host-state"
-        let ambient = root + "/other-state"
         let hostDir = root + "/native-hosts"
         let folder = root + "/Private"
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
@@ -595,13 +593,13 @@ final class M6BrowserProtectionTests: XCTestCase {
 
         let refreshed = try runCLI(binary: binary,
                                    arguments: ["browser", "refresh", "--config", configPath, "--native-host-dir", hostDir],
-                                   home: ambient)
+                                   home: nil)
         let hash = try BrowserProtection.sha256(file: file)
 
         XCTAssertEqual(try BrowserHashManifest.load(path: hostHome + "/browser-manifest.json").blockedHashes,
                        Set([hash]), "refresh must write what the installed host reads: \(refreshed)")
-        XCTAssertFalse(Paths.exists(ambient + "/browser-manifest.json"),
-                       "the caller's own state dir is not what Chrome's host reads")
+        XCTAssertFalse(Paths.exists(Paths.hostStateDir(home: root) + "/browser-manifest.json"),
+                       "with nothing set explicitly, the account default is not what Chrome's host reads")
         XCTAssertTrue(refreshed.contains(hostHome + "/browser-manifest.json"),
                       "refresh must name the file it wrote: \(refreshed)")
 
@@ -609,17 +607,17 @@ final class M6BrowserProtectionTests: XCTestCase {
         XCTAssertEqual(try nativeHostReply(binary: binary, stateDir: hostHome)["blockedHashes"] as? [String], [hash])
 
         let status = try runCLI(binary: binary,
-                                arguments: ["browser", "status", "--native-host-dir", hostDir], home: ambient)
+                                arguments: ["browser", "status", "--native-host-dir", hostDir], home: nil)
         XCTAssertTrue(status.contains(hostHome + "/browser-manifest.json"), status)
         XCTAssertTrue(status.contains("protected hashes  1"), status)
 
         _ = try runCLI(binary: binary,
-                       arguments: ["browser", "grant", file, "--native-host-dir", hostDir], home: ambient)
+                       arguments: ["browser", "grant", file, "--native-host-dir", hostDir], home: nil)
         XCTAssertEqual(try BrowserHashManifest.load(path: hostHome + "/browser-manifest.json").allowedHashes, [hash])
         XCTAssertEqual(try nativeHostReply(binary: binary, stateDir: hostHome)["blockedHashes"] as? [String], [])
 
         _ = try runCLI(binary: binary,
-                       arguments: ["browser", "revoke", file, "--native-host-dir", hostDir], home: ambient)
+                       arguments: ["browser", "revoke", file, "--native-host-dir", hostDir], home: nil)
         XCTAssertEqual(try BrowserHashManifest.load(path: hostHome + "/browser-manifest.json").blockedHashes, Set([hash]))
     }
 
@@ -651,13 +649,91 @@ final class M6BrowserProtectionTests: XCTestCase {
         XCTAssertTrue(abandoned.contains { $0.verdict == .fail && $0.name == "browser retirement" })
     }
 
+    /// review9-1: an explicitly set `AI_BARRIER_HOME` is how every scratch run in this repo
+    /// isolates itself. Following the machine's registered native host instead makes a scratch
+    /// `browser refresh` read and rewrite the captain's live manifest.
+    func testExplicitStateDirWinsOverAnInstalledHostForEveryBrowserCommand() throws {
+        let root = try scratch("state-dir-precedence")
+        let binary = productsDirectory.appendingPathComponent("ai-barrier").path
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binary), "CLI not built")
+        let liveHome = root + "/live-state"
+        let scratchHome = root + "/scratch-state"
+        let hostDir = root + "/native-hosts"
+        let liveFolder = root + "/Live"
+        let scratchFolder = root + "/Scratch"
+        for path in [liveFolder, scratchFolder] {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
+        try Data("live secret\n".utf8).write(to: URL(fileURLWithPath: liveFolder + "/live.txt"))
+        try Data("scratch fixture\n".utf8).write(to: URL(fileURLWithPath: scratchFolder + "/fixture.txt"))
+        let scratchConfig = root + "/scratch-config.json"
+        try Config(folders: [ProtectedFolder(path: scratchFolder)], tools: []).save(path: scratchConfig)
+
+        // A real host is registered and its wrapper bakes in the live state dir.
+        setenv("AI_BARRIER_HOME", liveHome, 1)
+        _ = try BrowserNativeHost.install(binary: binary, stateDir: liveHome, home: root, directory: hostDir)
+        try BrowserProtection.refresh(config: Config(folders: [ProtectedFolder(path: liveFolder)], tools: []),
+                                      path: liveHome + "/browser-manifest.json")
+        unsetenv("AI_BARRIER_HOME")
+        let liveManifest = liveHome + "/browser-manifest.json"
+        let liveBytes = try XCTUnwrap(FileManager.default.contents(atPath: liveManifest))
+
+        for arguments in [["browser", "refresh", "--config", scratchConfig, "--native-host-dir", hostDir],
+                          ["browser", "status", "--native-host-dir", hostDir],
+                          ["browser", "grant", scratchFolder + "/fixture.txt", "--native-host-dir", hostDir],
+                          ["browser", "revoke", scratchFolder + "/fixture.txt", "--native-host-dir", hostDir]] {
+            _ = try runCLI(binary: binary, arguments: arguments, home: scratchHome)
+        }
+
+        XCTAssertEqual(FileManager.default.contents(atPath: liveManifest), liveBytes,
+                       "a scratch run must leave the live manifest byte-identical")
+        let scratchManifest = try BrowserHashManifest.load(path: scratchHome + "/browser-manifest.json")
+        XCTAssertEqual(scratchManifest.blockedHashes,
+                       Set([try BrowserProtection.sha256(file: scratchFolder + "/fixture.txt")]),
+                       "the scratch state dir is where the scratch run's hashes belong")
+
+        // The retirement handshake follows the same explicit setting.
+        _ = try runCLI(binary: binary, arguments: ["browser", "uninstall", "--native-host-dir", hostDir],
+                       home: scratchHome)
+        XCTAssertNotNil(BrowserRetirement.load(path: scratchHome + "/browser-retired.json"))
+        XCTAssertFalse(Paths.exists(liveHome + "/browser-retired.json"))
+    }
+
+    func testBrowserStateDirPrecedenceIsExplicitThenInstalledHostThenDefault() throws {
+        let root = try scratch("state-dir-order")
+        let home = root + "/Users/captain"
+        let hostDir = root + "/native-hosts"
+        let hostHome = root + "/host-state"
+        let declaration = hostDir + "/dev.ai_barrier.browser.json"
+        let wrapper = hostHome + "/browser-host.sh"
+        let files: [String: Data] = [
+            declaration: try BrowserNativeHost.manifestData(hostPath: wrapper),
+            wrapper: Data("#!/bin/sh\nexport AI_BARRIER_HOME='\(hostHome)'\nexec x browser native-host\n".utf8)
+        ]
+        let contents: (String) -> Data? = { files[$0] }
+
+        XCTAssertEqual(BrowserNativeHost.resolvedStateDir(home: home, directory: hostDir,
+                                                          environment: ["AI_BARRIER_HOME": root + "/explicit"],
+                                                          contents: contents),
+                       root + "/explicit")
+        XCTAssertEqual(BrowserNativeHost.resolvedStateDir(home: home, directory: hostDir,
+                                                          environment: [:], contents: contents),
+                       hostHome)
+        XCTAssertEqual(BrowserNativeHost.resolvedStateDir(home: home, directory: hostDir,
+                                                          environment: [:], contents: { _ in nil }),
+                       Paths.hostStateDir(home: home))
+        XCTAssertEqual(BrowserNativeHost.resolvedStateDir(home: home, directory: hostDir,
+                                                          environment: ["AI_BARRIER_HOME": ""], contents: contents),
+                       hostHome, "an empty setting is not an explicit one")
+    }
+
     @discardableResult
-    private func runCLI(binary: String, arguments: [String], home: String) throws -> String {
+    private func runCLI(binary: String, arguments: [String], home: String?) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: binary)
         process.arguments = arguments
         var environment = ProcessInfo.processInfo.environment
-        environment["AI_BARRIER_HOME"] = home
+        if let home { environment["AI_BARRIER_HOME"] = home } else { environment["AI_BARRIER_HOME"] = nil }
         process.environment = environment
         let output = Pipe()
         process.standardOutput = output

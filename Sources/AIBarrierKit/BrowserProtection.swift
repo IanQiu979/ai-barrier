@@ -382,18 +382,22 @@ public enum BrowserNativeHost {
         return Paths.browserManifestPath(home: home)
     }
 
-    /// The state directory the *installed* host actually reads. Every CLI command that writes or
-    /// reports browser state resolves through this one function, so a wrapper that baked in a
-    /// different `AI_BARRIER_HOME` can never leave the writer and the reader on separate files.
-    /// With no host registered there is nothing to follow, so `fallback` (the caller's own state
-    /// dir) is the answer.
-    public static func installedStateDir(home: String = Paths.home, directory: String? = nil,
-                                         fallback: String = Paths.stateDir,
-                                         contents: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String {
-        guard let manifest = installedManifestPath(home: home, directory: directory, contents: contents) else {
-            return fallback
+    /// The one state directory every browser command acts on, in precedence order: an explicitly
+    /// set `AI_BARRIER_HOME` (or, with `directory`, the host registered *there*) always wins, so a
+    /// scratch run can never read or write the captain's live state; otherwise the directory baked
+    /// into the installed host's wrapper, so the writer and the extension's reader stay on one
+    /// file; otherwise the account's default. Every command resolves through this, or the CLI
+    /// reports a file the extension never reads.
+    public static func resolvedStateDir(home: String = Paths.home, directory: String? = nil,
+                                        environment: [String: String] = ProcessInfo.processInfo.environment,
+                                        contents: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String {
+        if let explicit = environment["AI_BARRIER_HOME"], !explicit.isEmpty {
+            return Paths.expand(explicit, home: home)
         }
-        return (manifest as NSString).deletingLastPathComponent
+        if let installed = installedManifestPath(home: home, directory: directory, contents: contents) {
+            return (installed as NSString).deletingLastPathComponent
+        }
+        return Paths.hostStateDir(home: home)
     }
 
     /// Where the *installed* host looks for a retirement record. The wrapper bakes in the
@@ -402,11 +406,12 @@ public enum BrowserNativeHost {
     /// announced to a file nothing consults and the handshake can never complete. With no host
     /// registered there is nothing to announce to, so the caller's own state dir is the answer.
     public static func installedRetirementPath(home: String = Paths.home, directory: String? = nil,
-                                               fallback: String = Paths.browserRetirementPath,
+                                               fallbackStateDir: String = Paths.stateDir,
                                                contents: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String {
-        return installedStateDir(home: home, directory: directory,
-                                 fallback: (fallback as NSString).deletingLastPathComponent,
-                                 contents: contents) + "/browser-retired.json"
+        guard let installed = installedManifestPath(home: home, directory: directory, contents: contents) else {
+            return fallbackStateDir + "/browser-retired.json"
+        }
+        return (installed as NSString).deletingLastPathComponent + "/browser-retired.json"
     }
 
     public static func manifestData(hostPath: String) throws -> Data {

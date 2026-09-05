@@ -85,6 +85,7 @@ public final class Watcher {
     /// offender detection — and therefore the lock/kill reaction — for as long as the scan takes,
     /// exactly as a blocking resolver would stall `NetworkNoticeMonitor`.
     private var spotlightCheckedFolders: Set<String> = []
+    private var spotlightFailureReported: Set<String> = []
     private let browserRefreshQueue = DispatchQueue(label: "dev.ai-barrier.browser-manifest")
     private let browserRefreshGroup = DispatchGroup()
     private let browserRefreshLock = NSLock()
@@ -206,6 +207,7 @@ public final class Watcher {
                 }
                 // The folder may come back on a different volume; re-check its marker when it does.
                 spotlightCheckedFolders.remove(folder)
+                spotlightFailureReported.remove(folder)
                 continue
             }
             if reportedMissingFolders.remove(folder) != nil {
@@ -358,13 +360,21 @@ public final class Watcher {
     /// only appears when its volume mounts never went through `init`/`spotlight apply`. Checked
     /// once per folder per availability, so a poll loop neither re-stats nor re-reports it.
     private func ensureSpotlightExclusion(_ item: ProtectedFolder) {
-        guard spotlightCheckedFolders.insert(item.folder).inserted else { return }
+        guard !spotlightCheckedFolders.contains(item.folder) else { return }
         let repair = applySpotlightExclusion(Config(folders: [item], watcher: config.watcher, tools: []))
         for path in repair.applied {
             sink.emit(Event(kind: "spotlight-excluded", path: item.folder,
                             detail: "created \(path) so Spotlight (and the AI features that read its index) never indexes this folder"))
         }
-        for failure in repair.failures {
+        // A folder locked mode 000 by this very watcher cannot take a marker yet, so a failure is
+        // retried on later polls; only the report is latched, so a permanently unwritable folder
+        // does not raise an event every cadence.
+        guard let failure = repair.failures.first(where: { $0.folder == item.folder }) else {
+            spotlightCheckedFolders.insert(item.folder)
+            spotlightFailureReported.remove(item.folder)
+            return
+        }
+        if spotlightFailureReported.insert(failure.folder).inserted {
             sink.emit(Event(kind: "error", path: failure.folder,
                             detail: "could not exclude \(failure.folder) from Spotlight indexing: \(failure.message)"))
         }

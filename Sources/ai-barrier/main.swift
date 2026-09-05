@@ -181,12 +181,13 @@ func cmdSpotlight(_ o: Options) {
 
 func cmdBrowser(_ o: Options) {
     let action = o.positional.dropFirst().first ?? ""
-    // The retirement record has to live where the *installed* native host reads it: its wrapper
-    // bakes in the AI_BARRIER_HOME it was installed with, which a later CLI run need not share.
+    // One state dir for every browser command: an explicit AI_BARRIER_HOME (or an explicit
+    // --native-host-dir) wins, then the dir baked into the installed host's wrapper, then the
+    // account default.
     let hostDirectory = o.values["native-host-dir"].map { Paths.expand($0) }
-    let hostStateDir = BrowserNativeHost.installedStateDir(directory: hostDirectory)
-    let manifestPath = hostStateDir + "/browser-manifest.json"
-    let retirementPath = hostStateDir + "/browser-retired.json"
+    let browserStateDir = BrowserNativeHost.resolvedStateDir(directory: hostDirectory)
+    let manifestPath = browserStateDir + "/browser-manifest.json"
+    let retirementPath = browserStateDir + "/browser-retired.json"
     let divergentAmbientState = manifestPath != Paths.browserManifestPath
     switch action {
     case "refresh":
@@ -252,7 +253,7 @@ func cmdBrowser(_ o: Options) {
             BrowserRetirement.clear(path: retirementPath)
             let native = try BrowserNativeHost.install(binary: Installers.selfPath(),
                                                        directory: hostDirectory)
-            BrowserRetirement.clear(path: BrowserNativeHost.installedRetirementPath(directory: hostDirectory))
+            BrowserRetirement.clear(path: BrowserNativeHost.resolvedStateDir(directory: hostDirectory) + "/browser-retired.json")
             print("installed native messaging host: \(native)")
             print("unpacked extension only (nothing was published):")
             print("  1. open chrome://extensions")
@@ -563,7 +564,7 @@ func cmdWatch(_ o: Options) {
     // only ever reads `~/.ai-barrier/browser-manifest.json`. The root daemon's own state dir
     // (/var/db/ai-barrier) is invisible to it: writing there would leave the extension blocking
     // nothing while `browser status` and `doctor` looked healthy.
-    var browserManifest = Paths.browserManifestPath
+    var browserManifest = BrowserNativeHost.resolvedStateDir() + "/browser-manifest.json"
     var browserManifestOwner: (uid: uid_t, gid: gid_t)?
     if system {
         if let captain = o.values["user"].flatMap(Account.lookup(name:)), captain.uid != 0 {
@@ -625,7 +626,7 @@ func cmdInstall(_ o: Options) {
         // `uninstall --system` would otherwise keep the host answering "retired" forever, with the
         // daemon dutifully writing a manifest nothing reads.
         BrowserRetirement.clear(path: BrowserNativeHost.installedRetirementPath(
-            home: account.home, fallback: Paths.browserRetirementPath(home: account.home)))
+            home: account.home, fallbackStateDir: Paths.hostStateDir(home: account.home)))
         let markers = SpotlightProtection.ensureApplied(config: cfg, owner: (account.uid, account.gid))
         report = try SystemInstall.installFiles(config: cfg, layout: layout, sourceBinary: source, captain: account.name)
         for path in markers.applied { report.note("spotlight created \(path)") }
@@ -659,7 +660,7 @@ func cmdUninstall(_ o: Options) {
     // a deleted binary, and an announcement nothing can serve strands the extension fail-closed.
     if let account {
         let retirement = BrowserNativeHost.installedRetirementPath(
-            home: account.home, fallback: Paths.browserRetirementPath(home: account.home))
+            home: account.home, fallbackStateDir: Paths.hostStateDir(home: account.home))
         if Paths.exists(BrowserNativeHost.manifestPath(home: account.home)), BrowserRetirement.load(path: retirement) == nil {
             let hostBinary = BrowserNativeHost.installedBinary(home: account.home)
             if let hostBinary, !Paths.exists(hostBinary) {

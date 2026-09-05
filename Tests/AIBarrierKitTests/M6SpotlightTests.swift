@@ -223,4 +223,37 @@ final class M6SpotlightTests: XCTestCase {
         XCTAssertEqual(events.filter { $0.kind == "spotlight-excluded" }.count, 1,
                        "the check is latched per folder, not repeated every poll")
     }
+    /// review9-2: a folder the watcher itself locked mode 000 cannot take a marker yet. Latching
+    /// that failure would leave the folder unexcluded — and `doctor` failing — forever.
+    func testWatcherRetriesTheMarkerAfterTheFolderBecomesWritableAgain() throws {
+        let root = try scratch("watcher-retry")
+        let folder = root + "/Private"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(folder, 0), 0)
+        addTeardownBlock { chmod(folder, 0o755) }
+        let config = Config(folders: [ProtectedFolder(path: folder)], tools: [])
+        let sink = EventSink(notify: false)
+        sink.quiet = true
+        var events: [Event] = []
+        sink.onEmit = { events.append($0) }
+        let watcher = Watcher(config: config, sink: sink)
+        watcher.snapshot = { _ in [] }
+        watcher.folderExists = { _ in true }
+        watcher.browserManifestRefresh = {}
+
+        watcher.tick()
+        watcher.tick()
+
+        XCTAssertFalse(Paths.exists(folder + "/" + SpotlightProtection.marker))
+        XCTAssertEqual(events.filter { $0.kind == "error" }.count, 1,
+                       "a folder that cannot take the marker is reported once, not every poll")
+
+        XCTAssertEqual(chmod(folder, 0o755), 0)
+        watcher.tick()
+
+        XCTAssertTrue(Paths.exists(folder + "/" + SpotlightProtection.marker),
+                      "the repair must be retried once the folder is writable again")
+        XCTAssertEqual(events.filter { $0.kind == "spotlight-excluded" }.count, 1)
+        XCTAssertFalse(Doctor.spotlightAndIntelligenceChecks(config: config).contains { $0.verdict == .fail })
+    }
 }

@@ -474,7 +474,7 @@ public enum Doctor {
                 writer = "the root daemon, whose plist names no --user (it predates this) so it writes its own state dir"
             }
         } else {
-            writerWrites = Paths.browserManifestPath
+            writerWrites = BrowserNativeHost.resolvedStateDir(home: account.home) + "/browser-manifest.json"
             writer = "the watcher"
         }
 
