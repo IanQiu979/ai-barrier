@@ -232,6 +232,13 @@ func cmdBrowser(_ o: Options) {
     case "native-host":
         do {
             _ = try NativeMessage.read(from: .standardInput)
+            // An absent manifest is not "nothing to protect": it is the barrier never having run
+            // here, or a daemon writing somewhere this host cannot see. Answering ok with an empty
+            // list would teach the extension that the barrier works here and classify every upload
+            // against nothing.
+            guard Paths.exists(Paths.browserManifestPath) else {
+                throw BarrierError.message("no protected hash manifest at \(Paths.browserManifestPath); run `ai-barrier browser refresh` (a root install needs `sudo ai-barrier install --system` so the daemon writes this account's manifest)")
+            }
             let manifest = try BrowserHashManifest.load()
             let response: [String: Any] = [
                 "blockedHashes": manifest.blockedHashes.sorted(),

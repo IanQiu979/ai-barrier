@@ -390,6 +390,10 @@ public enum Doctor {
             let name = "Spotlight (\(item.name))"
             if item.isVault && !isMounted(item.folder) {
                 out.append(Check(.pass, name, "vault is unmounted; no plaintext volume exists for Spotlight to index (primary boundary)"))
+            } else if !Paths.isDirectory(item.folder) {
+                // The watcher tolerates and skips a configured folder whose volume is not mounted;
+                // doctor must not fail on it and prescribe a repair that cannot run.
+                out.append(Check(.info, name, "\(item.folder) is not present right now (unmounted volume?); its indexing exclusion will be checked when it returns"))
             } else if SpotlightProtection.isApplied(to: item) {
                 let mechanism = item.indexing == .noIndexSuffix ? ".noindex suffix" : ".metadata_never_index marker"
                 out.append(Check(.pass, name, "\(mechanism) is present; this prevents indexing, not direct file access"))
@@ -405,33 +409,62 @@ public enum Doctor {
         return out
     }
 
-    /// The browser boundary spans two processes with different environments: the watcher writes
-    /// the hash manifest, and Chrome launches the native messaging host as the login user with no
-    /// `AI_BARRIER_HOME`. The host therefore only ever reads `~/.ai-barrier/browser-manifest.json`,
-    /// so a daemon writing anywhere else means the extension blocks nothing while everything else
-    /// reports healthy. That divergence is exactly what this check names.
+    /// The login user named in the installed daemon's argv, which is what decides where a root
+    /// watcher writes the captain's artefacts. A plist written before `--user` existed has none.
+    static func daemonCaptain(layout: SystemLayout, contents: (String) -> Data?) -> String? {
+        guard let data = contents(layout.daemonPlistPath),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let arguments = plist["ProgramArguments"] as? [String],
+              let flag = arguments.firstIndex(of: "--user"), flag + 1 < arguments.count else { return nil }
+        return arguments[flag + 1]
+    }
+
+    /// The browser boundary spans two processes with different environments: something writes the
+    /// hash manifest, and Chrome launches the native messaging host with no environment at all. If
+    /// those two resolve different files the extension blocks nothing while every other status
+    /// output looks healthy — so this check resolves both the way each side really resolves it and
+    /// compares them, rather than settling for "a file exists somewhere".
     public static func browserChecks(layout: SystemLayout, account: Account,
                                      exists: (String) -> Bool = Paths.exists,
-                                     isReadable: (String) -> Bool = { access($0, R_OK) == 0 }) -> [Check] {
+                                     isReadable: (String) -> Bool = { access($0, R_OK) == 0 },
+                                     contents: @escaping (String) -> Data? = { FileManager.default.contents(atPath: $0) },
+                                     lookup: (String) -> Account? = Account.lookup(name:)) -> [Check] {
         var out: [Check] = []
         let name = "browser manifest"
-        let hostReads = Paths.browserManifestPath(home: account.home)
-        let daemonState = layout.stateDir + "/browser-manifest.json"
         let host = BrowserNativeHost.manifestPath(home: account.home)
-        if !exists(host) {
+        let installed = BrowserNativeHost.installedManifestPath(home: account.home, contents: contents)
+        let hostReads = installed ?? Paths.stateDir(home: account.home) + "/browser-manifest.json"
+        if let installed {
+            out.append(Check(.pass, "browser native host", "\(host) (reads \(installed))"))
+        } else {
             out.append(Check(.info, "browser native host",
                              "not registered with Chrome; `ai-barrier browser install --extension <BrowserExtension>` as \(account.name)"))
-        } else {
-            out.append(Check(.pass, "browser native host", "\(host) (reads \(hostReads))"))
         }
-        if layout.isInstalled && exists(daemonState) && !exists(hostReads) {
-            out.append(Check(.fail, name, "the root daemon wrote \(daemonState), but Chrome's native messaging host reads \(hostReads), which does not exist — the browser upload boundary is blocking nothing. Re-run `sudo ai-barrier install --system` so the daemon knows the login user."))
-        } else if exists(hostReads) && !isReadable(hostReads) {
-            out.append(Check(.fail, name, "\(hostReads) is not readable by \(account.name), so Chrome's native messaging host answers with no blocked hashes"))
-        } else if exists(hostReads) {
-            out.append(Check(.pass, name, hostReads))
+
+        let writerWrites: String
+        let writer: String
+        if layout.isInstalled {
+            if let captain = daemonCaptain(layout: layout, contents: contents),
+               let resolved = lookup(captain) {
+                writerWrites = Paths.browserManifestPath(home: resolved.home)
+                writer = "the root daemon (--user \(captain))"
+            } else {
+                writerWrites = layout.stateDir + "/browser-manifest.json"
+                writer = "the root daemon, whose plist names no --user (it predates this) so it writes its own state dir"
+            }
         } else {
-            out.append(Check(.info, name, "no protected hashes recorded yet; run `ai-barrier browser refresh`"))
+            writerWrites = Paths.browserManifestPath
+            writer = "the watcher"
+        }
+
+        if Paths.realpath(writerWrites) != Paths.realpath(hostReads) {
+            out.append(Check(.fail, name, "\(writer) writes \(writerWrites), but Chrome's native messaging host reads \(hostReads) — the browser upload boundary is not being updated. \(layout.isInstalled ? "Re-run `sudo ai-barrier install --system`" : "Re-run `ai-barrier browser install --extension <BrowserExtension>`") so both agree."))
+        } else if !exists(hostReads) {
+            out.append(Check(.info, name, "no protected hashes recorded yet at \(hostReads); run `ai-barrier browser refresh`"))
+        } else if !isReadable(hostReads) {
+            out.append(Check(.fail, name, "\(hostReads) is not readable by \(account.name), so Chrome's native messaging host cannot answer with the blocked hashes"))
+        } else {
+            out.append(Check(.pass, name, "\(writer) writes and the native host reads \(hostReads)"))
         }
         return out
     }

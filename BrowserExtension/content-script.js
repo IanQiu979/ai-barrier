@@ -83,8 +83,16 @@
       // A Chrome update can invalidate the extension context mid-page, which rejects here rather
       // than returning an unreachable-host state; consult the durable marker directly so that
       // failure is still a regression to fail closed on.
-      const stored = await chrome.storage.local.get(['everConfigured']).catch(() => ({}));
-      if (stored?.everConfigured) {
+      // `chrome.storage.local.get` *throws synchronously* with "Extension context invalidated" in
+      // exactly this scenario, so a promise .catch never runs and the exception would escape,
+      // eating the upload with no banner and no replay.
+      let stored = {};
+      try {
+        stored = (await chrome.storage.local.get(['everConfigured'])) || {};
+      } catch (storageError) {
+        stored = {};
+      }
+      if (stored.everConfigured) {
         banner(`AI Barrier blocked this upload: protection was configured on this machine but is now unreachable (${error}).`);
         return;
       }

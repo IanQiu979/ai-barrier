@@ -151,10 +151,14 @@ public final class NetworkNoticeMonitor {
         guard config.enabled else { return }
         if let lastPoll, instant.timeIntervalSince(lastPoll) < TimeInterval(config.pollIntervalSec) { return }
         lastPoll = instant
+        let hitByPid = Dictionary(hits.filter { $0.tool.mode != .off }.map { ($0.process.pid, $0) },
+                                  uniquingKeysWith: { first, _ in first })
+        // `lsof` is a subprocess on the watcher's tick thread and routinely takes hundreds of ms on
+        // a busy machine. With no catalogued tool running its whole result would be discarded, so
+        // never pay for it: the locked poll is what detects an offender.
+        guard !hitByPid.isEmpty else { seen.removeAll(); return }
         do {
             let sockets = try connections()
-            let hitByPid = Dictionary(hits.filter { $0.tool.mode != .off }.map { ($0.process.pid, $0) },
-                                      uniquingKeysWith: { first, _ in first })
             let relevant = sockets.filter { hitByPid[$0.pid] != nil }
             guard !relevant.isEmpty else { seen.removeAll(); failureReported = false; return }
             let table = addressTable(at: instant, sink: sink)

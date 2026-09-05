@@ -124,18 +124,21 @@ public enum BrowserProtection {
                     folders[id] = old.folderHashes[id] ?? []
                     continue
                 }
-                do { folders[id] = try hashes(in: item.folder, cache: cache) }
-                catch {
-                    folders[id] = old.folderHashes[id] ?? []
-                    failures.append("\(item.folder): \(error)")
-                }
+                let scan = scan(folder: item.folder, cache: cache)
+                // A file nobody could read must not blank out the rest of the folder, and it must
+                // not freeze the folder either: keep everything just hashed *and* everything known
+                // before, so content added after the bad file appeared is still blocked.
+                folders[id] = scan.failures.isEmpty
+                    ? scan.hashes.sorted()
+                    : scan.hashes.union(old.folderHashes[id] ?? []).sorted()
+                for failure in scan.failures { failures.append("\(item.folder): \(failure)") }
             }
             let next = BrowserHashManifest(updatedAt: Date(), folderHashes: folders,
                                            allowedHashes: old.allowedHashes)
             try next.save(path: path)
             if let owner { adopt(path: path, owner: owner) }
             if !failures.isEmpty {
-                throw BarrierError.message("kept the last known protected hashes for \(failures.count) unreadable folder(s); the browser boundary still blocks them — \(failures.joined(separator: "; "))")
+                throw BarrierError.message("\(failures.count) protected path(s) could not be read; every hash already known is still blocked, but content behind them is not covered — \(failures.joined(separator: "; "))")
             }
             return next
         }
@@ -175,33 +178,37 @@ public enum BrowserProtection {
         }
     }
 
-    /// Throws rather than returning a short list whenever any part of the tree could not be read:
-    /// `FileManager.enumerator` skips unreadable directories silently, which would otherwise look
-    /// exactly like a folder with no files in it.
-    private static func hashes(in folder: String, cache: BrowserHashCache) throws -> [String] {
+    /// Everything that could be hashed, plus every path that could not. `FileManager.enumerator`
+    /// skips unreadable directories silently, which would otherwise look exactly like a folder with
+    /// no files in it, so failures are collected rather than swallowed — and collected rather than
+    /// thrown, so one root-owned file cannot blank out (or freeze) the whole folder.
+    static func scan(folder: String, cache: BrowserHashCache) -> (hashes: Set<String>, failures: [String]) {
         guard access(folder, R_OK | X_OK) == 0 else {
-            throw BarrierError.message("cannot read protected folder for browser hashes: \(folder) (\(String(cString: strerror(errno))))")
+            return ([], ["cannot read protected folder \(folder) (\(String(cString: strerror(errno))))"])
         }
         let root = URL(fileURLWithPath: folder, isDirectory: true)
         let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey]
-        var unreadable: Error?
+        var failures: [String] = []
         guard let enumerator = FileManager.default.enumerator(
             at: root, includingPropertiesForKeys: keys, options: [],
             errorHandler: { url, error in
-                unreadable = BarrierError.message("could not read \(url.path): \(error)")
-                return false
+                failures.append("could not read \(url.path): \(error)")
+                return true
             }) else {
-            throw BarrierError.message("cannot enumerate protected folder for browser hashes: \(folder)")
+            return ([], ["cannot enumerate protected folder \(folder)"])
         }
         var result = Set<String>()
         for case let url as URL in enumerator {
             if url.lastPathComponent == SpotlightProtection.marker { continue }
-            let values = try url.resourceValues(forKeys: Set(keys))
-            if values.isSymbolicLink == true || values.isRegularFile != true { continue }
-            result.insert(try cache.hash(file: url.path))
+            do {
+                let values = try url.resourceValues(forKeys: Set(keys))
+                if values.isSymbolicLink == true || values.isRegularFile != true { continue }
+                result.insert(try cache.hash(file: url.path))
+            } catch {
+                failures.append("could not hash \(url.path): \(error)")
+            }
         }
-        if let unreadable { throw unreadable }
-        return result.sorted()
+        return (result, failures)
     }
 }
 
@@ -268,6 +275,22 @@ public enum BrowserNativeHost {
 
     public static func manifestPath(home: String = Paths.home) -> String {
         manifestDir(home: home) + "/\(name).json"
+    }
+
+    /// Which manifest the *installed* host really reads. Chrome gives it no environment, so
+    /// `install` bakes `AI_BARRIER_HOME` into the wrapper; anything diagnosing the boundary has to
+    /// resolve the path the same way rather than assuming the stock one.
+    public static func installedManifestPath(home: String = Paths.home,
+                                             contents: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String? {
+        guard let declaration = contents(manifestPath(home: home)),
+              let object = try? JSONSerialization.jsonObject(with: declaration) as? [String: Any],
+              let wrapperPath = object["path"] as? String,
+              let wrapper = contents(wrapperPath).map({ String(decoding: $0, as: UTF8.self) }) else { return nil }
+        for line in wrapper.split(whereSeparator: \.isNewline) where line.hasPrefix("export AI_BARRIER_HOME=") {
+            let value = line.dropFirst("export AI_BARRIER_HOME=".count).trimmingCharacters(in: CharacterSet(charactersIn: "'"))
+            if !value.isEmpty { return Paths.expand(value, home: home) + "/browser-manifest.json" }
+        }
+        return Paths.browserManifestPath(home: home)
     }
 
     public static func manifestData(hostPath: String) throws -> Data {

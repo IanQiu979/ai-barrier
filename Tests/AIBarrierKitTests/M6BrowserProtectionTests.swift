@@ -172,6 +172,52 @@ final class M6BrowserProtectionTests: XCTestCase {
         XCTAssertEqual(try BrowserHashManifest.load(path: manifestPath).blockedHashes, before)
     }
 
+    /// review2-2: an absent manifest is "the barrier never ran here", not "nothing to protect".
+    func testNativeHostRefusesToAnswerWhenNoManifestHasEverBeenWritten() throws {
+        let root = try scratch("native-host-absent")
+        let binary = productsDirectory.appendingPathComponent("ai-barrier").path
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binary), "CLI not built")
+
+        let absent = try nativeHostReply(binary: binary, stateDir: root + "/empty")
+        XCTAssertNotNil(absent["error"], "a missing manifest must be an error, not an ok empty list")
+        XCTAssertEqual(absent["blockedHashes"] as? [String], [])
+
+        let folder = root + "/Private"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        try Data("protected\n".utf8).write(to: URL(fileURLWithPath: folder + "/a.txt"))
+        try BrowserProtection.refresh(config: Config(folders: [ProtectedFolder(path: folder)], tools: []),
+                                      path: root + "/written/browser-manifest.json")
+
+        let present = try nativeHostReply(binary: binary, stateDir: root + "/written")
+        XCTAssertNil(present["error"])
+        XCTAssertEqual(present["blockedHashes"] as? [String],
+                       [try BrowserProtection.sha256(file: folder + "/a.txt")])
+    }
+
+    private var productsDirectory: URL {
+        Bundle(for: type(of: self)).bundleURL.deletingLastPathComponent()
+    }
+
+    /// Speaks Chrome's stdio framing to the real `browser native-host` command and decodes its reply.
+    private func nativeHostReply(binary: String, stateDir: String) throws -> [String: Any] {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = ["browser", "native-host"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["AI_BARRIER_HOME"] = stateDir
+        process.environment = environment
+        let input = Pipe(), output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        try input.fileHandleForWriting.write(contentsOf: NativeMessage.frame(Data(#"{"request":"manifest"}"#.utf8)))
+        try input.fileHandleForWriting.close()
+        let raw = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: try NativeMessage.unframe(raw)) as? [String: Any])
+    }
+
     /// review-1: unchanged bytes are stat'd, not re-hashed, on every watcher cadence.
     func testRepeatedRefreshHashesOnlyChangedFiles() throws {
         let root = try scratch("cache")
@@ -207,27 +253,128 @@ final class M6BrowserProtectionTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: layout.stateDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(atPath: (layout.daemonPlistPath as NSString).deletingLastPathComponent,
                                                 withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: URL(fileURLWithPath: layout.daemonPlistPath))
+        try Data(SystemInstall.daemonPlist(layout: layout, captain: account.name).utf8)
+            .write(to: URL(fileURLWithPath: layout.daemonPlistPath))
+        _ = try BrowserNativeHost.install(binary: root + "/ai-barrier",
+                                          stateDir: account.home + "/.ai-barrier", home: account.home)
         try BrowserHashManifest(folderHashes: ["id": [String(repeating: "c", count: 64)]])
             .save(path: layout.stateDir + "/browser-manifest.json")
 
-        let diverged = Doctor.browserChecks(layout: layout, account: account)
-        XCTAssertTrue(diverged.contains { $0.verdict == .fail && $0.name == "browser manifest" },
-                      "doctor must name the daemon/native-host manifest split: \(diverged.map(\.line))")
+        // The daemon names the captain, so it writes their home — which is what the host reads.
+        let agreed = Doctor.browserChecks(layout: layout, account: account, lookup: { _ in account })
+        XCTAssertFalse(agreed.contains { $0.verdict == .fail }, agreed.map(\.line).joined(separator: "\n"))
 
-        try BrowserHashManifest().save(path: Paths.browserManifestPath(home: account.home))
-        let agreed = Doctor.browserChecks(layout: layout, account: account)
-        XCTAssertFalse(agreed.contains { $0.verdict == .fail })
+        // A daemon whose plist predates `--user` writes /var/db instead: nothing reaches Chrome.
+        try Data(SystemInstall.daemonPlist(layout: layout, captain: nil).utf8)
+            .write(to: URL(fileURLWithPath: layout.daemonPlistPath))
+        let diverged = Doctor.browserChecks(layout: layout, account: account, lookup: { _ in account })
+
+        XCTAssertTrue(diverged.contains { $0.verdict == .fail && $0.name == "browser manifest" },
+                      diverged.map(\.line).joined(separator: "\n"))
     }
 
-    func testSystemDaemonPlistNamesTheCaptainSoTheWatcherCanWriteTheirManifest() {
+    func testSystemDaemonPlistNamesTheCaptainSoTheWatcherCanWriteTheirManifest() throws {
         let layout = SystemLayout.harness(root: "/tmp/m6-harness")
-        let arguments = SystemInstall.daemonPlist(layout: layout, captain: "captain")
+        let data = Data(SystemInstall.daemonPlist(layout: layout, captain: "captain").utf8)
 
-        XCTAssertTrue(arguments.contains("<string>--user</string>"))
-        XCTAssertTrue(arguments.contains("<string>captain</string>"))
+        let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        let arguments = try XCTUnwrap(plist["ProgramArguments"] as? [String])
+        let flag = try XCTUnwrap(arguments.firstIndex(of: "--user"))
+
+        XCTAssertEqual(arguments[flag + 1], "captain")
+        XCTAssertEqual(arguments.first, layout.binaryPath)
+        XCTAssertEqual(Doctor.daemonCaptain(layout: layout, contents: { _ in data }), "captain")
         XCTAssertEqual(Paths.browserManifestPath(home: "/Users/captain"),
                        "/Users/captain/.ai-barrier/browser-manifest.json")
+    }
+
+    /// review2-1: one unreadable file must not blank out, or freeze, the whole folder.
+    func testAnUnreadableFileNeitherClearsNorFreezesTheRestOfTheFolder() throws {
+        let root = try scratch("partial")
+        let folder = root + "/Private"
+        let manifestPath = root + "/browser-manifest.json"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let readable = folder + "/readable.txt"
+        let sealed = folder + "/sealed.txt"
+        try Data("readable\n".utf8).write(to: URL(fileURLWithPath: readable))
+        try Data("sealed\n".utf8).write(to: URL(fileURLWithPath: sealed))
+        let config = Config(folders: [ProtectedFolder(path: folder)], tools: [])
+        let sealedHash = try BrowserProtection.sha256(file: sealed)
+        _ = try BrowserProtection.refresh(config: config, path: manifestPath)
+
+        XCTAssertEqual(chmod(sealed, 0), 0)
+        addTeardownBlock { chmod(sealed, 0o644) }
+
+        // Content added while the bad file sits there must still become protected.
+        let added = folder + "/merger-terms.txt"
+        try Data("added after the bad file appeared\n".utf8).write(to: URL(fileURLWithPath: added))
+        XCTAssertThrowsError(try BrowserProtection.refresh(config: config, path: manifestPath))
+
+        let blocked = try BrowserHashManifest.load(path: manifestPath).blockedHashes
+        XCTAssertTrue(blocked.contains(try BrowserProtection.sha256(file: added)),
+                      "a file added after an unreadable sibling must still be blocked")
+        XCTAssertTrue(blocked.contains(try BrowserProtection.sha256(file: readable)))
+        XCTAssertTrue(blocked.contains(sealedHash), "the unreadable file keeps its last known hash")
+    }
+
+    func testUnreadableSubdirectoryStillHashesItsReadableSiblings() throws {
+        let root = try scratch("partial-tree")
+        let folder = root + "/Private"
+        let sealedDir = folder + "/Sealed"
+        try FileManager.default.createDirectory(atPath: sealedDir, withIntermediateDirectories: true)
+        let sibling = folder + "/sibling.txt"
+        try Data("sibling\n".utf8).write(to: URL(fileURLWithPath: sibling))
+        try Data("inside\n".utf8).write(to: URL(fileURLWithPath: sealedDir + "/inside.txt"))
+        XCTAssertEqual(chmod(sealedDir, 0), 0)
+        addTeardownBlock { chmod(sealedDir, 0o755) }
+
+        let scan = BrowserProtection.scan(folder: folder, cache: BrowserHashCache())
+
+        XCTAssertFalse(scan.failures.isEmpty, "the unreadable subdirectory must be reported")
+        XCTAssertTrue(scan.hashes.contains(try BrowserProtection.sha256(file: sibling)),
+                      "a sibling of an unreadable directory must still be hashed")
+    }
+
+    /// review2-3: an in-place upgrade leaves a stale plist and a leftover manifest, so *both* files
+    /// exist. Existence is not agreement.
+    func testDoctorFailsWhenBothManifestsExistButTheDaemonUpdatesTheWrongOne() throws {
+        let root = try scratch("doctor-stale-plist")
+        let layout = SystemLayout.harness(root: root)
+        let account = Account(name: "captain", uid: 501, gid: 20, home: root + "/Users/captain")
+        let stateDir = account.home + "/.ai-barrier"
+        try FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: layout.stateDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: (layout.daemonPlistPath as NSString).deletingLastPathComponent,
+                                                withIntermediateDirectories: true)
+        try BrowserHashManifest().save(path: stateDir + "/browser-manifest.json")
+        try BrowserHashManifest().save(path: layout.stateDir + "/browser-manifest.json")
+        _ = try BrowserNativeHost.install(binary: root + "/ai-barrier", stateDir: stateDir, home: account.home)
+        try Data(SystemInstall.daemonPlist(layout: layout, captain: nil).utf8)
+            .write(to: URL(fileURLWithPath: layout.daemonPlistPath))
+
+        let checks = Doctor.browserChecks(layout: layout, account: account, lookup: { _ in account })
+
+        XCTAssertTrue(checks.contains { $0.verdict == .fail && $0.name == "browser manifest" },
+                      "both files existing must not read as healthy: \(checks.map(\.line))")
+    }
+
+    func testDoctorFollowsTheStateDirBakedIntoTheInstalledNativeHost() throws {
+        let root = try scratch("doctor-baked-home")
+        let home = root + "/Users/captain"
+        let custom = root + "/scratch-state"
+        try FileManager.default.createDirectory(atPath: custom, withIntermediateDirectories: true)
+        setenv("AI_BARRIER_HOME", custom, 1)
+        addTeardownBlock { unsetenv("AI_BARRIER_HOME") }
+        _ = try BrowserNativeHost.install(binary: root + "/ai-barrier", stateDir: custom, home: home)
+        try BrowserHashManifest().save(path: custom + "/browser-manifest.json")
+
+        let account = Account(name: "captain", uid: getuid(), gid: getgid(), home: home)
+        let checks = Doctor.browserChecks(layout: SystemLayout.harness(root: root), account: account,
+                                          lookup: { _ in account })
+
+        XCTAssertEqual(BrowserNativeHost.installedManifestPath(home: home), custom + "/browser-manifest.json")
+        XCTAssertTrue(checks.contains { $0.verdict == .pass && $0.detail.contains(custom) },
+                      "doctor must report on the manifest the installed host really reads: \(checks.map(\.line))")
     }
 
     func testNativeHostWrapperCarriesTheStateDirChromeWillNotHave() throws {
