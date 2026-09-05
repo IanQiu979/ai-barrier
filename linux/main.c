@@ -10,7 +10,7 @@
 extern char **environ;
 
 static void usage(FILE *f) {
-    fprintf(f, "AI Barrier %s (Linux)\nusage: ai-barrier <init|status|run|watch|version> [options]\n", AIB_VERSION);
+    fprintf(f, "AI Barrier %s (Linux)\nusage: ai-barrier <init|status|run|watch|user|grant|revoke|version> [options]\n", AIB_VERSION);
 }
 
 static const char *value(int argc, char **argv, const char *name) {
@@ -104,6 +104,16 @@ static int cmd_run(int argc, char **argv) {
     if (tool_id) for (size_t i = 0; i < cfg.tool_count; i++) if (!strcmp(tool_id, cfg.tools[i].id)) tool = &cfg.tools[i];
     if (tool_id && !tool) { fprintf(stderr, "ai-barrier: unknown tool %s\n", tool_id); return 1; }
     enum aib_mode mode = tool ? tool->mode : AIB_BLOCK;
+    if (mode == AIB_BLOCK && cfg.agent_user[0]) {
+        char **args = calloc((size_t)(argc - pi + 8), sizeof *args);
+        if (!args) return 1;
+        int j = 0;
+        args[j++] = "sudo"; args[j++] = "-n"; args[j++] = "-H"; args[j++] = "-u";
+        args[j++] = cfg.agent_user; args[j++] = "--"; args[j++] = real;
+        for (int i = pi + 1; i < argc; i++) args[j++] = argv[i];
+        execvp("sudo", args);
+        fprintf(stderr, "ai-barrier: exec sudo: %s\n", strerror(errno)); return 1;
+    }
     if (mode == AIB_BLOCK && aib_landlock_apply(&cfg, err, sizeof err)) {
         fprintf(stderr, "ai-barrier: Landlock refused launch: %s\n", err); return 1;
     }
@@ -129,5 +139,8 @@ int main(int argc, char **argv) {
         if (rc) fprintf(stderr, "ai-barrier: %s\n", err);
         return rc ? 1 : 0;
     }
+    if (!strcmp(argv[1], "user")) return aib_user_command(argc, argv, value(argc, argv, "--config"));
+    if (!strcmp(argv[1], "grant") || !strcmp(argv[1], "revoke"))
+        return aib_grant_command(argc, argv, value(argc, argv, "--config"), !strcmp(argv[1], "revoke"));
     usage(stderr); return 2;
 }
