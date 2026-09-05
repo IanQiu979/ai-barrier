@@ -146,7 +146,9 @@ public final class NetworkNoticeMonitor {
             // blind to an endpoint is the failure mode this monitor exists to avoid.
             for (endpoint, previous) in self.resolved where next[endpoint] == nil { next[endpoint] = previous }
             self.resolved = next
-            if !next.isEmpty { self.resolvedAt = instant }
+            // Stamped even when every lookup failed: otherwise an offline machine re-sweeps all
+            // endpoints on every poll forever, because the table never stops looking stale.
+            self.resolvedAt = instant
             self.resolving = false
             // `EventSink` is unsynchronized and the watcher's tick thread emits into it, so this
             // queue must never call it. Stash the failure; `poll` reports it on the tick thread.

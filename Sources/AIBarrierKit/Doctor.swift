@@ -433,7 +433,9 @@ public enum Doctor {
                                      exists: (String) -> Bool = Paths.exists,
                                      isReadable: (String) -> Bool = { access($0, R_OK) == 0 },
                                      contents: @escaping (String) -> Data? = { FileManager.default.contents(atPath: $0) },
-                                     lookup: (String) -> Account? = Account.lookup(name:)) -> [Check] {
+                                     lookup: (String) -> Account? = Account.lookup(name:),
+                                     config: Config? = nil,
+                                     now: () -> Date = Date.init) -> [Check] {
         var out: [Check] = []
         let name = "browser manifest"
         let host = BrowserNativeHost.manifestPath(home: account.home)
@@ -444,10 +446,13 @@ public enum Doctor {
         // registered that is upload blocking silently switched off, not a healthy install.
         let retirementPath = (hostReads as NSString).deletingLastPathComponent + "/browser-retired.json"
         if let retirement = contents(retirementPath).flatMap({ try? JSONDecoder().decode(BrowserRetirement.self, from: $0) }) {
-            if exists(host) {
-                out.append(Check(.fail, "browser retirement", "\(retirementPath) tells the extension AI Barrier was uninstalled (announced \(retirement.retiredAt)), so it blocks nothing — while the native host is still registered. Run `ai-barrier browser install --extension <BrowserExtension>` to cancel it, or `ai-barrier browser uninstall` to finish removing the host."))
-            } else {
+            let advice = "Run `ai-barrier browser install --extension <BrowserExtension>` to cancel it, or `ai-barrier browser uninstall` to finish removing the host."
+            if !exists(host) {
                 out.append(Check(.info, "browser retirement", "AI Barrier's browser boundary was retired (\(retirement.retiredAt)); `ai-barrier browser install --extension <BrowserExtension>` turns it back on"))
+            } else if now().timeIntervalSince(retirement.retiredAt) > abandonedRetirementAfter {
+                out.append(Check(.fail, "browser retirement", "\(retirementPath) has told the extension AI Barrier was uninstalled since \(retirement.retiredAt) and the native host is still registered, so nothing is being blocked. \(advice)"))
+            } else {
+                out.append(Check(.warn, "browser retirement", "a retirement announced \(retirement.retiredAt) is in progress, so the extension is not blocking uploads. \(advice)"))
             }
         }
         if let installed {
@@ -481,9 +486,21 @@ public enum Doctor {
             out.append(Check(.fail, name, "\(hostReads) is not readable by \(account.name), so Chrome's native messaging host cannot answer with the blocked hashes"))
         } else {
             out.append(Check(.pass, name, "\(writer) writes and the native host reads \(hostReads)"))
+            // A folder with no entry at all was never successfully scanned. That is not the same as
+            // a folder with nothing in it, and only the former means those files are unprotected.
+            if let config,
+               let manifest = contents(hostReads).flatMap({ try? JSONDecoder().decode(BrowserHashManifest.self, from: $0) }) {
+                let unscanned = config.folders.filter { manifest.folderHashes[BrowserProtection.folderID(for: $0.folder)] == nil }
+                if !unscanned.isEmpty {
+                    out.append(Check(.warn, "browser coverage", "never successfully hashed, so their contents are not blocked in the browser: \(unscanned.map(\.name).joined(separator: ", ")). Run `ai-barrier browser refresh` (a locked or unreadable folder must be readable first)."))
+                }
+            }
         }
         return out
     }
+
+    /// After this long an unfinished retirement is an abandoned one, not a teardown in progress.
+    static let abandonedRetirementAfter: TimeInterval = 7 * 24 * 60 * 60
 
     public static func run(config: Config?, layout: SystemLayout, account: Account) -> [Check] {
         var out = systemChecks(layout: layout, account: account, config: config)
@@ -496,7 +513,7 @@ public enum Doctor {
                                   systemDaemonInstalled: layout.isInstalled,
                                   identity: { Installers.launcherIdentity(ofExecutable: $0, stateDir: Paths.stateDir(home: account.home)) },
                                   barrierReachable: { LauncherInvocation(barrier: $0, toolId: "").resolvedBarrier(home: account.home) != nil })
-            out += browserChecks(layout: layout, account: account)
+            out += browserChecks(layout: layout, account: account, config: c)
         } else {
             out.append(Check(.warn, "config", "no user config; `ai-barrier init --folder <path>`"))
         }

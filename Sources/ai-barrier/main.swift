@@ -201,7 +201,12 @@ func cmdBrowser(_ o: Options) {
             let native = BrowserNativeHost.manifestPath()
             print("  native host       \(Paths.exists(native) ? native : "not installed — `ai-barrier browser install --extension <BrowserExtension>`")")
             if let retirement = BrowserRetirement.load() {
-                print("  retirement        announced \(retirement.retiredAt)\(retirement.acknowledgedAt == nil ? "; not yet picked up by the extension — open a configured AI page, then re-run `ai-barrier browser uninstall`" : "; acknowledged — re-run `ai-barrier browser uninstall` to remove the host")")
+                print("  retirement        announced \(retirement.retiredAt)")
+                if retirement.acknowledgedAt == nil {
+                    print("                    not yet picked up — open a configured AI page in every Chrome profile running the extension, then `ai-barrier browser uninstall`")
+                } else {
+                    print("                    acknowledged by one Chrome profile (the host cannot see the others); open the rest, then `ai-barrier browser uninstall`")
+                }
             }
         } catch { fail("\(error)") }
     case "grant", "revoke":
@@ -251,7 +256,8 @@ func cmdBrowser(_ o: Options) {
         if existing == nil && !purge && Paths.exists(declaration) {
             do { try BrowserRetirement(retiredAt: Date()).save() } catch { fail("\(error)") }
             print("announced retirement to the AI Barrier extension; the native host stays registered until it is picked up.")
-            print("  1. open any configured AI page (or the extension's options page) once, so the extension clears its blocking state")
+            print("  1. open a configured AI page (or the extension's options page) once in EVERY Chrome profile that runs the extension,")
+            print("     so each one clears its blocking state — the durable flag is per profile, this host declaration is shared")
             print("  2. re-run `ai-barrier browser uninstall` to remove the native messaging host")
             print("`ai-barrier browser uninstall --purge` skips step 1, which leaves the extension refusing uploads until it is reset from its options page.")
         } else {
@@ -265,6 +271,10 @@ func cmdBrowser(_ o: Options) {
             removed.forEach { print("removed \($0)") }
             if purge && existing?.acknowledgedAt == nil {
                 print("NOTE: the extension never acknowledged the retirement. If it still refuses uploads, reset it from its options page.")
+            } else if existing?.acknowledgedAt != nil {
+                // The host cannot enumerate Chrome profiles: one acknowledgement is one profile.
+                print("NOTE: the acknowledgement came from one Chrome profile. Any other profile running the extension that")
+                print("      never saw the retirement will keep refusing uploads; reset those from the extension's options page.")
             }
         }
     case "native-host":
@@ -272,12 +282,13 @@ func cmdBrowser(_ o: Options) {
             _ = try NativeMessage.read(from: .standardInput)
             // Retirement is announced while this host is still registered precisely so the
             // extension can be told to stop failing closed before its only channel disappears.
-            if let retirement = BrowserRetirement.acknowledge() {
+            if let retirement = BrowserRetirement.load() {
                 let response: [String: Any] = [
                     "retired": true, "blockedHashes": [String](),
                     "retiredAt": ISO8601DateFormatter().string(from: retirement.retiredAt)
                 ]
                 try NativeMessage.write(JSONSerialization.data(withJSONObject: response), to: .standardOutput)
+                BrowserRetirement.recordAcknowledgement()
                 return
             }
             // An absent manifest is not "nothing to protect": it is the barrier never having run
@@ -621,18 +632,26 @@ func cmdUninstall(_ o: Options) {
     let layout = systemLayout
     guard layout.isInstalled || Paths.exists(layout.binaryPath) else { print("no system install at \(layout.daemonPlistPath)"); return }
     let account = Account.invoking().flatMap { $0.uid == 0 ? nil : $0 } ?? o.values["user"].flatMap(Account.lookup(name:))
+    // Announce the retirement while the binary the native host wrapper execs and the host
+    // declaration are both still intact: after `SystemInstall.uninstall` the wrapper may point at
+    // a deleted binary, and an announcement nothing can serve strands the extension fail-closed.
+    if let account {
+        let retirement = Paths.browserRetirementPath(home: account.home)
+        if Paths.exists(BrowserNativeHost.manifestPath(home: account.home)), BrowserRetirement.load(path: retirement) == nil {
+            let hostBinary = BrowserNativeHost.installedBinary(home: account.home)
+            if let hostBinary, !Paths.exists(hostBinary) {
+                print("  browser  the Chrome native host points at \(hostBinary), which is missing, so nothing can tell the extension")
+                print("           AI Barrier is gone; as \(account.name), reset it from the extension's options page.")
+            } else if (try? BrowserRetirement(retiredAt: Date()).save(path: retirement)) != nil {
+                chown(retirement, account.uid, account.gid)
+                print("  browser  announced retirement to the AI Barrier Chrome extension; as \(account.name), open a configured AI page")
+                print("           once in every Chrome profile running it, then run `ai-barrier browser uninstall`")
+            }
+        }
+    }
     do {
         let r = try SystemInstall.uninstall(layout: layout, account: account)
         r.lines.forEach { print("  " + $0) }
-        if let account {
-            let retirement = Paths.browserRetirementPath(home: account.home)
-            if Paths.exists(BrowserNativeHost.manifestPath(home: account.home)), BrowserRetirement.load(path: retirement) == nil {
-                if (try? BrowserRetirement(retiredAt: Date()).save(path: retirement)) != nil {
-                    chown(retirement, account.uid, account.gid)
-                    print("  browser  announced retirement to the AI Barrier Chrome extension; as \(account.name), open a configured AI page once then run `ai-barrier browser uninstall`")
-                }
-            }
-        }
         if account == nil { print("  (no login user known; pass --user <login> to also remove the notify agent)") }
         if !r.problems.isEmpty { fail("\(r.problems.count) folder\(r.problems.count == 1 ? "" : "s") could not be restored; see above") }
     } catch { fail("\(error)") }

@@ -224,8 +224,9 @@ final class M6BrowserProtectionTests: XCTestCase {
     }
 
     /// review5-1: a retirement record makes the host answer "retired" forever, so it can never be
-    /// left in place while everything else reports healthy.
-    func testDoctorFailsWhileARetirementIsPendingWithTheHostStillRegistered() throws {
+    /// left in place while everything else reports healthy. review6-4: while the documented
+    /// two-step teardown is in progress that is a warning, not a failing exit code.
+    func testDoctorReportsAPendingRetirementWithTheHostStillRegistered() throws {
         let root = try scratch("retirement-doctor")
         let layout = SystemLayout.harness(root: root)
         let account = Account(name: "captain", uid: getuid(), gid: getgid(), home: root + "/Users/captain")
@@ -238,13 +239,12 @@ final class M6BrowserProtectionTests: XCTestCase {
 
         try BrowserRetirement(retiredAt: Date()).save(path: Paths.browserRetirementPath(home: account.home))
         let pending = Doctor.browserChecks(layout: layout, account: account, lookup: { _ in account })
-        XCTAssertTrue(pending.contains { $0.verdict == .fail && $0.name == "browser retirement" },
+        XCTAssertTrue(pending.contains { $0.verdict == .warn && $0.name == "browser retirement" },
                       "an announced-but-unfinished retirement must not read as healthy: \(pending.map(\.line))")
 
         // Finishing the teardown is a legitimate end state, not a failure.
         _ = BrowserNativeHost.deregister(stateDir: stateDir, home: account.home)
         let finished = Doctor.browserChecks(layout: layout, account: account, lookup: { _ in account })
-        XCTAssertFalse(finished.contains { $0.verdict == .fail && $0.name == "browser retirement" })
         XCTAssertTrue(finished.contains { $0.verdict == .info && $0.name == "browser retirement" })
     }
 
@@ -286,6 +286,108 @@ final class M6BrowserProtectionTests: XCTestCase {
         XCTAssertEqual((Paths.browserRetirementPath as NSString).deletingLastPathComponent,
                        (Paths.browserManifestPath as NSString).deletingLastPathComponent,
                        "the host reads both out of one state dir; the writer must not diverge")
+    }
+
+    /// review6-1: a delivery that never reached Chrome must not read as acknowledged, because the
+    /// acknowledgement is what unlocks deregistering the host.
+    func testRetirementIsOnlyAcknowledgedAfterTheHostActuallyAnswers() throws {
+        let root = try scratch("retirement-ack")
+        let binary = productsDirectory.appendingPathComponent("ai-barrier").path
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: binary), "CLI not built")
+        let stateDir = root + "/state"
+        let record = stateDir + "/browser-retired.json"
+        try BrowserRetirement(retiredAt: Date()).save(path: record)
+        XCTAssertNil(BrowserRetirement.load(path: record)?.acknowledgedAt)
+
+        // Merely loading the record (what the host does before writing) must not stamp it.
+        XCTAssertNil(BrowserRetirement.load(path: record)?.acknowledgedAt)
+
+        let reply = try nativeHostReply(binary: binary, stateDir: stateDir)
+        XCTAssertEqual(reply["retired"] as? Bool, true)
+        let acknowledged = try XCTUnwrap(BrowserRetirement.load(path: record)?.acknowledgedAt)
+
+        // A second profile connecting later must not move the stamp: it records the first delivery.
+        _ = try nativeHostReply(binary: binary, stateDir: stateDir)
+        XCTAssertEqual(BrowserRetirement.load(path: record)?.acknowledgedAt, acknowledged)
+    }
+
+    /// review6-2: a folder that has never been hashed must stay absent, not be recorded as empty.
+    func testNeverScannedFolderIsAbsentFromTheManifestRatherThanEmpty() throws {
+        let root = try scratch("never-scanned")
+        let folder = root + "/Private"
+        let manifestPath = root + "/browser-manifest.json"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        try Data("secret\n".utf8).write(to: URL(fileURLWithPath: folder + "/a.txt"))
+        XCTAssertEqual(chmod(folder, 0), 0)
+        addTeardownBlock { chmod(folder, 0o755) }
+        let config = Config(folders: [ProtectedFolder(path: folder)], tools: [])
+        let id = BrowserProtection.folderID(for: folder)
+
+        XCTAssertThrowsError(try BrowserProtection.refresh(config: config, path: manifestPath))
+
+        let manifest = try BrowserHashManifest.load(path: manifestPath)
+        XCTAssertNil(manifest.folderHashes[id],
+                     "unreadable-on-first-scan must not be recorded as a folder with nothing to protect")
+
+        // Doctor names it rather than reporting a healthy, fully covered install.
+        let account = Account(name: "captain", uid: getuid(), gid: getgid(), home: root + "/Users/captain")
+        let stateDir = account.home + "/.ai-barrier"
+        try FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(atPath: manifestPath, toPath: stateDir + "/browser-manifest.json")
+        setenv("AI_BARRIER_HOME", stateDir, 1)
+        addTeardownBlock { unsetenv("AI_BARRIER_HOME") }
+        _ = try BrowserNativeHost.install(binary: root + "/ai-barrier", stateDir: stateDir, home: account.home)
+        let checks = Doctor.browserChecks(layout: SystemLayout.harness(root: root), account: account,
+                                          lookup: { _ in account }, config: config)
+        XCTAssertFalse(checks.contains { $0.verdict == .fail }, checks.map(\.line).joined(separator: "\n"))
+
+        XCTAssertTrue(checks.contains { $0.verdict == .warn && $0.name == "browser coverage" },
+                      "a never-scanned folder must be reported: \(checks.map(\.line))")
+
+        XCTAssertEqual(chmod(folder, 0o755), 0)
+        _ = try BrowserProtection.refresh(config: config, path: manifestPath)
+        XCTAssertEqual(try BrowserHashManifest.load(path: manifestPath).folderHashes[id],
+                       [try BrowserProtection.sha256(file: folder + "/a.txt")])
+    }
+
+    /// review6-4: the documented two-step teardown window is a transition, not a failure.
+    func testAnInProgressRetirementWarnsButAnAbandonedOneFails() throws {
+        let root = try scratch("retirement-age")
+        let layout = SystemLayout.harness(root: root)
+        let account = Account(name: "captain", uid: getuid(), gid: getgid(), home: root + "/Users/captain")
+        let stateDir = account.home + "/.ai-barrier"
+        try FileManager.default.createDirectory(atPath: stateDir, withIntermediateDirectories: true)
+        try BrowserHashManifest().save(path: stateDir + "/browser-manifest.json")
+        _ = try BrowserNativeHost.install(binary: root + "/ai-barrier", stateDir: stateDir, home: account.home)
+        let announced = Date(timeIntervalSince1970: 1_000_000)
+        try BrowserRetirement(retiredAt: announced).save(path: Paths.browserRetirementPath(home: account.home))
+
+        let inProgress = Doctor.browserChecks(layout: layout, account: account, lookup: { _ in account },
+                                              now: { announced.addingTimeInterval(60) })
+        let warning = try XCTUnwrap(inProgress.first { $0.name == "browser retirement" })
+        XCTAssertEqual(warning.verdict, .warn, "a teardown in progress must not exit doctor non-zero")
+
+        let abandoned = Doctor.browserChecks(layout: layout, account: account, lookup: { _ in account },
+                                             now: { announced.addingTimeInterval(Doctor.abandonedRetirementAfter + 60) })
+        XCTAssertEqual(try XCTUnwrap(abandoned.first { $0.name == "browser retirement" }).verdict, .fail)
+    }
+
+    /// review6-3: nothing can announce a retirement once the wrapper's exec target is gone.
+    func testInstalledBinaryIsReadableFromTheWrapperSoAMissingHostCanBeDetected() throws {
+        let root = try scratch("wrapper-binary")
+        let stateDir = root + "/state"
+        let binary = root + "/bin/ai-barrier"
+        try FileManager.default.createDirectory(atPath: root + "/bin", withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: URL(fileURLWithPath: binary))
+        _ = try BrowserNativeHost.install(binary: binary, stateDir: stateDir, home: root)
+
+        XCTAssertEqual(BrowserNativeHost.installedBinary(home: root), binary)
+        XCTAssertTrue(Paths.exists(try XCTUnwrap(BrowserNativeHost.installedBinary(home: root))))
+
+        try FileManager.default.removeItem(atPath: binary)
+        XCTAssertEqual(BrowserNativeHost.installedBinary(home: root), binary)
+        XCTAssertFalse(Paths.exists(try XCTUnwrap(BrowserNativeHost.installedBinary(home: root))),
+                       "uninstall must be able to see that the announcement could not be served")
     }
 
     func testDeregisterRemovesBothTheDeclarationAndTheWrapperItPointsAt() throws {

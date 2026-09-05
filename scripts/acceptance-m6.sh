@@ -200,11 +200,16 @@ echo "  [PASS] offline manifest import remains available as a fallback"
 # headless page has nobody to answer the dialog; the phrase gate and the handler are the real
 # subjects here. This runs last: after it, this profile no longer blocks anything.
 assert_eval "RESET_REFUSED_WITHOUT_PHRASE" "async () => {await chrome.storage.local.set({everConfigured:true,blockedHashes:['$PROTECTED_HASH']});window.confirm=()=>true;const input=document.getElementById('reset-phrase'),button=document.getElementById('reset');input.value='not the phrase';input.dispatchEvent(new Event('input',{bubbles:true}));button.click();await new Promise(r=>setTimeout(r,300));const after=await chrome.storage.local.get(['everConfigured','blockedHashes']);return after.everConfigured===true&&Array.isArray(after.blockedHashes)?'RESET_REFUSED_WITHOUT_PHRASE':JSON.stringify(after)}"
-echo "  [PASS] options-page reset refuses without the typed confirmation phrase"
+echo "  [PASS] options-page reset leaves its button disabled without the typed confirmation phrase"
+
+# The disabled button alone proves nothing about the handler's own guard: force it enabled so the
+# in-handler phrase check is the only thing that can refuse.
+assert_eval "RESET_HANDLER_REFUSED_WITHOUT_PHRASE" "async () => {await chrome.storage.local.set({everConfigured:true,blockedHashes:['$PROTECTED_HASH']});window.confirm=()=>true;const input=document.getElementById('reset-phrase'),button=document.getElementById('reset');input.value='not the phrase';input.dispatchEvent(new Event('input',{bubbles:true}));button.disabled=false;button.click();await new Promise(r=>setTimeout(r,300));const after=await chrome.storage.local.get(['everConfigured','blockedHashes']);return after.everConfigured===true&&Array.isArray(after.blockedHashes)?'RESET_HANDLER_REFUSED_WITHOUT_PHRASE':JSON.stringify(after)}"
+echo "  [PASS] options-page reset handler itself refuses a wrong phrase even when the button is enabled"
 
 assert_eval "RESET_CLEARED_PROTECTION" "async () => {window.confirm=()=>true;const input=document.getElementById('reset-phrase'),button=document.getElementById('reset');input.value=AIBarrierCore.RESET_PHRASE;input.dispatchEvent(new Event('input',{bubbles:true}));if(button.disabled)return 'button still disabled after typing the phrase';button.click();await new Promise(r=>setTimeout(r,500));const after=await chrome.storage.local.get(['everConfigured','blockedHashes','protectionLog']);const logged=(after.protectionLog||[]).some(e=>e.event==='manual-reset');return after.everConfigured===undefined&&after.blockedHashes===undefined&&logged?'RESET_CLEARED_PROTECTION':JSON.stringify(after)}"
 echo "  [PASS] options-page reset cleared the durable state and recorded it in the protection log"
 
 available_kb=$(df -Pk "$ROOT" | awk 'NR==2 {print $4}')
 [ "$available_kb" -gt "$minimum_kb" ] || { echo "disk floor breached during acceptance"; exit 1; }
-echo "M6 browser acceptance passed: 13 checks"
+echo "M6 browser acceptance passed: 14 checks"

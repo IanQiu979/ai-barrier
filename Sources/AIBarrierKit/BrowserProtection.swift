@@ -142,9 +142,16 @@ public enum BrowserProtection {
                 // A file nobody could read must not blank out the rest of the folder, and it must
                 // not freeze the folder either: keep everything just hashed *and* everything known
                 // before, so content added after the bad file appeared is still blocked.
-                folders[id] = scan.failures.isEmpty
-                    ? scan.hashes.sorted()
-                    : scan.hashes.union(old.folderHashes[id] ?? []).sorted()
+                if scan.failures.isEmpty {
+                    folders[id] = scan.hashes.sorted()
+                } else if let known = old.folderHashes[id] {
+                    folders[id] = scan.hashes.union(known).sorted()
+                } else if !scan.hashes.isEmpty {
+                    folders[id] = scan.hashes.sorted()
+                }
+                // Otherwise the folder has never been scanned successfully and nothing was readable
+                // now: leaving it out of the map keeps "we could not look" distinguishable from
+                // "there is nothing here", which an empty array would not be.
                 for failure in scan.failures { failures.append("\(item.folder): \(failure)") }
             }
             cache.pruneUntouched()
@@ -257,14 +264,16 @@ public struct BrowserRetirement: Codable, Equatable {
         try? FileManager.default.removeItem(atPath: path)
     }
 
-    /// Called by the native host once it has actually handed the retirement to the extension.
+    /// Called by the native host *after* the retirement has actually reached a Chrome profile.
+    /// Stamping before the framed write succeeds would let a failed delivery look like a
+    /// completed one, and the record is what gates deregistering the host.
     @discardableResult
-    public static func acknowledge(path: String = Paths.browserRetirementPath, at instant: Date = Date()) -> BrowserRetirement? {
+    public static func recordAcknowledgement(path: String = Paths.browserRetirementPath,
+                                             at instant: Date = Date()) -> BrowserRetirement? {
         guard var record = load(path: path) else { return nil }
-        if record.acknowledgedAt == nil {
-            record.acknowledgedAt = instant
-            try? record.save(path: path)
-        }
+        guard record.acknowledgedAt == nil else { return record }
+        record.acknowledgedAt = instant
+        try? record.save(path: path)
         return record
     }
 }
@@ -337,12 +346,30 @@ public enum BrowserNativeHost {
     /// Which manifest the *installed* host really reads. Chrome gives it no environment, so
     /// `install` bakes `AI_BARRIER_HOME` into the wrapper; anything diagnosing the boundary has to
     /// resolve the path the same way rather than assuming the stock one.
-    public static func installedManifestPath(home: String = Paths.home,
-                                             contents: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String? {
+    /// The binary the installed wrapper `exec`s. Nothing can be announced to the extension once
+    /// this is gone, however healthy the rest of the registration looks.
+    public static func installedBinary(home: String = Paths.home,
+                                       contents: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String? {
+        guard let wrapper = wrapperScript(home: home, contents: contents) else { return nil }
+        for line in wrapper.split(whereSeparator: \.isNewline) where line.hasPrefix("exec ") {
+            let rest = line.dropFirst("exec ".count)
+            guard let open = rest.firstIndex(of: "'"),
+                  let close = rest[rest.index(after: open)...].firstIndex(of: "'") else { return nil }
+            return String(rest[rest.index(after: open)..<close])
+        }
+        return nil
+    }
+
+    private static func wrapperScript(home: String, contents: (String) -> Data?) -> String? {
         guard let declaration = contents(manifestPath(home: home)),
               let object = try? JSONSerialization.jsonObject(with: declaration) as? [String: Any],
-              let wrapperPath = object["path"] as? String,
-              let wrapper = contents(wrapperPath).map({ String(decoding: $0, as: UTF8.self) }) else { return nil }
+              let wrapperPath = object["path"] as? String else { return nil }
+        return contents(wrapperPath).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    public static func installedManifestPath(home: String = Paths.home,
+                                             contents: (String) -> Data? = { FileManager.default.contents(atPath: $0) }) -> String? {
+        guard let wrapper = wrapperScript(home: home, contents: contents) else { return nil }
         for line in wrapper.split(whereSeparator: \.isNewline) where line.hasPrefix("export AI_BARRIER_HOME=") {
             let value = line.dropFirst("export AI_BARRIER_HOME=".count).trimmingCharacters(in: CharacterSet(charactersIn: "'"))
             if !value.isEmpty { return Paths.expand(value, home: home) + "/browser-manifest.json" }

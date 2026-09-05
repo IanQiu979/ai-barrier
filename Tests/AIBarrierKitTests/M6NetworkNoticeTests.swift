@@ -121,6 +121,32 @@ final class M6NetworkNoticeTests: XCTestCase {
         XCTAssertEqual(events.filter { $0.kind == "network-notice" }.count, 1)
     }
 
+    /// review6-6: an offline machine must not re-sweep every endpoint on every poll forever.
+    func testATotallyFailedResolutionSweepStillHonoursTheTTL() {
+        var sweeps = 0
+        let monitor = NetworkNoticeMonitor(
+            config: NetworkNoticeConfig(enabled: true, pollIntervalSec: 0, endpoints: ["api.openai.com"]),
+            connections: { [LsofConnection(pid: 10, remoteAddress: "104.18.7.192")] },
+            resolve: { _ in sweeps += 1; throw BarrierError.message("offline") }
+        )
+        monitor.resolveTTL = 60
+        let hit = ToolMatcher.Hit(process: ProcessRecord(pid: 10, ppid: 1, uid: 501, name: "codex", path: "/usr/bin/codex"),
+                                  tool: ToolSpec(id: "codex", name: "Codex", mode: .block))
+        let sink = EventSink(notify: false)
+        sink.quiet = true
+
+        for second in 0..<5 {
+            monitor.poll(hits: [hit], sink: sink, at: Date(timeIntervalSince1970: TimeInterval(second)))
+            monitor.waitForPendingResolution()
+        }
+        XCTAssertEqual(sweeps, 1, "a failed sweep must still start the TTL clock")
+
+        monitor.poll(hits: [hit], sink: sink, at: Date(timeIntervalSince1970: 61))
+        monitor.waitForPendingResolution()
+
+        XCTAssertEqual(sweeps, 2, "and the TTL must still expire so the monitor retries")
+    }
+
     func testPollDoesNotBlockTheTickThreadOnASlowResolver() {
         let started = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
