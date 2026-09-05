@@ -91,6 +91,8 @@ public enum Installers {
     public static let launcherConfigPathKey = "AIBarrierConfigPath"
     public static let launcherHomeKey = "AIBarrierHome"
 
+    public static func launcherBundleIdentifier(toolId: String) -> String { "dev.ai-barrier.launcher.\(toolId)" }
+
     public static func launcherHelperPath(barrier: String) -> String {
         (barrier as NSString).deletingLastPathComponent + "/ai-barrier-launcher"
     }
@@ -154,7 +156,7 @@ public enum Installers {
         var info: [String: Any] = [
             "CFBundleName": displayName,
             "CFBundleDisplayName": displayName,
-            "CFBundleIdentifier": "dev.ai-barrier.launcher.\(tool.id)",
+            "CFBundleIdentifier": launcherBundleIdentifier(toolId: tool.id),
             "CFBundleExecutable": "launch",
             "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": "0.1",
@@ -398,30 +400,39 @@ public enum Installers {
 
     /// True when `path` is the executable of a wrapper bundle *this* installer created.
     ///
-    /// Both halves are intrinsic to the bundle, never relative to whoever is asking: the marker key
-    /// (which only `installLauncher` writes) and proof that the executable really is a copy of the
-    /// `ai-barrier-launcher` helper sibling of the `ai-barrier` the bundle points at. A tool cannot
-    /// escape matching by copying the keys into its own plist — it would have to run our helper,
-    /// which does nothing but re-enter the barrier. The root daemon scans other users' homes, so a
-    /// launcher-directory comparison against `Paths.home` would silently stop excluding the
-    /// captain's wrappers there and fire the block action on the launch they are routing.
+    /// Every part of this is intrinsic to the bundle and stable across releases, never relative to
+    /// whoever is asking and never pinned to one build: the plist marker keys and bundle identifier
+    /// `installLauncher` writes, plus the launcher helper's own compiled-in marker in the running
+    /// executable. Comparing the executable against the *currently installed* helper instead would
+    /// stop recognising every wrapper the moment `ai-barrier` is upgraded — the wrapper's copy is
+    /// made once at install time — and a Homebrew upgrade even moves the recorded helper out from
+    /// under it. Comparing against `Paths.home + "/Applications"` fails the same way for the root
+    /// daemon, whose home is `/var/root` while it scans the captain's processes. Either miss ends
+    /// the same way: the watcher treats the barrier's own wrapper as the tool escaping it and fires
+    /// the block action on the launch the wrapper is routing into the barrier.
     public static func isBarrierLauncherExecutable(_ path: String,
-                                                   sameFile: (String, String) -> Bool = filesHaveIdenticalContents) -> Bool {
+                                                   executableIsHelper: (String) -> Bool = executableCarriesHelperMarker) -> Bool {
         guard let bundle = enclosingAppBundle(ofExecutable: path), let info = appInfo(bundle) else { return false }
         guard info[launcherMarkerKey] as? Bool == true || info[takeoverMarkerKey] as? Bool == true,
-              info[launcherToolIDKey] is String,
-              let barrier = info[launcherBarrierPathKey] as? String else { return false }
-        return sameFile(path, launcherHelperPath(barrier: barrier))
+              let toolId = info[launcherToolIDKey] as? String,
+              info["CFBundleIdentifier"] as? String == launcherBundleIdentifier(toolId: toolId),
+              info[launcherBarrierPathKey] is String else { return false }
+        return executableIsHelper(path)
     }
 
-    public static func filesHaveIdenticalContents(_ a: String, _ b: String) -> Bool {
-        let fm = FileManager.default
-        guard let sizeA = (try? fm.attributesOfItem(atPath: a))?[.size] as? NSNumber,
-              let sizeB = (try? fm.attributesOfItem(atPath: b))?[.size] as? NSNumber,
-              sizeA == sizeB,
-              let dataA = try? Data(contentsOf: URL(fileURLWithPath: a), options: .mappedIfSafe),
-              let dataB = try? Data(contentsOf: URL(fileURLWithPath: b), options: .mappedIfSafe) else { return false }
-        return dataA == dataB
+    /// The marker every build of `ai-barrier-launcher` carries (it prints it on demand, so it is
+    /// always in the binary). Copying the plist keys is not enough to be mistaken for the barrier's
+    /// wrapper; the process has to be running the helper, which does nothing but re-enter the
+    /// barrier.
+    public static let launcherHelperMarker = "ai-barrier-launcher-helper:dev.ai-barrier.launcher:1"
+
+    /// Set on the helper to make it print `launcherHelperMarker` and exit.
+    public static let launcherIdentityEnvVar = "AI_BARRIER_LAUNCHER_IDENTITY"
+
+    public static func executableCarriesHelperMarker(_ path: String) -> Bool {
+        guard let needle = launcherHelperMarker.data(using: .utf8),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else { return false }
+        return data.range(of: needle) != nil
     }
 
     public static func isBarrierLauncherProcess(_ p: ProcessRecord) -> Bool {

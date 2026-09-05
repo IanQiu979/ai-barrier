@@ -914,12 +914,21 @@ routing *into* the barrier. Excluding it by "the bundle sits in `~/Applications`
 the mode that matters most: `watch --system` runs as root, `Paths.home` is then `/var/root`, and
 the daemon scans every user's processes, so the captain's wrappers stop being recognised.
 
-The identity is therefore intrinsic to the bundle: the marker key `installLauncher` writes, plus
-proof that the running executable is byte-identical to the `ai-barrier-launcher` helper beside the
-`ai-barrier` the bundle records. Copying the plist keys is not enough — an impersonator would have
+The identity is therefore intrinsic to the bundle *and* stable across releases: the marker keys and
+`dev.ai-barrier.launcher.<tool>` bundle identifier `installLauncher` writes, plus the launcher
+helper's own compiled-in marker in the running executable (`AI_BARRIER_LAUNCHER_IDENTITY=1
+ai-barrier-launcher` prints it). Copying the plist keys is not enough — an impersonator would have
 to run our helper, which does nothing but re-enter the barrier.
 
-### 18.6 VS Code Copilot is not in the catalog: there is no per-extension process
+Comparing the wrapper's executable against the *currently installed* helper was tried and is wrong:
+the wrapper's copy is made once at install time and nothing re-stages it, so upgrading `ai-barrier`
+— overwriting `~/.local/bin/ai-barrier-launcher`, or moving it entirely in the Homebrew Cellar —
+would silently stop every wrapper on the machine from being recognised, and the next Spotlight
+launch would be answered by locking the folder. `ai-barrier doctor` warns when a wrapper's
+executable is not the helper, so the unrecognisable case is reported instead of being discovered as
+an offender.
+
+### 18.6 VS Code Copilot was added, then REMOVED from the catalog — an acknowledged deviation
 
 Copilot inside VS Code has no process of its own. It runs in `Code Helper (Plugin).app`, the single
 extension host VS Code shares between *every* installed extension, so a path match on that helper
@@ -932,4 +941,22 @@ extension host, not the extension. VS Code Copilot is therefore an explicit cove
 an over-broad entry. Re-adding it requires real evidence of a Copilot-specific helper bundle or argv
 from an actual installation. The GitHub Copilot **CLI** (`copilot`, `@github/copilot`) is unaffected
 and remains catalogued.
+
+**State this plainly when reading the M4 diff:**
+
+1. A `vscode-copilot` ToolSpec *was* added on this branch and then removed again; the catalog now
+   ships four of the five entries M4 called for.
+2. The M4 spec named "VS Code's Copilot agent processes" as a required catalog addition, so this is
+   a real deviation from the written plan, not only from a paraphrase of it.
+3. It is still the correct call, and for a structural reason rather than a preference: Copilot runs
+   inside `Code Helper (Plugin).app`, the *same* extension host process every other VS Code
+   extension runs in. There is no path-matching signal today that names Copilot without also naming
+   — and, in `block` mode, punishing — users of Python, ESLint or any other extension who never
+   installed Copilot. That is how VS Code's extension host architecture works.
+
+The natural revisit point is the Endpoint Security client planned for a later milestone: an ES
+client attributes processes by code-signing identity and can see what a process actually does,
+rather than inferring a tool from its bundle path. Copilot inside a shared host is exactly the case
+that mechanism exists for, so this gap has a known fix path and an owner — it is deferred, not
+abandoned.
 

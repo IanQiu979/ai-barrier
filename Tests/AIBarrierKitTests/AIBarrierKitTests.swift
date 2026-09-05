@@ -506,12 +506,18 @@ final class InstallerTests: XCTestCase {
 
     /// An `ai-barrier` with its `ai-barrier-launcher` sibling, the layout every wrapper records and
     /// the barrier verifies a wrapper's executable against.
+    /// Stands in for a compiled `ai-barrier-launcher`: different bytes per build, and every build
+    /// carries the marker the barrier identifies its own wrapper by.
+    private func helperBinary(build: String) -> String {
+        "compiled-launcher-helper build \(build)\n" + Installers.launcherHelperMarker + "\n"
+    }
+
     private func installedBarrier(in bin: String) throws -> String {
         try FileManager.default.createDirectory(atPath: bin, withIntermediateDirectories: true)
         let barrier = bin + "/ai-barrier"
         let helper = bin + "/ai-barrier-launcher"
         try "barrier".write(toFile: barrier, atomically: true, encoding: .utf8)
-        try "compiled-launcher-helper".write(toFile: helper, atomically: true, encoding: .utf8)
+        try helperBinary(build: "A").write(toFile: helper, atomically: true, encoding: .utf8)
         chmod(helper, 0o755)
         return barrier
     }
@@ -548,7 +554,7 @@ final class InstallerTests: XCTestCase {
         let barrier = bin + "/ai-barrier"
         let helper = bin + "/ai-barrier-launcher"
         try "barrier".write(toFile: barrier, atomically: true, encoding: .utf8)
-        try "compiled-launcher-helper".write(toFile: helper, atomically: true, encoding: .utf8)
+        try helperBinary(build: "A").write(toFile: helper, atomically: true, encoding: .utf8)
         chmod(helper, 0o755)
         let fakeApp = dir + "/Fake.app"
         try FileManager.default.createDirectory(atPath: fakeApp + "/Contents/Resources", withIntermediateDirectories: true)
@@ -756,7 +762,7 @@ final class InstallerTests: XCTestCase {
         let barrier = bin + "/ai-barrier"
         let helper = bin + "/ai-barrier-launcher"
         try "barrier".write(toFile: barrier, atomically: true, encoding: .utf8)
-        try "compiled-launcher-helper".write(toFile: helper, atomically: true, encoding: .utf8)
+        try helperBinary(build: "A").write(toFile: helper, atomically: true, encoding: .utf8)
         chmod(helper, 0o755)
         let original = dir + "/Original/Fake.app"
         try makeFakeApp(original)
@@ -861,9 +867,6 @@ final class InstallerTests: XCTestCase {
     /// A takeover wrapper is installed under the tool's own name, so its helper's executable path
     /// carries the tool's `pathPatterns`. Matching it would report the barrier's own wrapper as the
     /// tool running loose and fire the block action on the launch it is routing into the barrier.
-    /// A takeover wrapper is installed under the tool's own name, so its helper's executable path
-    /// carries the tool's `pathPatterns`. Matching it would report the barrier's own wrapper as the
-    /// tool running loose and fire the block action on the launch it is routing into the barrier.
     /// The wrapper here lives under *another* user's home, which is what the root daemon scans:
     /// recognising it must not depend on the home of whichever process is asking.
     func testTheBarriersOwnWrapperIsNeverMatchedAsTheToolItWraps() throws {
@@ -899,6 +902,57 @@ final class InstallerTests: XCTestCase {
                        "the app the wrapper starts is still the monitored tool")
     }
 
+    /// The wrapper's executable is copied once, at install time. Upgrading `ai-barrier` replaces
+    /// the installed helper (Homebrew moves it out from under the recorded path entirely) and never
+    /// re-stages the wrapper, so an identity pinned to the currently installed helper would stop
+    /// recognising every wrapper on the machine after a routine upgrade — and the watcher would
+    /// answer the next Spotlight launch by locking the folder the wrapper is opening.
+    func testWrapperExclusionSurvivesAnAIBarrierUpgrade() throws {
+        let dir = NSTemporaryDirectory() + "aib-wrapper-upgrade-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let bin = dir + "/opt"
+        let barrier = try installedBarrier(in: bin)
+        let original = dir + "/Original/Cursor.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: original,
+                            pathPatterns: ["/Cursor.app/"])
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: barrier,
+                                                     dir: Installers.launchersDir(home: dir + "/Users/captain"),
+                                                     stateDir: dir + "/state",
+                                                     runner: { _ in .init(status: 0, output: "") })
+        let helperProcess = ProcessRecord(pid: 1, ppid: 0, uid: 501, name: "launch",
+                                          path: wrapper + "/Contents/MacOS/launch")
+        XCTAssertNil(ToolMatcher.match(helperProcess, tools: [tool]))
+
+        try helperBinary(build: "B").write(toFile: bin + "/ai-barrier-launcher", atomically: true, encoding: .utf8)
+        XCTAssertNil(ToolMatcher.match(helperProcess, tools: [tool]),
+                     "a new helper build must not turn the installed wrapper into an offender")
+
+        try FileManager.default.removeItem(atPath: bin)
+        XCTAssertNil(ToolMatcher.match(helperProcess, tools: [tool]),
+                     "Homebrew moves the recorded helper path away on upgrade; the wrapper is still ours")
+    }
+
+    /// A wrapper the matcher cannot recognise is the case that ends in a locked folder, so doctor
+    /// has to name it rather than leave it to be discovered as an offender.
+    func testDoctorWarnsAboutAWrapperWhoseExecutableIsNotTheHelper() throws {
+        let dir = NSTemporaryDirectory() + "aib-wrapper-doctor-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let original = dir + "/Original/Fake.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
+        let cfg = Config(protectedFolder: "/tmp/protected", tools: [tool])
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: try installedBarrier(in: dir + "/opt"),
+                                                     dir: dir, stateDir: dir + "/state",
+                                                     runner: { _ in .init(status: 0, output: "") })
+        XCTAssertTrue(Doctor.launcherChecks(config: cfg, dir: dir).isEmpty)
+
+        try "something else entirely".write(toFile: wrapper + "/Contents/MacOS/launch", atomically: true, encoding: .utf8)
+        let checks = Doctor.launcherChecks(config: cfg, dir: dir)
+        XCTAssertEqual(checks.map { $0.verdict }, [.warn])
+        XCTAssertTrue(checks[0].detail.contains("fake"), checks[0].detail)
+    }
+
     /// The plist keys alone would be a bypass: any app could copy them into its own Info.plist, and
     /// park itself in the launcher directory too. Being ours means *being* the launcher helper.
     func testAnAppThatOnlyCopiesTheWrapperKeysIsStillMatched() throws {
@@ -931,7 +985,7 @@ final class InstallerTests: XCTestCase {
         try makeFakeApp(original)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
         let cfg = Config(protectedFolder: "/tmp/protected", tools: [tool])
-        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state",
+        _ = try Installers.installTakeover(tool: tool, barrier: try installedBarrier(in: dir + "/opt"), dir: dir, stateDir: dir + "/state",
                                            runner: { _ in .init(status: 0, output: "") })
         XCTAssertTrue(Doctor.launcherChecks(config: cfg, dir: dir).isEmpty)
     }
@@ -1265,7 +1319,7 @@ final class InstallerTests: XCTestCase {
         try makeFakeApp(original)
         let tool = ToolSpec(id: "fake", name: "Fake", mode: .block, appPath: original)
         let cfg = Config(protectedFolder: "/tmp/protected", tools: [tool])
-        _ = try Installers.installTakeover(tool: tool, barrier: "/opt/ai-barrier", launcherHelper: "/bin/echo", dir: dir, stateDir: dir + "/state",
+        _ = try Installers.installTakeover(tool: tool, barrier: try installedBarrier(in: dir + "/opt"), dir: dir, stateDir: dir + "/state",
                                            runner: { _ in .init(status: 0, output: "") })
 
         XCTAssertTrue(Doctor.launcherChecks(config: cfg, dir: dir, systemDaemonInstalled: false).isEmpty)

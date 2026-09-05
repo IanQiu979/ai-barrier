@@ -192,8 +192,21 @@ public enum Doctor {
     }
 
     public static func launcherChecks(config: Config, dir: String = Installers.launchersDir(),
-                                      systemDaemonInstalled: Bool = false) -> [Check] {
+                                      systemDaemonInstalled: Bool = false,
+                                      isHelper: (String) -> Bool = Installers.executableCarriesHelperMarker) -> [Check] {
         var out: [Check] = []
+        // A wrapper the matcher cannot recognise is the dangerous case: the watcher would read the
+        // barrier's own launch as the tool escaping it and lock the folder. Say so before that.
+        let unrecognised = config.tools.filter { tool in
+            [Installers.takeoverLauncherPath(for: tool, dir: dir), Installers.launcherPath(for: tool, dir: dir)]
+                .contains { Paths.exists($0) && !isHelper($0 + "/Contents/MacOS/launch") }
+        }.map { $0.id }
+        if !unrecognised.isEmpty {
+            out.append(Check(.warn, "launcher wrapper executable",
+                             "\(unrecognised.joined(separator: ", ")): the wrapper's executable is not the ai-barrier launcher helper, "
+                                + "so the watcher would treat its launches as the tool running outside the barrier — "
+                                + "reinstall with `ai-barrier launcher install`"))
+        }
         let missing = config.tools.filter {
             $0.mode != .off && $0.appPath != nil && $0.isInstalled
                 && !Paths.exists(Installers.launcherPath(for: $0, dir: dir))

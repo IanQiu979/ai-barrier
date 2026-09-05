@@ -81,7 +81,7 @@ Publishing is a separate, deliberate act:
    `publish` set to `true`. Only that run calls `gh release create`, and it refuses to publish
    from anything other than a tag ref.
 
-Not covered: **VS Code Copilot**. Copilot has no process of its own — it runs inside
+Not covered: **VS Code Copilot** — an entry for it was added during M4 and then removed. Copilot has no process of its own — it runs inside
 `Code Helper (Plugin).app`, the one extension host VS Code shares with every installed extension —
 so path matching cannot attribute activity to Copilot without also treating an ESLint or Python
 workspace as an AI agent. It is left out rather than shipped over-broad

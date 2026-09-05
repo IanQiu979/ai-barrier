@@ -101,6 +101,13 @@ private final class LauncherDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// The marker the barrier looks for in this binary to tell its own wrapper apart from the tool the
+// wrapper stands in for. Printing it on demand is what keeps it in every build.
+if ProcessInfo.processInfo.environment[Installers.launcherIdentityEnvVar] != nil {
+    print(Installers.launcherHelperMarker)
+    exit(0)
+}
+
 private let info = Bundle.main.infoDictionary ?? [:]
 guard let invocation = LauncherInvocation.from(info: info) else {
     fail(2, "AI Barrier launcher bundle is missing its launch configuration")

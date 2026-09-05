@@ -209,7 +209,16 @@ clear_probe_output
 URL="$SCHEME://launch/probe?source=m4"
 open -g "$URL"
 wait_for_probe_output 'URL scheme launch did not start the takeover wrapper'
+# A GetURL that loses the race against the wrapper's fallback deadline is forwarded as a second
+# launch, so the URL-carrying instance may be the second one to write argv. Wait for it rather
+# than reading whichever instance happened to land first.
 printf '%s\n' "$URL" > "$ROOT/expected-url-argv"
+i=0
+while test "$i" -lt 400; do
+    cmp -s "$ROOT/expected-url-argv" "$ROOT/argv-ProbeMain" && break
+    sleep 0.02
+    i=$((i + 1))
+done
 cmp -s "$ROOT/expected-url-argv" "$ROOT/argv-ProbeMain" || {
     printf 'expected: %s\ngot: %s\n' "$URL" "$(cat "$ROOT/argv-ProbeMain")" >&2
     bad 'GetURL Apple Event did not reach the barriered app unchanged'
