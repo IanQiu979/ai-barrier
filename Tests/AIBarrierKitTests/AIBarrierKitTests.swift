@@ -1056,8 +1056,9 @@ final class InstallerTests: XCTestCase {
     }
 
     /// The plist keys prove nothing — anyone can copy them, park the bundle at the wrapper path, and
-    /// even paste the helper's diagnostic marker into their own executable. Being ours means being
-    /// byte-for-byte the helper this barrier installs, or being written down in its install record.
+    /// even paste the helper's diagnostic marker into their own executable. Being ours means both
+    /// being written down in our own install record *and* the executable's bytes still matching what
+    /// that record proved we installed there.
     func testAnAppThatOnlyCopiesTheWrapperKeysAndMarkerIsStillMatched() throws {
         let dir = NSTemporaryDirectory() + "aib-wrapper-spoof-\(getpid())"
         defer { try? FileManager.default.removeItem(atPath: dir) }
@@ -1089,6 +1090,65 @@ final class InstallerTests: XCTestCase {
         XCTAssertFalse(ours(p))
         XCTAssertEqual(ToolMatcher.match(p, tools: [tool], isBarrierLauncher: ours)?.id, "cursor",
                        "an unprovable bundle stays monitored; it must not be able to opt out of the barrier")
+    }
+
+    /// A record naming a bundle path is not proof by itself: an attacker needs no forgery, only
+    /// write access to a path our own record already advertises, and could overwrite the installed
+    /// executable in place to escape monitoring while leaving the record untouched. Verification
+    /// must fail the instant the bytes no longer match, regardless of what the record still says.
+    func testOverwritingAnInstalledWrapperInPlaceFailsVerificationDespiteAnUntouchedRecord() throws {
+        let dir = NSTemporaryDirectory() + "aib-wrapper-tamper-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let barrier = try installedBarrier(in: dir + "/opt")
+        let state = dir + "/state"
+        let original = dir + "/Original/Cursor.app"
+        try makeFakeApp(original)
+        let tool = ToolSpec(id: "cursor", name: "Cursor", mode: .block, appPath: original,
+                            pathPatterns: ["/Cursor.app/"])
+        let wrapper = try Installers.installTakeover(tool: tool, barrier: barrier, dir: dir, stateDir: state,
+                                                     runner: { _ in .init(status: 0, output: "") })
+        let exe = wrapper + "/Contents/MacOS/launch"
+        let identity: () -> Installers.LauncherIdentity = {
+            Installers.launcherIdentity(ofExecutable: exe, helper: Installers.launcherHelperPath(barrier: barrier), stateDir: state)
+        }
+        XCTAssertEqual(identity(), .verified, "a freshly installed, correctly recorded wrapper verifies")
+
+        try "an attacker's replacement, not our helper".write(toFile: exe, atomically: true, encoding: .utf8)
+
+        XCTAssertEqual(identity(), .unverified,
+                       "the install record still names this exact path, but the bytes it names no longer match — "
+                       + "a record alone must never verify a bundle")
+        let ours = barrierLauncherPredicate(helper: Installers.launcherHelperPath(barrier: barrier), stateDir: state)
+        XCTAssertFalse(ours(ProcessRecord(pid: 1, ppid: 0, uid: 501, name: "launch", path: exe)),
+                       "a tampered wrapper must not keep excluding itself from monitoring")
+    }
+
+    /// The other required half: a bundle that is byte-for-byte the real helper, and carries every
+    /// plist key, but was never actually installed by this barrier — no install record names its
+    /// path — must not verify either. Otherwise anyone who can read the helper off disk could stand
+    /// up a second "wrapper" anywhere and have it excluded from monitoring for free.
+    func testARealHelperCopyAtAnUnrecordedPathDoesNotVerify() throws {
+        let dir = NSTemporaryDirectory() + "aib-wrapper-unrecorded-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let barrier = try installedBarrier(in: dir + "/opt")
+        let state = dir + "/state"
+        let helperPath = Installers.launcherHelperPath(barrier: barrier)
+        let imposter = dir + "/Elsewhere/Cursor.app"
+        try FileManager.default.createDirectory(atPath: imposter + "/Contents/MacOS", withIntermediateDirectories: true)
+        let info: [String: Any] = [
+            Installers.launcherMarkerKey: true,
+            Installers.launcherToolIDKey: "cursor",
+            "CFBundleIdentifier": Installers.launcherBundleIdentifier(toolId: "cursor"),
+            Installers.launcherBarrierPathKey: barrier,
+        ]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: URL(fileURLWithPath: imposter + "/Contents/Info.plist"))
+        try FileManager.default.copyItem(atPath: helperPath, toPath: imposter + "/Contents/MacOS/launch")
+
+        XCTAssertEqual(Installers.launcherIdentity(ofExecutable: imposter + "/Contents/MacOS/launch",
+                                                   helper: helperPath, stateDir: state),
+                       .unverified,
+                       "byte-identical to the real helper is not enough without an install record naming this path")
     }
 
     /// `~/Applications` is where Zed and Windsurf offer to install themselves, and that is exactly

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// PATH shims (`claude`, `cursor`, ...) that re-enter the barrier, and wrapper .app bundles that
@@ -201,11 +202,21 @@ public enum Installers {
     public struct LauncherRecord: Codable, Equatable {
         public var toolId: String
         public var bundlePaths: [String]
+        /// realpath(bundlePath) -> sha256 of the executable this barrier copied in at that path,
+        /// refreshed every time `recordLauncher` runs. This is the proof half of wrapper identity:
+        /// a claimed bundle path is only ours if its bytes still match what we last put there.
+        public var digests: [String: String]
 
-        public init(toolId: String, bundlePaths: [String]) {
+        public init(toolId: String, bundlePaths: [String], digests: [String: String] = [:]) {
             self.toolId = toolId
             self.bundlePaths = bundlePaths
+            self.digests = digests
         }
+    }
+
+    static func sha256Hex(ofFile path: String) -> String? {
+        guard let data = FileManager.default.contents(atPath: path) else { return nil }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     public static func launcherRecordDir(stateDir: String = Paths.stateDir) -> String { stateDir + "/launchers" }
@@ -220,14 +231,23 @@ public enum Installers {
 
     /// Independent processes install and remove launchers, so the per-tool record is read-modify
     /// written under the same file lock the rest of the shared state uses.
+    ///
+    /// The digest is refreshed on every call, even for a bundle path already on record: a reinstall
+    /// copies a new executable into the same path, and identity verification must trust the bytes
+    /// actually installed there now, not whatever was there the first time this path was recorded.
     public static func recordLauncher(toolId: String, bundlePath: String, stateDir: String = Paths.stateDir) throws {
         let path = launcherRecordPath(toolId: toolId, stateDir: stateDir)
         try FileManager.default.createDirectory(atPath: launcherRecordDir(stateDir: stateDir), withIntermediateDirectories: true)
         try StateLock.withFileLock(path) {
-            var paths = launcherRecord(toolId: toolId, stateDir: stateDir)?.bundlePaths ?? []
-            guard !paths.contains(where: { Paths.realpath($0) == Paths.realpath(bundlePath) }) else { return }
-            paths.append(bundlePath)
-            let data = try JSONEncoder().encode(LauncherRecord(toolId: toolId, bundlePaths: paths))
+            var record = launcherRecord(toolId: toolId, stateDir: stateDir) ?? LauncherRecord(toolId: toolId, bundlePaths: [])
+            let real = Paths.realpath(bundlePath)
+            if !record.bundlePaths.contains(where: { Paths.realpath($0) == real }) {
+                record.bundlePaths.append(bundlePath)
+            }
+            if let digest = sha256Hex(ofFile: bundlePath + "/Contents/MacOS/launch") {
+                record.digests[real] = digest
+            }
+            let data = try JSONEncoder().encode(record)
             try data.write(to: URL(fileURLWithPath: path), options: .atomic)
         }
     }
@@ -236,13 +256,15 @@ public enum Installers {
         let path = launcherRecordPath(toolId: toolId, stateDir: stateDir)
         guard Paths.exists(path) else { return }
         try? StateLock.withFileLock(path) {
-            let paths = (launcherRecord(toolId: toolId, stateDir: stateDir)?.bundlePaths ?? [])
-                .filter { Paths.realpath($0) != Paths.realpath(bundlePath) }
-            if paths.isEmpty {
+            guard var record = launcherRecord(toolId: toolId, stateDir: stateDir) else { return }
+            let real = Paths.realpath(bundlePath)
+            record.bundlePaths.removeAll { Paths.realpath($0) == real }
+            record.digests.removeValue(forKey: real)
+            if record.bundlePaths.isEmpty {
                 try? FileManager.default.removeItem(atPath: path)
                 return
             }
-            let data = try JSONEncoder().encode(LauncherRecord(toolId: toolId, bundlePaths: paths))
+            let data = try JSONEncoder().encode(record)
             try data.write(to: URL(fileURLWithPath: path), options: .atomic)
         }
     }
@@ -471,15 +493,22 @@ public enum Installers {
     ///
     /// Claiming to be ours is only the plist half: the marker keys, the `AIBarrierToolID` and the
     /// matching `dev.ai-barrier.launcher.<tool>` bundle identifier, all of which anyone can copy.
-    /// Proof is one of two things that a copy cannot fake:
+    /// Proof requires BOTH halves, never either alone:
     ///
-    /// - the executable is byte-for-byte the `ai-barrier-launcher` beside the `ai-barrier` binary
-    ///   running this check — being identical to our helper *is* being our helper; or
-    /// - one of our own install records in the state dir names this wrapper. We wrote every wrapper
-    ///   down when we installed it — the Dock launcher as well as the takeover wrapper — and an
-    ///   upgrade replaces the installed helper without re-staging either copy, so the record is what
-    ///   keeps a perfectly good wrapper recognisable afterwards (Homebrew even moves the old helper
-    ///   out from under it).
+    /// - one of our own install records in the state dir names this exact bundle path. We wrote
+    ///   every wrapper down when we installed it — the Dock launcher as well as the takeover
+    ///   wrapper; and
+    /// - the executable's bytes match what that record proves we put there: either the helper this
+    ///   `ai-barrier` would install right now (the common case — nothing has changed since
+    ///   install), or the digest the record captured when it was installed (the upgrade case —
+    ///   `ai-barrier` moved on and Homebrew may even have moved the old helper out from under it,
+    ///   but this wrapper's bytes have not changed).
+    ///
+    /// A record naming this path is not proof by itself: an attacker needs no forgery, only write
+    /// access to a path our own record advertises, and could overwrite the executable in place to
+    /// escape monitoring while leaving the record untouched. Matching bytes with no record is
+    /// equally insufficient — a bare copy of the real helper parked at an unrecorded path must not
+    /// verify either. Only both together are proof.
     ///
     /// Neither half may be a path relative to `Paths.home`: the root daemon's home is `/var/root`
     /// while it scans the captain's processes, so `stateDir` is passed in for that case.
@@ -491,10 +520,12 @@ public enum Installers {
               let toolId = info[launcherToolIDKey] as? String,
               info["CFBundleIdentifier"] as? String == launcherBundleIdentifier(toolId: toolId),
               info[launcherBarrierPathKey] is String else { return .foreign }
+        let real = Paths.realpath(bundle)
+        guard let record = launcherRecord(toolId: toolId, stateDir: stateDir),
+              record.bundlePaths.contains(where: { Paths.realpath($0) == real }) else { return .unverified }
         if filesHaveIdenticalContents(path, helper ?? launcherHelperPath(barrier: selfPath())) { return .verified }
-        let ourBundles = (launcherRecord(toolId: toolId, stateDir: stateDir)?.bundlePaths ?? [])
-            + [takeoverRecord(toolId: toolId, stateDir: stateDir)?.wrapperPath].compactMap { $0 }
-        if ourBundles.contains(where: { Paths.realpath($0) == Paths.realpath(bundle) }) { return .verified }
+        if let recordedDigest = record.digests[real], let currentDigest = sha256Hex(ofFile: path),
+           recordedDigest == currentDigest { return .verified }
         return .unverified
     }
 
