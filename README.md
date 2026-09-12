@@ -2,9 +2,10 @@
 
 Keeps local AI agent tools (Claude Code / Claude desktop, Cursor, ChatGPT desktop, Codex CLI,
 Opencode, Qwen Code, Kimi Code, Pi, Gemini CLI, GitHub Copilot CLI, Windsurf, Zed, and Warp's Oz
-agent) out of designated folders on macOS. The SwiftUI app is a
+agent) out of designated folders. On macOS, the SwiftUI app is a
 dark-vault control center for folder state, live access verdicts, tool policy and the audit log;
-the CLI exposes the same `AIBarrierKit` enforcement engine.
+the CLI exposes the same `AIBarrierKit` enforcement engine. On Linux, a native static CLI uses
+Landlock, `/proc`, fanotify, and a separate AI account.
 
 The enforcement question is answered and both answers are shipped.
 
@@ -31,6 +32,10 @@ The enforcement question is answered and both answers are shipped.
   the original app's bundle version changes. LaunchServices registrations are per user, so the root
   daemon from `install --system` cannot do that repair — reassert it yourself with
   `launcher install --takeover` after such an app updates ([FINDINGS §18.4](docs/FINDINGS.md)).
+* **Linux enforcement** (M7): block-mode `ai-barrier run` applies an unprivileged Landlock policy
+  before `execve`, inherited by descendants. The separate-user model is ported with mode-700
+  protected folders and explicit POSIX ACL grants; `/proc` supplies process attribution. Root
+  `watch --system` uses fanotify `FAN_OPEN_PERM` to deny attributed opens.
 * File permissions/ACLs alone **cannot** do this per *process* on macOS, only per *user*; see
   [docs/FINDINGS.md](docs/FINDINGS.md) for the evidence and the limitations of each layer.
 
@@ -44,6 +49,41 @@ cp .build/release/ai-barrier .build/release/ai-barrier-launcher ~/.local/bin/
 swift test                                        # unit tests
 scripts/build-app.sh                              # dist/AI Barrier.app, ad-hoc signed
 ```
+
+### Linux
+
+Requires a C11 compiler and Linux kernel 5.13 or newer for Landlock. Debian/Ubuntu packaging tests
+also use `file`, `dpkg`, `acl`, and `sudo`.
+
+```sh
+make linux                 # build/ai-barrier
+make test                  # scratch-only Linux integration suite
+make linux-static          # statically linked build/ai-barrier
+scripts/package-linux.sh   # static tarball + .deb in dist/
+nix build                  # same static CLI through flake.nix
+```
+
+```sh
+ai-barrier init --folder "$HOME/Private"
+ai-barrier run --tool claude-code -- claude       # Landlock, inherited by children
+ai-barrier watch                                  # /proc detect-and-react fallback
+sudo ai-barrier watch --system                    # fanotify FAN_OPEN_PERM
+sudo ai-barrier user create                       # separate account `ai`
+ai-barrier grant "$HOME/src/project"              # explicit collaboration tree
+```
+
+A block-mode `run` fails closed if Landlock is unavailable. The system watcher needs root with
+`CAP_SYS_ADMIN` (fanotify) and `CAP_SYS_PTRACE` (to attribute other users' processes); the
+`.deb` ships a hardened systemd unit with exactly those, parked until `/etc/ai-barrier/config.json`
+exists. Two Landlock limits are deliberate: names inside a protected folder stay visible
+(`READ_DIR` is not handled, because granting it on a parent would grant it below), and a tool run
+through the barrier cannot create new entries directly in the *parent* of a protected folder
+(`~` for `~/Private`) — existing files there stay writable and sibling folders are unaffected —
+because a create grant on the parent would also apply inside the protected tree. With an agent
+user configured, block-mode `run` delegates to that separate account instead of Landlock, because
+`PR_SET_NO_NEW_PRIVS` (required by Landlock) is incompatible with the setuid `sudo` needs to switch
+users. Run `scripts/acceptance-m7.sh` on the target and compare with the
+[Ubuntu 24.04 LTS VM evidence](docs/evidence/m7-linux-ubuntu.md).
 
 ## Install packages
 
@@ -291,6 +331,12 @@ package directory (`pathPatterns`, checked against the symlink-resolved path too
 processes are visible.
 
 ## What it cannot do (yet)
+
+The M7 Linux evidence is from an Ubuntu 24.04 LTS **VM** running Ubuntu's own kernel, with real
+Claude Code and Codex CLI: Landlock, `/proc`, the AI user, fanotify `FAN_OPEN_PERM` (including the
+shipped systemd unit denying an unprivileged plain-shell launch), the `.deb` and the Nix flake all
+passed there. Physical Ubuntu hardware has not been exercised; that row stays open in
+[the evidence table](docs/evidence/m7-linux-ubuntu.md).
 
 * Stop a tool that was started outside the barrier from reading the folder *before* the watcher's
   next poll. Without the root install it also cannot stop a same-user process from `chmod`-ing the
