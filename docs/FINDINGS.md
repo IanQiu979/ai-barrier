@@ -1050,7 +1050,10 @@ What was tested on this Mac (macOS 15, Apple silicon, ad-hoc-signed binary):
   reports nothing, so a folder locked mode 000 by the watcher during an incident would otherwise
   refresh to zero hashes — silently unprotecting exactly the files under attack. `hashes(in:)`
   checks readability up front, installs an error handler, and `refresh` keeps that folder's last
-  known hashes and raises the failure instead of recording a clean empty result.
+  known hashes and raises the failure instead of recording a clean empty result. A folder with no
+  prior successful scan and nothing readable on this attempt gets no entry at all, rather than an
+  empty one, so `doctor`'s "browser coverage" check can tell "never scanned" apart from "scanned
+  and empty" and warn only about the former.
 * **Fail closed only where the barrier once worked.** The extension keeps a durable
   `everConfigured` marker in `chrome.storage.local`, set the first time a native-host answer or an
   offline import is seen. A profile that has never seen AI Barrier stays permissive (someone who

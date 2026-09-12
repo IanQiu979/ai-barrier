@@ -11,7 +11,7 @@ This file is the project's committed home for project-intrinsic agent knowledge:
 - `scripts/test-packaging.sh` builds and verifies the ad-hoc-signed app bundle and release archives, installs the CLI from a local archive, and renders syntax-checked tap files without launching the GUI. `scripts/package-release.sh` packages one host architecture; `.github/workflows/release.yml` assembles arm64 and x86_64 artifacts.
 - `scripts/acceptance-m4.sh` proves LaunchServices takeover and undo with a headless, uniquely renamed copy of Cursor under `~/Applications`; it never changes the live Cursor registration and removes its scratch copy, wrapper, helpers, and registrations on exit.
 - The unit test `testKernelDeniesSandboxedChild` actually runs `sandbox-exec`; it only passes on macOS.
-- `scripts/acceptance-m6.sh` proves the browser upload boundary (M6) in real headless Chrome; no sudo, no focus, no publishing. It is also the entry point that runs the `BrowserExtension` JS unit tests (`node --test BrowserExtension/tests/core.test.js`), which is where the extension's fail-closed/fail-open invariants live — `swift test` does not cover them. See the M6 acceptance tooling entry under Sharp edges before touching it.
+- `scripts/acceptance-m6.sh` proves the browser upload boundary (M6) in real headless Chrome; no sudo, no focus, no publishing. It is also the entry point that runs the `BrowserExtension` JS unit tests (`node --test BrowserExtension/tests/core.test.js BrowserExtension/tests/content-script.test.js`), which is where the extension's fail-closed/fail-open invariants live — `swift test` does not cover them. See the M6 acceptance tooling entry under Sharp edges before touching it.
 
 ## Sharp edges
 
