@@ -14,6 +14,7 @@
 enum jt { JT_UNDEF, JT_OBJECT, JT_ARRAY, JT_STRING, JT_PRIMITIVE };
 struct token { enum jt type; int start, end, size, parent; };
 
+static void seterr(char *err, size_t n, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void seterr(char *err, size_t n, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
