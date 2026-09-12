@@ -26,6 +26,14 @@ public enum FolderMode: String, Codable, CaseIterable {
     case closedUntilHuman = "closed-until-human"
 }
 
+/// How Spotlight is kept out of a protected folder while its plaintext is present.
+public enum IndexingPolicy: String, Codable, CaseIterable {
+    /// An empty marker inside the directory. This keeps the configured path stable.
+    case metadataNeverIndex = "metadata-never-index"
+    /// Finder/Spotlight's directory-name convention. The configured path itself ends in `.noindex`.
+    case noIndexSuffix = "noindex-suffix"
+}
+
 /// Which human-presence check the Secure Enclave demands before it releases the vault password.
 public enum VaultPresence: String, Codable, CaseIterable {
     /// Touch ID with the fingerprints enrolled at creation time (`.biometryCurrentSet`); re-enrolling
@@ -215,6 +223,35 @@ public struct WatcherConfig: Codable, Equatable {
     }
 }
 
+/// Best-effort observation of catalogued tools talking to known AI services. It never blocks.
+public struct NetworkNoticeConfig: Codable, Equatable {
+    public var enabled: Bool
+    public var pollIntervalSec: Int
+    public var endpoints: [String]
+
+    public static let defaultEndpoints = [
+        "api.anthropic.com", "claude.ai", "api.openai.com", "chatgpt.com",
+        "generativelanguage.googleapis.com", "cloudcode-pa.googleapis.com",
+        "api.githubcopilot.com", "copilot.microsoft.com", "api.perplexity.ai",
+        "api.moonshot.ai", "dashscope.aliyuncs.com"
+    ]
+
+    public init(enabled: Bool = true, pollIntervalSec: Int = 5,
+                endpoints: [String] = NetworkNoticeConfig.defaultEndpoints) {
+        self.enabled = enabled
+        self.pollIntervalSec = pollIntervalSec
+        self.endpoints = endpoints
+    }
+
+    enum CodingKeys: String, CodingKey { case enabled, pollIntervalSec, endpoints }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        pollIntervalSec = try c.decodeIfPresent(Int.self, forKey: .pollIntervalSec) ?? 5
+        endpoints = try c.decodeIfPresent([String].self, forKey: .endpoints) ?? Self.defaultEndpoints
+    }
+}
+
 /// One protected folder and its independent protection mode. Tool policy remains global.
 public struct ProtectedFolder: Codable, Equatable, Identifiable {
     /// Configured path. `~` is preserved on disk and expanded by `folder`.
@@ -222,19 +259,24 @@ public struct ProtectedFolder: Codable, Equatable, Identifiable {
     /// `open-until-ai` (Watch) or `closed-until-human` (Vault).
     public var mode: FolderMode
     public var vault: VaultConfig?
+    /// Spotlight opt-out. Missing in M0-M5 configs, which migrate to the marker policy.
+    public var indexing: IndexingPolicy
 
-    public init(path: String, mode: FolderMode = .openUntilAI, vault: VaultConfig? = nil) {
+    public init(path: String, mode: FolderMode = .openUntilAI, vault: VaultConfig? = nil,
+                indexing: IndexingPolicy = .metadataNeverIndex) {
         self.path = path
         self.mode = mode
         self.vault = vault
+        self.indexing = indexing
     }
 
-    enum CodingKeys: String, CodingKey { case path, mode, vault }
+    enum CodingKeys: String, CodingKey { case path, mode, vault, indexing }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         path = try c.decode(String.self, forKey: .path)
         mode = try c.decodeIfPresent(FolderMode.self, forKey: .mode) ?? .openUntilAI
         vault = try c.decodeIfPresent(VaultConfig.self, forKey: .vault)
+        indexing = try c.decodeIfPresent(IndexingPolicy.self, forKey: .indexing) ?? .metadataNeverIndex
     }
 
     public var folder: String { Paths.expand(path) }
@@ -255,26 +297,30 @@ public struct Config: Codable, Equatable {
     public var folders: [ProtectedFolder]
     public var watcher: WatcherConfig
     public var tools: [ToolSpec]
+    public var network: NetworkNoticeConfig
     /// M3: when set, `run` starts CLI tools as this separate user instead of sandboxing them, and
     /// the watcher treats processes of that user as contained. Written by `ai-barrier user create`.
     public var agentUser: AgentUserConfig?
 
-    public init(folders: [ProtectedFolder], watcher: WatcherConfig = WatcherConfig(), tools: [ToolSpec], agentUser: AgentUserConfig? = nil) {
+    public init(folders: [ProtectedFolder], watcher: WatcherConfig = WatcherConfig(), tools: [ToolSpec],
+                agentUser: AgentUserConfig? = nil, network: NetworkNoticeConfig = NetworkNoticeConfig()) {
         self.folders = folders
         self.watcher = watcher
         self.tools = tools
         self.agentUser = agentUser
+        self.network = network
     }
 
     /// Source compatibility for M0-M3 callers. New encodings always use `folders`.
     public init(protectedFolder: String, mode: FolderMode = .openUntilAI, vault: VaultConfig? = nil,
-                watcher: WatcherConfig = WatcherConfig(), tools: [ToolSpec], agentUser: AgentUserConfig? = nil) {
+                watcher: WatcherConfig = WatcherConfig(), tools: [ToolSpec], agentUser: AgentUserConfig? = nil,
+                network: NetworkNoticeConfig = NetworkNoticeConfig()) {
         self.init(folders: [ProtectedFolder(path: protectedFolder, mode: mode, vault: vault)],
-                  watcher: watcher, tools: tools, agentUser: agentUser)
+                  watcher: watcher, tools: tools, agentUser: agentUser, network: network)
     }
 
     enum CodingKeys: String, CodingKey {
-        case folders, watcher, tools, agentUser
+        case folders, watcher, tools, agentUser, network
         // M0-M3 migration keys. Decoded but never emitted.
         case protectedFolder, mode, vault
     }
@@ -291,6 +337,7 @@ public struct Config: Codable, Equatable {
         watcher = try c.decodeIfPresent(WatcherConfig.self, forKey: .watcher) ?? WatcherConfig()
         tools = try c.decodeIfPresent([ToolSpec].self, forKey: .tools) ?? []
         agentUser = try c.decodeIfPresent(AgentUserConfig.self, forKey: .agentUser)
+        network = try c.decodeIfPresent(NetworkNoticeConfig.self, forKey: .network) ?? NetworkNoticeConfig()
     }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -298,6 +345,7 @@ public struct Config: Codable, Equatable {
         try c.encode(watcher, forKey: .watcher)
         try c.encode(tools, forKey: .tools)
         try c.encodeIfPresent(agentUser, forKey: .agentUser)
+        try c.encode(network, forKey: .network)
     }
 
     // Compatibility accessors for older single-folder call sites. Multi-folder code must iterate
@@ -491,13 +539,17 @@ public struct Config: Codable, Equatable {
             if item.path.trimmingCharacters(in: .whitespaces).isEmpty { throw BarrierError.message("folder path is empty") }
             if !item.folder.hasPrefix("/") { throw BarrierError.message("folder path must be absolute (or start with ~): \(item.path)") }
             let canonical = Paths.realpath(item.folder)
-            if canonical == "/" || canonical == Paths.realpath(Paths.home) {
+            let realHome = Paths.realpath(Paths.home)
+            if canonical == "/" || canonical == realHome || Paths.isInside(realHome, folder: canonical) {
                 throw BarrierError.message("Refusing to protect \(item.folder): whole-disk / whole-home protection is out of scope")
             }
             for prior in roots where Paths.isInside(canonical, folder: prior) || Paths.isInside(prior, folder: canonical) {
                 throw BarrierError.message("protected folders must not duplicate or contain one another: \(prior), \(canonical)")
             }
             roots.append(canonical)
+            if item.indexing == .noIndexSuffix && !item.folder.lowercased().hasSuffix(".noindex") {
+                throw BarrierError.message("folder \(item.path) uses noindex-suffix but its path does not end in .noindex")
+            }
         }
         var vaultImages = Set<String>()
         for item in folders {
@@ -523,6 +575,10 @@ public struct Config: Codable, Equatable {
         if watcher.pollIntervalMs < 50 { throw BarrierError.message("watcher.pollIntervalMs must be >= 50") }
         if watcher.lockedPollIntervalMs < 20 { throw BarrierError.message("watcher.lockedPollIntervalMs must be >= 20") }
         if watcher.accessCooldownSec < 0 { throw BarrierError.message("watcher.accessCooldownSec must be >= 0") }
+        if network.pollIntervalSec < 0 { throw BarrierError.message("network.pollIntervalSec must be >= 0") }
+        if network.endpoints.contains(where: { $0.isEmpty || $0.contains("/") || $0.contains(":") }) {
+            throw BarrierError.message("network endpoints must be DNS hostnames without scheme, path, or port")
+        }
         try agentUser?.validate()
     }
 

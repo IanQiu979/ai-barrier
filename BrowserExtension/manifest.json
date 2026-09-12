@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "AI Barrier",
+  "version": "0.6.0",
+  "description": "Blocks protected file content from uploads to configured AI domains.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvoGsjImh8bfMN47WJ+xxGUaBO3glb/LKA6hONwy0Dv0YH/neQ3KMjgLAh86KON1PXPFKJejZDjzOyeNm030dlMtqNtgw2dX8v+Y5/YR51f4yYwhS+UQylvzDTGy1MTl2SoRY0d56E6SWYo8N6fCQGRh09lkxtzi75A2eqVoXivZRTh6EyenGvgyyQ5PyGeNIH2pCxCMpy7L4b/Zr98nk+MvBXtBP3T9qEViwNSaYplnMM7gsMRpfhBtHznVdczZqrgIaeWPPd3nqVKRLLuznEN1JCt7b7fGy0WLbYEf0uGSECjwkgcDWwLNoO/G73ZdgUxxZT8HzQSX7Hn3bDY0rtwIDAQAB",
+  "permissions": ["nativeMessaging", "storage"],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["core.js", "content-script.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ],
+  "options_page": "options.html"
+}

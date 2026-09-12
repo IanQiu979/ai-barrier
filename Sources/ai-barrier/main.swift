@@ -20,7 +20,8 @@ func selectedFolder(_ config: Config, _ options: Options) -> ProtectedFolder {
 
 /// Single-folder view used by commands that target one vault. Global watcher/tool policy is kept.
 func scopedConfig(_ config: Config, folder: ProtectedFolder) -> Config {
-    Config(folders: [folder], watcher: config.watcher, tools: config.tools, agentUser: config.agentUser)
+    Config(folders: [folder], watcher: config.watcher, tools: config.tools,
+           agentUser: config.agentUser, network: config.network)
 }
 
 func protectedFolderNames(_ config: Config) -> String {
@@ -43,7 +44,7 @@ func parse(_ args: [String]) -> Options {
         if a == "--" { o.passthrough = Array(args[(i + 1)...]); break }
         if a.hasPrefix("--") {
             let name = String(a.dropFirst(2))
-            let valued = ["config", "folder", "tool", "ignore-pid", "action", "system-root", "user", "log", "for", "image", "size", "presence", "session", "name"]
+            let valued = ["config", "folder", "tool", "ignore-pid", "action", "system-root", "user", "log", "for", "image", "size", "presence", "session", "name", "extension", "native-host-dir"]
             if valued.contains(name), i + 1 < args.count {
                 if name == "ignore-pid" { o.values[name] = (o.values[name].map { $0 + "," } ?? "") + args[i + 1] }
                 else { o.values[name] = args[i + 1] }
@@ -106,20 +107,227 @@ func installSignalHandlers() {
 // MARK: - commands
 
 func cmdInit(_ o: Options) {
-    guard let folderArg = o.values["folder"] else { fail("usage: ai-barrier init --folder <path> [--force]") }
-    let folder = Paths.expand(folderArg)
-    let cfg = Config.makeDefault(folder: folder)
-    do { try cfg.validate() } catch { fail("\(error)") }
+    guard let folderArg = o.values["folder"] else { fail("usage: ai-barrier init --folder <path> [--noindex] [--force]") }
+    let requested = Paths.expand(folderArg)
+    let policy: IndexingPolicy = o.flags.contains("noindex") ? .noIndexSuffix : .metadataNeverIndex
+    // The .noindex policy renames the directory, so validate the path the config will actually
+    // carry — before anything touches disk. A folder AI Barrier goes on to refuse must never be
+    // left holding a stray Spotlight marker or a renamed directory.
+    let intended = policy == .noIndexSuffix && !requested.lowercased().hasSuffix(".noindex")
+        ? requested + ".noindex" : requested
+    var folder = requested
+    var cfg = Config(folders: [ProtectedFolder(path: intended, indexing: policy)], watcher: WatcherConfig(), tools: Config.defaultTools())
     let path = o.configPath ?? Config.defaultPath
     if Paths.exists(path) && !o.flags.contains("force") { fail("config exists at \(path); pass --force to overwrite") }
+    // `--noindex` renames, so the folder that gets mutated and the path the config ends up
+    // carrying are two different paths. Both have to clear validation, and the mutated one first:
+    // otherwise `--folder ~ --noindex` validates "/Users/x.noindex" and then renames "/Users/x".
+    let requestedCheck = Config(folders: [ProtectedFolder(path: requested)], watcher: WatcherConfig(),
+                                tools: Config.defaultTools())
+    do { try requestedCheck.validate() } catch { fail("\(error)") }
+    do { try cfg.validate() } catch { fail("\(error)") }
     do {
         if !Paths.exists(folder) { try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true) }
+        folder = try SpotlightProtection.apply(to: folder, policy: policy)
+        cfg.folders[0].path = folder
+        try cfg.validate()
         try cfg.save(path: path)
-    } catch { fail("\(error)") }
+    } catch {
+        if folder != requested, Paths.exists(folder), !Paths.exists(requested) {
+            try? FileManager.default.moveItem(atPath: folder, toPath: requested)
+        }
+        fail("\(error)")
+    }
     print("wrote \(path)")
     print("protecting \(folder)")
     print("tools: " + cfg.tools.map { "\($0.id)=\($0.mode.rawValue)" }.joined(separator: ", "))
     print("next: `ai-barrier check`, then `ai-barrier shim install` and `ai-barrier watch`")
+}
+
+func cmdSpotlight(_ o: Options) {
+    let configPath = o.configPath ?? Config.defaultPath
+    var config = loadConfig(o)
+    let selected = selectedFolder(config, o)
+    if selected.isVault && Vault.isMounted(selected.folder) {
+        fail("close the vault before changing its mount-point indexing policy")
+    }
+    if FolderLock.isLocked(selected.folder) {
+        fail("unlock \(selected.folder) before changing its indexing policy")
+    }
+    let policy: IndexingPolicy = o.flags.contains("noindex") ? .noIndexSuffix : .metadataNeverIndex
+    var updated = selected
+    guard let selectedIndex = config.folders.firstIndex(where: { $0.folder == selected.folder }) else {
+        fail("configured folder disappeared while applying its indexing policy")
+    }
+    let oldPath = selected.folder
+    var newPath = oldPath
+    do {
+        newPath = try SpotlightProtection.apply(to: oldPath, policy: policy)
+        updated.path = newPath
+        updated.indexing = policy
+        config.folders[selectedIndex] = updated
+        try config.validate()
+        try config.save(path: configPath)
+    } catch {
+        if newPath != oldPath, Paths.exists(newPath), !Paths.exists(oldPath) {
+            try? FileManager.default.moveItem(atPath: newPath, toPath: oldPath)
+        }
+        fail("\(error)")
+    }
+    print(policy == .noIndexSuffix
+          ? "renamed and configured \(newPath) with the .noindex Spotlight exclusion"
+          : "created \(newPath)/\(SpotlightProtection.marker)")
+}
+
+func cmdBrowser(_ o: Options) {
+    let action = o.positional.dropFirst().first ?? ""
+    // One state dir for every browser command: an explicit AI_BARRIER_HOME (or an explicit
+    // --native-host-dir) wins, then the dir baked into the installed host's wrapper, then the
+    // account default.
+    let hostDirectory = o.values["native-host-dir"].map { Paths.expand($0) }
+    let browserStateDir = BrowserNativeHost.resolvedStateDir(directory: hostDirectory)
+    let manifestPath = browserStateDir + "/browser-manifest.json"
+    let retirementPath = browserStateDir + "/browser-retired.json"
+    let divergentAmbientState = manifestPath != Paths.browserManifestPath
+    switch action {
+    case "refresh":
+        do {
+            let manifest = try BrowserProtection.refresh(config: loadConfig(o), path: manifestPath)
+            print("hashed \(manifest.allHashes.count) protected file content\(manifest.allHashes.count == 1 ? "" : "s"); \(manifest.blockedHashes.count) blocked, \(manifest.allowedHashes.count) explicitly granted")
+            if BrowserRetirement.load(path: retirementPath) != nil {
+                FileHandle.standardError.write(Data("WARNING: a retirement is pending, so the extension is told to stop blocking and none of these hashes reach Chrome.\n         Run `ai-barrier browser install --extension <BrowserExtension>` to cancel it, or `ai-barrier browser uninstall` to finish.\n".utf8))
+            }
+            print(manifestPath)
+            if divergentAmbientState {
+                print("note: this is the state dir baked into the installed Chrome native host, not \(Paths.browserManifestPath)")
+            }
+        } catch { fail("\(error)") }
+    case "status":
+        do {
+            let manifest = try BrowserHashManifest.load(path: manifestPath)
+            print("browser manifest  \(manifestPath)\(divergentAmbientState ? " (read by the installed native host)" : "")")
+            print("  protected hashes  \(manifest.allHashes.count)")
+            print("  blocked hashes    \(manifest.blockedHashes.count)")
+            print("  explicit grants   \(manifest.allowedHashes.count)")
+            let native = BrowserNativeHost.manifestPath()
+            print("  native host       \(Paths.exists(native) ? native : "not installed — `ai-barrier browser install --extension <BrowserExtension>`")")
+            if let retirement = BrowserRetirement.load(path: retirementPath) {
+                print("  retirement        announced \(retirement.retiredAt)")
+                if retirement.acknowledgedAt == nil {
+                    print("                    not yet picked up — open a configured AI page in every Chrome profile running the extension, then `ai-barrier browser uninstall`")
+                } else {
+                    print("                    acknowledged by one Chrome profile (the host cannot see the others); open the rest, then `ai-barrier browser uninstall`")
+                }
+            }
+        } catch { fail("\(error)") }
+    case "grant", "revoke":
+        guard let file = o.positional.dropFirst(2).first else {
+            fail("usage: ai-barrier browser \(action) <file>")
+        }
+        let path = absoluteDir(file)
+        guard !Paths.isDirectory(path) else { fail("expected a file, got directory: \(path)") }
+        do {
+            if action == "grant" {
+                let hash = try BrowserProtection.grant(file: path, manifestPath: manifestPath)
+                print("granted \(path) (sha256 \(hash)); renamed/moved copies with the same content are also granted")
+            } else {
+                try BrowserProtection.revoke(file: path, manifestPath: manifestPath)
+                print("revoked browser grant for \(path); matching protected content is blocked again")
+            }
+        } catch { fail("\(error)") }
+    case "install":
+        guard !Paths.isRoot else { fail("install the Chrome native host as the login user, not root") }
+        guard let extensionPath = o.values["extension"].map({ Paths.expand($0) }) else {
+            fail("usage: ai-barrier browser install --extension <path-to-BrowserExtension> [--native-host-dir <dir>]")
+        }
+        let manifestJSON = extensionPath + "/manifest.json"
+        guard let data = FileManager.default.contents(atPath: manifestJSON),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["key"] as? String == BrowserNativeHost.extensionPublicKey else {
+            fail("\(manifestJSON) is missing or does not carry AI Barrier's stable extension key")
+        }
+        warnIfEphemeralBinary()
+        do {
+            // Clear the record the currently installed host reads *and* the one the host installed
+            // now will read; a reinstall that moves state dirs must not leave either behind.
+            BrowserRetirement.clear(path: retirementPath)
+            let native = try BrowserNativeHost.install(binary: Installers.selfPath(),
+                                                       directory: hostDirectory)
+            BrowserRetirement.clear(path: BrowserNativeHost.resolvedStateDir(directory: hostDirectory) + "/browser-retired.json")
+            print("installed native messaging host: \(native)")
+            print("unpacked extension only (nothing was published):")
+            print("  1. open chrome://extensions")
+            print("  2. enable Developer mode, choose Load unpacked, and select \(extensionPath)")
+            print("  3. extension id must be \(BrowserNativeHost.extensionID)")
+            print("  4. run `ai-barrier browser refresh`, then `ai-barrier browser status`")
+        } catch { fail("\(error)") }
+    case "uninstall":
+        guard !Paths.isRoot else { fail("retire the Chrome native host as the login user, not root") }
+        let hostDir = hostDirectory
+        let declaration = hostDir.map { $0 + "/\(BrowserNativeHost.name).json" } ?? BrowserNativeHost.manifestPath()
+        let purge = o.flags.contains("purge")
+        let existing = BrowserRetirement.load(path: retirementPath)
+        if existing == nil && !purge && Paths.exists(declaration) {
+            do { try BrowserRetirement(retiredAt: Date()).save(path: retirementPath) } catch { fail("\(error)") }
+            print("announced retirement to the AI Barrier extension; the native host stays registered until it is picked up.")
+            print("  1. open a configured AI page (or the extension's options page) once in EVERY Chrome profile that runs the extension,")
+            print("     so each one clears its blocking state — the durable flag is per profile, this host declaration is shared")
+            print("  2. re-run `ai-barrier browser uninstall` to remove the native messaging host")
+            print("`ai-barrier browser uninstall --purge` skips step 1, which leaves the extension refusing uploads until it is reset from its options page.")
+        } else {
+            if let existing, existing.acknowledgedAt == nil, !purge {
+                print("the extension has not picked up the retirement yet; open a configured AI page once, or re-run with --purge to remove the host anyway")
+                return
+            }
+            let removed = BrowserNativeHost.deregister(home: Paths.home, directory: hostDir)
+            BrowserRetirement.clear(path: retirementPath)
+            if removed.isEmpty { print("no Chrome native messaging host was registered") }
+            removed.forEach { print("removed \($0)") }
+            if purge && existing?.acknowledgedAt == nil {
+                print("NOTE: the extension never acknowledged the retirement. If it still refuses uploads, reset it from its options page.")
+            } else if existing?.acknowledgedAt != nil {
+                // The host cannot enumerate Chrome profiles: one acknowledgement is one profile.
+                print("NOTE: the acknowledgement came from one Chrome profile. Any other profile running the extension that")
+                print("      never saw the retirement will keep refusing uploads; reset those from the extension's options page.")
+            }
+        }
+    case "native-host":
+        do {
+            _ = try NativeMessage.read(from: .standardInput)
+            // Retirement is announced while this host is still registered precisely so the
+            // extension can be told to stop failing closed before its only channel disappears.
+            if let retirement = BrowserRetirement.load() {
+                let response: [String: Any] = [
+                    "retired": true, "blockedHashes": [String](),
+                    "retiredAt": ISO8601DateFormatter().string(from: retirement.retiredAt)
+                ]
+                try NativeMessage.write(JSONSerialization.data(withJSONObject: response), to: .standardOutput)
+                BrowserRetirement.recordAcknowledgement()
+                return
+            }
+            // An absent manifest is not "nothing to protect": it is the barrier never having run
+            // here, or a daemon writing somewhere this host cannot see. Answering ok with an empty
+            // list would teach the extension that the barrier works here and classify every upload
+            // against nothing.
+            guard Paths.exists(Paths.browserManifestPath) else {
+                throw BarrierError.message("no protected hash manifest at \(Paths.browserManifestPath); run `ai-barrier browser refresh` (a root install needs `sudo ai-barrier install --system` so the daemon writes this account's manifest)")
+            }
+            let manifest = try BrowserHashManifest.load()
+            let response: [String: Any] = [
+                "blockedHashes": manifest.blockedHashes.sorted(),
+                "updatedAt": ISO8601DateFormatter().string(from: manifest.updatedAt)
+            ]
+            try NativeMessage.write(JSONSerialization.data(withJSONObject: response), to: .standardOutput)
+        } catch {
+            let response: [String: Any] = ["blockedHashes": [String](), "error": "\(error)"]
+            if let data = try? JSONSerialization.data(withJSONObject: response) {
+                try? NativeMessage.write(data, to: .standardOutput)
+            }
+            exit(1)
+        }
+    default:
+        fail("usage: ai-barrier browser refresh|status|grant <file>|revoke <file>|install --extension <dir> [--native-host-dir <dir>]|uninstall [--purge]")
+    }
 }
 
 func cmdProfile(_ o: Options) {
@@ -148,6 +356,7 @@ func cmdStatus(_ o: Options) {
     }
     print("  shims     \(Paths.shimDir)  (on PATH: \(Installers.shimsOnPath ? "yes" : "no — add it first in PATH"))")
     print("  watcher   action=\(cfg.watcher.blockAction.rawValue) poll=\(cfg.watcher.pollIntervalMs)ms (\(cfg.watcher.lockedPollIntervalMs)ms while locked) notify=\(cfg.watcher.notify)")
+    print("  network   \(cfg.network.enabled ? "alert-only; poll=\(cfg.network.pollIntervalSec)s; \(cfg.network.endpoints.count) known AI endpoints" : "not observed")")
     let layout = systemLayout
     if layout.isInstalled {
         let st = SystemInstall.daemonStatus(layout: layout)
@@ -351,7 +560,22 @@ func cmdWatch(_ o: Options) {
 
         """.data(using: .utf8)!)
     }
-    let w = Watcher(config: cfg, sink: sink, ignoredPids: ignore)
+    // Chrome runs the native messaging host as the login user with no `AI_BARRIER_HOME`, so it
+    // only ever reads `~/.ai-barrier/browser-manifest.json`. The root daemon's own state dir
+    // (/var/db/ai-barrier) is invisible to it: writing there would leave the extension blocking
+    // nothing while `browser status` and `doctor` looked healthy.
+    var browserManifest = BrowserNativeHost.resolvedStateDir() + "/browser-manifest.json"
+    var browserManifestOwner: (uid: uid_t, gid: gid_t)?
+    if system {
+        if let captain = o.values["user"].flatMap(Account.lookup(name:)), captain.uid != 0 {
+            browserManifest = Paths.browserManifestPath(home: captain.home)
+            browserManifestOwner = (captain.uid, captain.gid)
+        } else {
+            sink.emit(Event(kind: "error", detail: "watch --system has no valid --user, so it cannot write the login user's browser hash manifest; Chrome's native messaging host would read an empty one. Re-run `sudo ai-barrier install --system` to rewrite the daemon plist."))
+        }
+    }
+    let w = Watcher(config: cfg, sink: sink, ignoredPids: ignore,
+                    browserManifestPath: browserManifest, browserManifestOwner: browserManifestOwner)
     w.oneShot = o.flags.contains("once")
     if system {
         // Not a resolvable-home problem: see docs/FINDINGS.md §18.4. Nothing this daemon could do
@@ -362,6 +586,9 @@ func cmdWatch(_ o: Options) {
     } else {
         let launcherDir = Installers.launchersDir(home: Paths.home)
         w.takeoverReconciler = { Installers.reconcileTakeovers(config: cfg, dir: launcherDir) }
+    }
+    if let browserManifestOwner {
+        w.applySpotlightExclusion = { SpotlightProtection.ensureApplied(config: $0, owner: browserManifestOwner) }
     }
     if let au = cfg.agentUser {
         if let a = AgentUser.lookup(au.name) { w.agentUid = Int(a.uid) }
@@ -395,7 +622,17 @@ func cmdInstall(_ o: Options) {
     if Installers.isEphemeralBinary(source) { warnIfEphemeralBinary() }
     var report: SystemInstall.Report
     do {
-        report = try SystemInstall.installFiles(config: cfg, layout: layout, sourceBinary: source)
+        // Installing the barrier again is the opposite of retiring it: a record left by an earlier
+        // `uninstall --system` would otherwise keep the host answering "retired" forever, with the
+        // daemon dutifully writing a manifest nothing reads.
+        BrowserRetirement.clear(path: BrowserNativeHost.installedRetirementPath(
+            home: account.home, fallbackStateDir: Paths.hostStateDir(home: account.home)))
+        let markers = SpotlightProtection.ensureApplied(config: cfg, owner: (account.uid, account.gid))
+        report = try SystemInstall.installFiles(config: cfg, layout: layout, sourceBinary: source, captain: account.name)
+        for path in markers.applied { report.note("spotlight created \(path)") }
+        for failure in markers.failures {
+            report.note("spotlight could not exclude \(failure.folder) from indexing: \(failure.message)")
+        }
         SystemInstall.retireUserAgent(account: account, report: &report)
         let np = try SystemInstall.installNotifyAgent(layout: layout, account: account)
         report.note("notify   \(np) (\(account.name), LaunchAgent \(layout.notifyLabel))")
@@ -418,6 +655,24 @@ func cmdUninstall(_ o: Options) {
     let layout = systemLayout
     guard layout.isInstalled || Paths.exists(layout.binaryPath) else { print("no system install at \(layout.daemonPlistPath)"); return }
     let account = Account.invoking().flatMap { $0.uid == 0 ? nil : $0 } ?? o.values["user"].flatMap(Account.lookup(name:))
+    // Announce the retirement while the binary the native host wrapper execs and the host
+    // declaration are both still intact: after `SystemInstall.uninstall` the wrapper may point at
+    // a deleted binary, and an announcement nothing can serve strands the extension fail-closed.
+    if let account {
+        let retirement = BrowserNativeHost.installedRetirementPath(
+            home: account.home, fallbackStateDir: Paths.hostStateDir(home: account.home))
+        if Paths.exists(BrowserNativeHost.manifestPath(home: account.home)), BrowserRetirement.load(path: retirement) == nil {
+            let hostBinary = BrowserNativeHost.installedBinary(home: account.home)
+            if let hostBinary, !Paths.exists(hostBinary) {
+                print("  browser  the Chrome native host points at \(hostBinary), which is missing, so nothing can tell the extension")
+                print("           AI Barrier is gone; as \(account.name), reset it from the extension's options page.")
+            } else if (try? BrowserRetirement(retiredAt: Date()).save(path: retirement)) != nil {
+                chown(retirement, account.uid, account.gid)
+                print("  browser  announced retirement to the AI Barrier Chrome extension; as \(account.name), open a configured AI page")
+                print("           once in every Chrome profile running it, then run `ai-barrier browser uninstall`")
+            }
+        }
+    }
     do {
         let r = try SystemInstall.uninstall(layout: layout, account: account)
         r.lines.forEach { print("  " + $0) }
@@ -591,6 +846,11 @@ func cmdAutostart(_ o: Options) {
         guard missing.isEmpty else { fail("protected folder missing: \(missing.map(\.folder).joined(separator: ", ")); add or reconnect it first") }
         warnIfEphemeralBinary()
         do {
+            let markers = SpotlightProtection.ensureApplied(config: cfg)
+            for path in markers.applied { print("created \(path)") }
+            for failure in markers.failures {
+                FileHandle.standardError.write(Data("WARNING: could not exclude \(failure.folder) from Spotlight indexing: \(failure.message)\n".utf8))
+            }
             let written = try Installers.installWatchAgent(configPath: configPath)
             print("wrote \(written)")
             print("logs at \(Installers.watchLogPath())")
@@ -1272,6 +1532,12 @@ func usage(exitCode: Int32 = 2) -> Never {
                                        read attribution, per-user notify agent; supersedes autostart
       uninstall --system               (sudo) stop and remove all of the above, restoring every folder
       doctor                           ownership, daemon state, shim order on PATH, unshimmed tools (exit 1 on FAIL)
+      spotlight apply [--folder <path-or-name>] [--noindex]
+                                       apply/repair Spotlight exclusion; --noindex renames the folder and updates config
+      browser refresh|status|grant <file>|revoke <file>|install --extension <dir> [--native-host-dir <dir>]
+      browser uninstall [--purge]           retire the Chrome native host (tells the extension to stop blocking first)
+                                       hash protected files and connect the unpacked Chrome extension; uploads are
+                                       blocked by content hash, while a grant explicitly allows matching content
       lock | unlock [--folder <path-or-name>]
                                        manually apply / clear one watcher lock; selector required with multiple folders
       tcc reset [tool-id]              revoke Documents/Desktop/Downloads grants (folder must live there)
@@ -1316,6 +1582,10 @@ case "revoke": cmdRevoke(opts)
 case "install": cmdInstall(opts)
 case "uninstall": cmdUninstall(opts)
 case "doctor": cmdDoctor(opts)
+case "spotlight":
+    guard opts.positional.dropFirst().first == "apply" else { fail("usage: ai-barrier spotlight apply [--folder <path-or-name>] [--noindex]") }
+    cmdSpotlight(opts)
+case "browser": cmdBrowser(opts)
 case "notify-agent": cmdNotifyAgent(opts)
 case "version": print(BarrierVersion.current)
 case "help", "-h": usage(exitCode: 0)

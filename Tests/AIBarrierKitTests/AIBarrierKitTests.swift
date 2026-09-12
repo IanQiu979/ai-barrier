@@ -109,6 +109,13 @@ final class ConfigTests: XCTestCase {
         XCTAssertThrowsError(try Config.makeDefault(folder: "relative/path").validate())
     }
 
+    func testRejectsAnAncestorOfHome() {
+        let home = Paths.realpath(Paths.home)
+        let ancestor = (home as NSString).deletingLastPathComponent
+        guard ancestor != home, ancestor.hasPrefix("/") else { return }
+        XCTAssertThrowsError(try Config.makeDefault(folder: ancestor).validate())
+    }
+
     func testRejectsDuplicateIds() {
         var cfg = Config.makeDefault(folder: "/tmp/p")
         cfg.tools.append(cfg.tools[0])

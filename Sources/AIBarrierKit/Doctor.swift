@@ -379,9 +379,133 @@ public enum Doctor {
         return out
     }
 
+    /// Spotlight is a discoverability boundary, not an access boundary. Screen Time's documented
+    /// controls disable intelligence features, but they neither unmount nor make a folder unreadable.
+    public static func spotlightAndIntelligenceChecks(
+        config: Config,
+        isMounted: (String) -> Bool = Vault.isMounted
+    ) -> [Check] {
+        var out: [Check] = []
+        for item in config.folders {
+            let name = "Spotlight (\(item.name))"
+            if item.isVault && !isMounted(item.folder) {
+                out.append(Check(.pass, name, "vault is unmounted; no plaintext volume exists for Spotlight to index (primary boundary)"))
+            } else if !Paths.isDirectory(item.folder) {
+                // The watcher tolerates and skips a configured folder whose volume is not mounted;
+                // doctor must not fail on it and prescribe a repair that cannot run.
+                out.append(Check(.info, name, "\(item.folder) is not present right now (unmounted volume?); its indexing exclusion will be checked when it returns"))
+            } else if SpotlightProtection.isApplied(to: item) {
+                let mechanism = item.indexing == .noIndexSuffix ? ".noindex suffix" : ".metadata_never_index marker"
+                out.append(Check(.pass, name, "\(mechanism) is present; this prevents indexing, not direct file access"))
+            } else if item.isVault {
+                // `spotlight apply` refuses a mounted vault, and a closed one is a sealed mode-000
+                // mount point, so there is no repair to prescribe. The vault's own boundary — being
+                // unmounted, with no plaintext volume to index — is the one that matters here.
+                out.append(Check(.warn, name, "the mounted vault has no \(SpotlightProtection.marker) marker. It cannot be added while the vault is open, and its mount point is sealed while closed; the real boundary is that a closed vault has no plaintext volume to index."))
+            } else {
+                let repair = item.indexing == .noIndexSuffix
+                    ? "run `ai-barrier spotlight apply --folder \(item.folder) --noindex`"
+                    : "run `ai-barrier spotlight apply --folder \(item.folder)`"
+                out.append(Check(.fail, name, "indexing exclusion is missing; \(repair)"))
+            }
+        }
+        out.append(Check(.info, "Apple Intelligence / Screen Time",
+                         "Content & Privacy › Intelligence & Siri provides feature gates for Writing Tools, Image Creation, and Intelligence Extensions, not a folder boundary; Apple exposes no supported CLI proof that every consumer enforced them. Use this as defense in depth, not instead of an unmounted vault and Spotlight exclusion."))
+        return out
+    }
+
+    /// The login user named in the installed daemon's argv, which is what decides where a root
+    /// watcher writes the captain's artefacts. A plist written before `--user` existed has none.
+    static func daemonCaptain(layout: SystemLayout, contents: (String) -> Data?) -> String? {
+        guard let data = contents(layout.daemonPlistPath),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let arguments = plist["ProgramArguments"] as? [String],
+              let flag = arguments.firstIndex(of: "--user"), flag + 1 < arguments.count else { return nil }
+        return arguments[flag + 1]
+    }
+
+    /// The browser boundary spans two processes with different environments: something writes the
+    /// hash manifest, and Chrome launches the native messaging host with no environment at all. If
+    /// those two resolve different files the extension blocks nothing while every other status
+    /// output looks healthy — so this check resolves both the way each side really resolves it and
+    /// compares them, rather than settling for "a file exists somewhere".
+    public static func browserChecks(layout: SystemLayout, account: Account,
+                                     exists: (String) -> Bool = Paths.exists,
+                                     isReadable: (String) -> Bool = { access($0, R_OK) == 0 },
+                                     contents: @escaping (String) -> Data? = { FileManager.default.contents(atPath: $0) },
+                                     lookup: (String) -> Account? = Account.lookup(name:),
+                                     config: Config? = nil,
+                                     now: () -> Date = Date.init) -> [Check] {
+        var out: [Check] = []
+        let name = "browser manifest"
+        let host = BrowserNativeHost.manifestPath(home: account.home)
+        let installed = BrowserNativeHost.installedManifestPath(home: account.home, contents: contents)
+        let hostReads = installed ?? Paths.stateDir(home: account.home) + "/browser-manifest.json"
+        // A retirement record makes the native host answer "retired", which clears the extension's
+        // durable state and stops every upload being classified. While the host is still
+        // registered that is upload blocking silently switched off, not a healthy install.
+        let retirementPath = (hostReads as NSString).deletingLastPathComponent + "/browser-retired.json"
+        if let retirement = contents(retirementPath).flatMap({ try? JSONDecoder().decode(BrowserRetirement.self, from: $0) }) {
+            let advice = "Run `ai-barrier browser install --extension <BrowserExtension>` to cancel it, or `ai-barrier browser uninstall` to finish removing the host."
+            if !exists(host) {
+                out.append(Check(.info, "browser retirement", "AI Barrier's browser boundary was retired (\(retirement.retiredAt)); `ai-barrier browser install --extension <BrowserExtension>` turns it back on"))
+            } else if now().timeIntervalSince(retirement.retiredAt) > abandonedRetirementAfter {
+                out.append(Check(.fail, "browser retirement", "\(retirementPath) has told the extension AI Barrier was uninstalled since \(retirement.retiredAt) and the native host is still registered, so nothing is being blocked. \(advice)"))
+            } else {
+                out.append(Check(.warn, "browser retirement", "a retirement announced \(retirement.retiredAt) is in progress, so the extension is not blocking uploads. \(advice)"))
+            }
+        }
+        if let installed {
+            out.append(Check(.pass, "browser native host", "\(host) (reads \(installed))"))
+        } else {
+            out.append(Check(.info, "browser native host",
+                             "not registered with Chrome; `ai-barrier browser install --extension <BrowserExtension>` as \(account.name)"))
+        }
+
+        let writerWrites: String
+        let writer: String
+        if layout.isInstalled {
+            if let captain = daemonCaptain(layout: layout, contents: contents),
+               let resolved = lookup(captain) {
+                writerWrites = Paths.browserManifestPath(home: resolved.home)
+                writer = "the root daemon (--user \(captain))"
+            } else {
+                writerWrites = layout.stateDir + "/browser-manifest.json"
+                writer = "the root daemon, whose plist names no --user (it predates this) so it writes its own state dir"
+            }
+        } else {
+            writerWrites = BrowserNativeHost.resolvedStateDir(home: account.home) + "/browser-manifest.json"
+            writer = "the watcher"
+        }
+
+        if Paths.realpath(writerWrites) != Paths.realpath(hostReads) {
+            out.append(Check(.fail, name, "\(writer) writes \(writerWrites), but Chrome's native messaging host reads \(hostReads) — the browser upload boundary is not being updated. \(layout.isInstalled ? "Re-run `sudo ai-barrier install --system`" : "Re-run `ai-barrier browser install --extension <BrowserExtension>`") so both agree."))
+        } else if !exists(hostReads) {
+            out.append(Check(.info, name, "no protected hashes recorded yet at \(hostReads); run `ai-barrier browser refresh`"))
+        } else if !isReadable(hostReads) {
+            out.append(Check(.fail, name, "\(hostReads) is not readable by \(account.name), so Chrome's native messaging host cannot answer with the blocked hashes"))
+        } else {
+            out.append(Check(.pass, name, "\(writer) writes and the native host reads \(hostReads)"))
+            // A folder with no entry at all was never successfully scanned. That is not the same as
+            // a folder with nothing in it, and only the former means those files are unprotected.
+            if let config,
+               let manifest = contents(hostReads).flatMap({ try? JSONDecoder().decode(BrowserHashManifest.self, from: $0) }) {
+                let unscanned = config.folders.filter { manifest.folderHashes[BrowserProtection.folderID(for: $0.folder)] == nil }
+                if !unscanned.isEmpty {
+                    out.append(Check(.warn, "browser coverage", "never successfully hashed, so their contents are not blocked in the browser: \(unscanned.map(\.name).joined(separator: ", ")). Run `ai-barrier browser refresh` (a locked or unreadable folder must be readable first)."))
+                }
+            }
+        }
+        return out
+    }
+
+    /// After this long an unfinished retirement is an abandoned one, not a teardown in progress.
+    static let abandonedRetirementAfter: TimeInterval = 7 * 24 * 60 * 60
+
     public static func run(config: Config?, layout: SystemLayout, account: Account) -> [Check] {
         var out = systemChecks(layout: layout, account: account, config: config)
         if let c = config {
+            out += spotlightAndIntelligenceChecks(config: c)
             out += vaultChecks(config: c)
             out += agentUserChecks(config: c, account: account, grants: Grants.load(path: Grants.path(stateDir: Paths.stateDir(home: account.home))))
             out += shimChecks(config: c)
@@ -389,6 +513,7 @@ public enum Doctor {
                                   systemDaemonInstalled: layout.isInstalled,
                                   identity: { Installers.launcherIdentity(ofExecutable: $0, stateDir: Paths.stateDir(home: account.home)) },
                                   barrierReachable: { LauncherInvocation(barrier: $0, toolId: "").resolvedBarrier(home: account.home) != nil })
+            out += browserChecks(layout: layout, account: account, config: c)
         } else {
             out.append(Check(.warn, "config", "no user config; `ai-barrier init --folder <path>`"))
         }

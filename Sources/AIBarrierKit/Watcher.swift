@@ -46,6 +46,15 @@ public final class Watcher {
     public var isBarrierLauncher: (ProcessRecord) -> Bool = Installers.isBarrierLauncherProcess
     /// How often `takeoverReconciler` may run, in seconds; it is not part of enforcement.
     public var takeoverReconcileInterval: TimeInterval = 300
+    /// Browser upload hashes are refreshed independently of the fast process polling cadence.
+    public var browserManifestRefresh: () throws -> Void
+    public var browserManifestInterval: TimeInterval = 10
+    public var networkNoticePoll: ([ToolMatcher.Hit]) -> Void
+    /// Repairs the indexing exclusion of a folder the watcher just found available. Injectable so
+    /// the root daemon can hand the captain ownership of what it creates.
+    public var applySpotlightExclusion: (Config) -> SpotlightProtection.MarkerRepair = {
+        SpotlightProtection.ensureApplied(config: $0)
+    }
 
     // Vault mode; overridable so tests can simulate a mounted vault without hdiutil.
     public var vaultIsMounted: (String) -> Bool = Vault.isMounted
@@ -70,6 +79,20 @@ public final class Watcher {
     private var openPathsCache: [pid_t: (cwd: String, open: [String])] = [:]
     private var reportedMissingFolders: Set<String> = []
     private var lockedByUs: Set<String> = []
+    private var lastBrowserManifestRefresh: Date?
+    private var browserManifestFailureReported = false
+    /// Hashing a protected tree reads every byte of it. Doing that on the tick thread stalls
+    /// offender detection — and therefore the lock/kill reaction — for as long as the scan takes,
+    /// exactly as a blocking resolver would stall `NetworkNoticeMonitor`.
+    private var spotlightCheckedFolders: Set<String> = []
+    private var spotlightFailureReported: Set<String> = []
+    private let browserRefreshQueue = DispatchQueue(label: "dev.ai-barrier.browser-manifest")
+    private let browserRefreshGroup = DispatchGroup()
+    private let browserRefreshLock = NSLock()
+    private var browserRefreshRunning = false
+    private var pendingBrowserRefreshResult: Result<Void, Error>?
+    /// Reused across refreshes so an unchanged protected file is stat'd, not re-hashed, every cadence.
+    private let browserHashCache = BrowserHashCache()
     public private(set) var ticks = 0
 
     /// What the watcher does when `tool` runs outside the barrier: the tool's own `blockAction`
@@ -79,8 +102,20 @@ public final class Watcher {
     }
     public func action(for tool: ToolSpec) -> BlockAction { Watcher.effectiveAction(for: tool, config: config) }
 
-    public init(config: Config, sink: EventSink, ignoredPids: Set<pid_t> = []) {
+    /// `browserManifestPath` is injectable because the root daemon must write the *captain's*
+    /// manifest: Chrome launches the native messaging host as the login user with no
+    /// `AI_BARRIER_HOME`, so it never reads the daemon's own `--system` state dir.
+    public init(config: Config, sink: EventSink, ignoredPids: Set<pid_t> = [],
+                browserManifestPath: String = Paths.browserManifestPath,
+                browserManifestOwner: (uid: uid_t, gid: gid_t)? = nil) {
         self.config = config; self.sink = sink
+        let hashCache = self.browserHashCache
+        self.browserManifestRefresh = {
+            _ = try BrowserProtection.refresh(config: config, path: browserManifestPath,
+                                              cache: hashCache, owner: browserManifestOwner)
+        }
+        let networkMonitor = NetworkNoticeMonitor(config: config.network)
+        self.networkNoticePoll = { networkMonitor.poll(hits: $0, sink: sink) }
         var ignore = ignoredPids
         ignore.insert(getpid())
         // Never react to the shell/terminal/agent that launched the watcher itself.
@@ -149,10 +184,12 @@ public final class Watcher {
     public func tick() -> TickResult {
         ticks += 1
         reconcileTakeoversIfDue()
+        refreshBrowserManifestIfNeeded()
         openPathsCache.removeAll(keepingCapacity: true)
         var r = TickResult()
         let procs = snapshot(allUsers ? nil : Int(getuid()))
         r.hits = ToolMatcher.hits(in: procs, tools: config.tools, ignoring: ignoredPids, isBarrierLauncher: isBarrierLauncher)
+        networkNoticePoll(r.hits)
         processAccessRecords(procs: procs, hits: r.hits, folders: config.folders.map(\.folder))
         let current = Set(r.hits.map { $0.process.pid })
         let previousToolIDs = Set(offendingTools.union(containedTools).union(alertingTools).compactMap(toolID(from:)))
@@ -168,11 +205,15 @@ public final class Watcher {
                 if reportedMissingFolders.insert(folder).inserted {
                     sink.emit(Event(kind: "folder-missing", detail: "\(folder) is unavailable; it remains configured and will be protected when it mounts"))
                 }
+                // The folder may come back on a different volume; re-check its marker when it does.
+                spotlightCheckedFolders.remove(folder)
+                spotlightFailureReported.remove(folder)
                 continue
             }
             if reportedMissingFolders.remove(folder) != nil {
                 sink.emit(Event(kind: "folder-available", detail: "\(folder) is available again; protection resumed"))
             }
+            ensureSpotlightExclusion(item)
             let vault = item.isVault
             var state = FolderTickResult(hits: r.hits)
             var offending: [String: ToolMatcher.Hit] = [:]
@@ -313,6 +354,77 @@ public final class Watcher {
         }
         knownPids = current
         return r
+    }
+
+    /// A config written before Spotlight protection existed carries no marker, and a folder that
+    /// only appears when its volume mounts never went through `init`/`spotlight apply`. Checked
+    /// once per folder per availability, so a poll loop neither re-stats nor re-reports it.
+    private func ensureSpotlightExclusion(_ item: ProtectedFolder) {
+        guard !spotlightCheckedFolders.contains(item.folder) else { return }
+        let repair = applySpotlightExclusion(Config(folders: [item], watcher: config.watcher, tools: []))
+        for path in repair.applied {
+            sink.emit(Event(kind: "spotlight-excluded", path: item.folder,
+                            detail: "created \(path) so Spotlight (and the AI features that read its index) never indexes this folder"))
+        }
+        // A folder locked mode 000 by this very watcher cannot take a marker yet, so a failure is
+        // retried on later polls; only the report is latched, so a permanently unwritable folder
+        // does not raise an event every cadence.
+        guard let failure = repair.failures.first(where: { $0.folder == item.folder }) else {
+            spotlightCheckedFolders.insert(item.folder)
+            spotlightFailureReported.remove(item.folder)
+            return
+        }
+        if spotlightFailureReported.insert(failure.folder).inserted {
+            sink.emit(Event(kind: "error", path: failure.folder,
+                            detail: "could not exclude \(failure.folder) from Spotlight indexing: \(failure.message)"))
+        }
+    }
+
+    /// Join a refresh already in flight. Tests use it so the asynchronous path is the one being
+    /// exercised rather than a synchronous stand-in.
+    public func waitForPendingBrowserRefresh() { browserRefreshGroup.wait() }
+
+    private func refreshBrowserManifestIfNeeded() {
+        reportBrowserRefreshResult()
+        let instant = now()
+        if let last = lastBrowserManifestRefresh,
+           instant.timeIntervalSince(last) < browserManifestInterval { return }
+        browserRefreshLock.lock()
+        // A scan slower than the cadence must not queue up behind itself.
+        guard !browserRefreshRunning else { browserRefreshLock.unlock(); return }
+        browserRefreshRunning = true
+        browserRefreshLock.unlock()
+        lastBrowserManifestRefresh = instant
+        let refresh = browserManifestRefresh
+        browserRefreshGroup.enter()
+        browserRefreshQueue.async { [browserRefreshLock, browserRefreshGroup] in
+            let result: Result<Void, Error>
+            do { try refresh(); result = .success(()) } catch { result = .failure(error) }
+            browserRefreshLock.lock()
+            self.pendingBrowserRefreshResult = result
+            self.browserRefreshRunning = false
+            browserRefreshLock.unlock()
+            browserRefreshGroup.leave()
+        }
+    }
+
+    /// Consume the last finished refresh on the tick thread, so the latch that keeps one failing
+    /// refresh from emitting an event every poll stays single-threaded.
+    private func reportBrowserRefreshResult() {
+        browserRefreshLock.lock()
+        let result = pendingBrowserRefreshResult
+        pendingBrowserRefreshResult = nil
+        browserRefreshLock.unlock()
+        switch result {
+        case .success:
+            browserManifestFailureReported = false
+        case .failure(let error):
+            guard !browserManifestFailureReported else { return }
+            browserManifestFailureReported = true
+            sink.emit(Event(kind: "browser-manifest-error", detail: "could not refresh protected file hashes: \(error)"))
+        case nil:
+            break
+        }
     }
 
     /// Root mode: every traced syscall on a path inside the folder becomes one `access` event per
