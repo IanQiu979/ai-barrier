@@ -11,8 +11,11 @@ Restart=on-failure
 RestartSec=2s
 User=root
 Group=root
-CapabilityBoundingSet=CAP_SYS_ADMIN
-AmbientCapabilities=CAP_SYS_ADMIN
+# CAP_SYS_ADMIN: fanotify_init/FAN_OPEN_PERM. CAP_SYS_PTRACE: /proc/<pid>/exe of *other users'*
+# processes, without which every cross-uid open is unattributable and therefore allowed.
+# CAP_DAC_READ_SEARCH: reach protected folders sealed mode 700 by the AI-user model.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+AmbientCapabilities=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
 NoNewPrivileges=true
 PrivateTmp=false
 

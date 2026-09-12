@@ -13,6 +13,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 mkdir "$ROOT/protected"
+ORIG_MODE=$(stat -c %a "$ROOT/protected")   # whatever the umask produced; the watcher must restore exactly this
 "$BIN" init --config "$ROOT/config.json" --folder "$ROOT/protected"
 cat > "$ROOT/probe.c" <<'PROBE'
 #include <unistd.h>
@@ -33,8 +34,8 @@ kill "$PROBE_PID" 2>/dev/null || true
 wait "$PROBE_PID" 2>/dev/null || true
 PROBE_PID=
 i=0
-while [ "$(stat -c %a "$ROOT/protected")" != 755 ] && [ "$i" -lt 100 ]; do i=$((i + 1)); sleep .025; done
-test "$(stat -c %a "$ROOT/protected")" = 755
+while [ "$(stat -c %a "$ROOT/protected")" != "$ORIG_MODE" ] && [ "$i" -lt 100 ]; do i=$((i + 1)); sleep .025; done
+test "$(stat -c %a "$ROOT/protected")" = "$ORIG_MODE"
 grep -q 'kind=unlocked' "$ROOT/watch.log"
 
 echo "PASS: /proc watcher detects a named process and restores its scratch-folder lock"

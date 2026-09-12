@@ -72,12 +72,16 @@ sudo ai-barrier user create                       # separate account `ai`
 ai-barrier grant "$HOME/src/project"              # explicit collaboration tree
 ```
 
-A block-mode `run` fails closed if Landlock is unavailable. The system watcher needs root and
-`CAP_SYS_ADMIN`; the `.deb` includes its opt-in systemd unit. Create `/etc/ai-barrier/config.json`
-before enabling `ai-barrier.service`. Landlock does not hide directory names: granting `READ_DIR`
-on a parent would expose protected descendants, so the policy denies protected file opens,
-execution and mutation but does not claim to conceal names. Run `scripts/acceptance-m7.sh` on the
-target and compare with the [qualified Ubuntu evidence](docs/evidence/m7-linux-ubuntu.md).
+A block-mode `run` fails closed if Landlock is unavailable. The system watcher needs root with
+`CAP_SYS_ADMIN` (fanotify) and `CAP_SYS_PTRACE` (to attribute other users' processes); the
+`.deb` ships a hardened systemd unit with exactly those, parked until `/etc/ai-barrier/config.json`
+exists. Two Landlock limits are deliberate: names inside a protected folder stay visible
+(`READ_DIR` is not handled, because granting it on a parent would grant it below), and a tool run
+through the barrier cannot create new entries directly in the *parent* of a protected folder
+(`~` for `~/Private`) — existing files there stay writable and sibling folders are unaffected —
+because a create grant on the parent would also apply inside the protected tree. Run
+`scripts/acceptance-m7.sh` on the target and compare with the
+[Ubuntu 24.04 LTS VM evidence](docs/evidence/m7-linux-ubuntu.md).
 
 ## Install packages
 
@@ -326,11 +330,11 @@ processes are visible.
 
 ## What it cannot do (yet)
 
-The M7 Ubuntu evidence is Docker-qualified, not hardware-qualified. LinuxKit returned `EINVAL` at
-fanotify `fanotify_mark` even in privileged containers on overlayfs and tmpfs, so deny-at-open
-needs verification on a real Ubuntu LTS host/VM. Authenticated protected-file attempts by the real
-Claude Code and Codex CLI and `nix flake check` were also unproven because the container had no
-credentials or Nix installation. Their exact status is preserved in the evidence table.
+The M7 Linux evidence is from an Ubuntu 24.04 LTS **VM** running Ubuntu's own kernel, with real
+Claude Code and Codex CLI: Landlock, `/proc`, the AI user, fanotify `FAN_OPEN_PERM` (including the
+shipped systemd unit denying an unprivileged plain-shell launch), the `.deb` and the Nix flake all
+passed there. Physical Ubuntu hardware has not been exercised; that row stays open in
+[the evidence table](docs/evidence/m7-linux-ubuntu.md).
 
 * Stop a tool that was started outside the barrier from reading the folder *before* the watcher's
   next poll. Without the root install it also cannot stop a same-user process from `chmod`-ing the

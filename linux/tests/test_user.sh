@@ -10,6 +10,9 @@ done
 BIN=${AIB_BIN:-$(pwd)/build/ai-barrier}
 ROOT=$(mktemp -d)
 chmod 711 "$ROOT"
+# The captain stand-in (nobody) and the AI user must be able to reach the binary; a checkout under
+# a 750 home directory would otherwise make every "denied" below a denial of the binary itself.
+cp "$BIN" "$ROOT/ai-barrier"; chmod 755 "$ROOT/ai-barrier"; BIN="$ROOT/ai-barrier"
 USER_NAME=aibharnessm7
 cleanup() {
     rm -f "/etc/sudoers.d/ai-barrier-$USER_NAME"
@@ -40,13 +43,19 @@ if sudo -n -u nobody -- env HOME=/tmp PATH=/usr/local/sbin:/usr/local/bin:/usr/s
     "$BIN" run --tool cat-fixture --config "$ROOT/config.json" -- cat "$ROOT/protected/secret.txt" > "$ROOT/run-leak" 2>&1; then
     echo "FAIL: ai-barrier run as the dedicated user read the protected folder" >&2; exit 1
 fi
-if sudo -n -u nobody -- sudo -n -H -u "$USER_NAME" -- /bin/sh -c true 2>/dev/null; then
+# The denial must be the kernel refusing the *secret*, not sudo or the binary refusing to start.
+if grep -q structural-secret "$ROOT/run-leak"; then echo "FAIL: secret leaked through run" >&2; exit 1; fi
+grep -Eq 'secret\.txt: (Permission denied|Operation not permitted)' "$ROOT/run-leak" || { cat "$ROOT/run-leak" >&2; exit 1; }
+if sudo -n -u nobody -- sudo -n -H -u "$USER_NAME" -- /bin/sh -c true > "$ROOT/shell-attempt" 2>&1; then
     echo "FAIL: generated sudoers rule allowed an unconfigured shell" >&2; exit 1
 fi
+grep -Eqi 'not allowed|password is required' "$ROOT/shell-attempt" || { cat "$ROOT/shell-attempt" >&2; exit 1; }
 
 if sudo -n -H -u "$USER_NAME" -- cat "$ROOT/protected/secret.txt" > "$ROOT/leak" 2>&1; then
     echo "FAIL: separate AI user read the sealed folder" >&2; exit 1
 fi
+if grep -q structural-secret "$ROOT/leak"; then echo "FAIL: secret leaked to the AI user" >&2; exit 1; fi
+grep -Eq 'secret\.txt: Permission denied' "$ROOT/leak" || { cat "$ROOT/leak" >&2; exit 1; }
 if sudo -n -H -u "$USER_NAME" -- sh -c "printf leak > '$ROOT/protected/new.txt'" 2>/dev/null; then
     echo "FAIL: separate AI user wrote the sealed folder" >&2; exit 1
 fi

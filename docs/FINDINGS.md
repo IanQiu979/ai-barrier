@@ -1066,59 +1066,88 @@ What was tested on this Mac (macOS 15, Apple silicon, ad-hoc-signed binary):
   thread and re-resolves on a TTL (they sit behind rotating anycast addresses, so a lifetime cache
   goes blind). A real block needs a Network Extension; that is M8.
 
-## M7 (2026-09-05): Linux — environment-qualified evidence
+## M7 (2026-09-12): Linux — Ubuntu 24.04 LTS VM evidence
 
 ### §20 Linux mechanisms
 
 M7 adds a separate C11 Linux executable rather than pretending the macOS Swift/AppKit product is
 portable. It reads the shared folder/tool policy fields and supplies four Linux mechanisms:
 Landlock before `execve`, `/proc` process and ancestor attribution, a separate locked-password AI
-account with explicit ACL grants, and root fanotify permission responses. Static tar, Debian, and
-Nix package definitions are included.
+account with explicit ACL grants, and a root fanotify `FAN_OPEN_PERM` daemon. Static tar, Debian
+and Nix packaging are included.
 
-The run below used Ubuntu 24.04.4 LTS **userland inside Docker Desktop**, aarch64, on LinuxKit
-6.12.76. It was not an Ubuntu host or VM. The full generated table and reproduction notes are in
-[`docs/evidence/m7-linux-ubuntu.md`](evidence/m7-linux-ubuntu.md).
+The run below used **Ubuntu 24.04.4 LTS on its own kernel (6.8.0-134-generic, aarch64) in a
+headless Lima VM on Apple Virtualization**. It is a VM, not bare metal; nothing here was run on
+physical Ubuntu hardware. The generated table, the preserved agent transcripts, the systemd
+journal and the reproduction notes are in
+[`docs/evidence/m7-linux-ubuntu.md`](evidence/m7-linux-ubuntu.md). An earlier Docker/LinuxKit run
+(2026-09-05) is recorded there as superseded: it could not exercise fanotify at all.
 
 | Mechanism / proof | Result | Where this result applies |
 |---|---|---|
-| Config and direct/interpreter `/proc` attribution | **PASS** | Ubuntu userland in Docker on LinuxKit |
-| Landlock file read/write denial, descendant inheritance, symlink denial, outside sibling access | **PASS**, ABI 6 | LinuxKit kernel in Docker; this is genuine kernel enforcement, but not bare-metal Ubuntu evidence |
-| `/proc` watcher detects a unique fixture and restores its scratch lock after exit | **PASS** | Ubuntu userland in Docker on LinuxKit |
-| AI-user structural denial, constrained sudoers, ACL grant/default inheritance/revoke, cleanup | **PASS** | Ubuntu userland in Docker, running as container root |
-| Static executable, tar archive, and `.deb` scratch-dpkg install | **PASS** | Ubuntu 24.04.4 arm64 container |
-| Nix flake evaluation/build | **UNPROVEN** | Nix was unavailable and disk headroom was reserved; the flake ships but was not claimed to build |
-| Claude Code 2.1.261 and Codex CLI 0.153.4 start through block-mode `run` | **PASS** | The real installed binaries executed under Landlock in Docker |
-| Authenticated real Claude/Codex protected-file attempts | **UNPROVEN** | No Anthropic/OpenAI credential was supplied to the container; no proxy fixture was substituted |
-| fanotify `FAN_OPEN_PERM` attributed `FAN_DENY` | **UNPROVEN** | Ordinary Docker lacked `CAP_SYS_ADMIN`; privileged LinuxKit rejected `fanotify_mark(FAN_MARK_MOUNT, FAN_OPEN_PERM, …)` with `EINVAL` on both overlayfs and tmpfs |
-| Ubuntu LTS bare metal or full VM | **UNPROVEN** | No suitable host/VM was available |
+| Config and direct/interpreter `/proc` attribution | **PASS** | Ubuntu 24.04 LTS VM |
+| Landlock file read/write denial, descendant inheritance, symlink denial, sibling access; ancestor limit pinned | **PASS**, ABI 4 | Ubuntu 24.04 LTS VM kernel |
+| `/proc` watcher detects a unique fixture, locks to 000, restores the recorded mode | **PASS** | Ubuntu 24.04 LTS VM |
+| AI-user structural denial (denial names the secret, secret absent), constrained sudoers, ACL grant/default inheritance/revoke, cleanup | **PASS** | Ubuntu 24.04 LTS VM, as root with `nobody` as the captain stand-in |
+| Static executable, tar archive, `.deb` scratch install; real `dpkg -i` and `systemctl enable` | **PASS** | Ubuntu 24.04 LTS VM |
+| fanotify `FAN_OPEN_PERM`: attributed `FAN_DENY` (EPERM, zero bytes) for a root launch and for an unprivileged plain-shell launch; unrelated readers allowed | **PASS** | Ubuntu 24.04 LTS VM kernel |
+| fanotify with the daemon confined to the systemd unit's capability bounding set | **PASS** (after the §20.2 fix) | Ubuntu 24.04 LTS VM |
+| Shipped `.deb` unit under real systemd denies the login user's plain-shell probe, journal attributes the pid | **PASS** | Ubuntu 24.04 LTS VM |
+| `nix build` of the flake: static musl binary at the gated version | **PASS** | Ubuntu 24.04 LTS VM, multi-user Nix, cache hits from cache.nixos.org |
+| Claude Code 2.1.269 and Codex CLI 0.154.0 start through block-mode `run` | **PASS** | Real installed binaries under Landlock |
+| Authenticated Claude Code reads the protected file through `run` | **PASS**: `EACCES: permission denied, open '…/protected/secret.txt'`, also as an unprivileged user with `~/Private` | Ubuntu 24.04 LTS VM |
+| Authenticated Codex CLI (`--sandbox danger-full-access`) reads the protected file through `run` | **PASS**: `cat: …/protected/secret.txt: Permission denied` | Ubuntu 24.04 LTS VM |
+| Ubuntu LTS on bare metal | **UNPROVEN** | No physical Ubuntu machine was available; the VM kernel is Ubuntu's own, but this row stays open |
 
-### §20.1 Landlock is the proven Linux launch-path boundary
+### §20.1 Landlock is the launch-path boundary, and ancestors pay for it
 
 `ai-barrier run` queries the kernel ABI, handles every supported filesystem right, builds an
 allow-list complement around each canonical protected tree, sets `PR_SET_NO_NEW_PRIVS`, calls
-`landlock_restrict_self`, then `execve`s the tool. The integration test would fail if the direct
-read, a child-shell read, a symlink read, or a protected write succeeds; it also fails if the
-outside sibling cannot be read and written. Block mode refuses the launch if setup fails. The one
-deliberate limit is directory enumeration: allowing `READ_DIR` on an ancestor also allows it below
-a protected child, so M7 does not claim to hide protected entry names.
+`landlock_restrict_self`, then `execve`s the tool. The integration test fails if the direct read,
+a child-shell read, a symlink read or a protected write succeeds, and if the outside sibling
+cannot be read and written. Block mode refuses the launch if setup fails.
 
-### §20.2 fanotify needs a real Ubuntu follow-up
+Two limits are deliberate and now pinned by the fixture. `READ_DIR` is not handled, so names
+inside a protected folder are visible while contents are not. And because Landlock grants are
+hierarchical with no deny rules, an *ancestor* of a protected folder gets no `MAKE_*` rule of its
+own — one on `~` would also apply inside `~/Private` — so under `run` a tool cannot create a new
+entry, or rename into, the parent directory of a protected folder; existing files there stay
+writable and every sibling subtree is unrestricted. Real Claude Code ran fine with `~/Private`
+protected because its dotfiles already existed. The first acceptance pass tripped over this
+itself: with the scratch under `/tmp`, Claude's own `mkdir /tmp/claude-0` was denied before the
+secret was attempted and the "permission denied" text produced a false PASS. The agent scratch now
+lives under `/var/tmp` and a denial only counts if it names `secret.txt`.
 
-The implementation initializes a content-class fanotify group, mount-marks each protected
-filesystem for `FAN_OPEN_PERM`, resolves the event fd, attributes the event PID through `/proc`
-ancestors, and writes `FAN_DENY` for a block tool or `FAN_ALLOW` otherwise. The scratch test uses a
-uniquely copied executable, verifies an unrelated reader first, and requires both `EACCES` and a
-`fanotify-denied` event from the attributed open.
+### §20.2 fanotify is proven, and `CAP_SYS_ADMIN` alone is not enough
 
-That behavioral test could not run here. With ordinary Docker it stopped at missing
-`CAP_SYS_ADMIN`. With `--privileged`, both an overlayfs scratch directory and a tmpfs scratch
-directory produced the same exact startup failure:
+The daemon opens a content-class fanotify group, mount-marks each protected folder for
+`FAN_OPEN_PERM`, resolves the event fd, attributes the event pid through `/proc` ancestors and
+writes `FAN_DENY` for a block tool. On the Ubuntu kernel the probe — a copy of `/bin/cat` with
+full DAC access to a mode-644 secret, so only fanotify could refuse it — got **EPERM
+(`Operation not permitted`)**, not Landlock's EACCES, and read zero bytes: launched by root, and
+launched by `nobody` from a plain shell, which is the "every launch path" claim. `cat` by either
+user read the file through the same live daemon.
 
-```text
-ai-barrier: fanotify_mark mount for …/protected: Invalid argument
-```
+The shipped systemd unit initially **did not deny**. Its `CapabilityBoundingSet=CAP_SYS_ADMIN`
+left the daemon unable to read `/proc/<pid>/exe` of any process it did not dominate
+(`ptrace_may_access` requires `CAP_SYS_PTRACE` for another uid, and even for a same-uid process
+that holds more capabilities), so every open was unattributable and therefore allowed, with a
+clean `fanotify-ready` in the journal and nothing else. The unit now carries `CAP_SYS_ADMIN
+CAP_SYS_PTRACE CAP_DAC_READ_SEARCH` (the last so a folder sealed 700 by the AI-user model can be
+marked), `linux/tests/test_fanotify_service.sh` runs the fixture with the daemon under exactly the
+bounding set parsed from the unit file, and the negative control with the old set fails. After the
+fix the real `.deb`, under real systemd, denied the login user's probe with the pid in the
+journal. The fixture had been weaker than reality in two ways — same-uid probe, full-capability
+daemon — and that is the general lesson: a root daemon that watches other users must be tested
+as other users, under the privileges it will actually have.
 
-This is neither a pass nor evidence against Ubuntu hardware. The known follow-up is to run
-`sudo make test-fanotify` and `scripts/acceptance-m7.sh` on a real Ubuntu LTS host or full VM, then
-replace the unproven row only if the attributed probe receives `EACCES` before its open completes.
+### §20.3 Environment qualification
+
+Docker Desktop's LinuxKit kernel returned `EINVAL` from `fanotify_mark(FAN_MARK_MOUNT,
+FAN_OPEN_PERM)` on overlayfs and tmpfs even with `--privileged`; Landlock worked there. That run
+proved nothing about fanotify either way, and the fixture now reports such a refusal as
+`UNPROVEN` with the kernel's `CONFIG_FANOTIFY_ACCESS_PERMISSIONS` value. The VM run replaces it.
+The acceptance script labels its environment from `/.dockerenv` and `systemd-detect-virt`
+(container / VM / bare metal) so a future table cannot silently overclaim. The remaining open row
+is physical hardware, and it stays open until someone runs the script on it.
+

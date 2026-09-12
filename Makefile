@@ -9,7 +9,7 @@ CPPFLAGS += -D_GNU_SOURCE -DAIB_VERSION='"$(VERSION)"' -Ilinux/include
 WARNINGS = -Wall -Wextra -Werror -Wformat=2 -Wshadow -Wconversion
 LINUX_SOURCES = linux/main.c linux/config.c linux/proc.c linux/landlock.c linux/watch.c linux/fanotify.c linux/user.c
 
-.PHONY: all linux linux-static clean test test-config-proc test-landlock test-watcher test-fanotify test-user test-packaging
+.PHONY: all linux linux-static clean test test-config-proc test-landlock test-watcher test-fanotify test-fanotify-service test-user test-packaging
 
 all: linux
 linux: build/ai-barrier
@@ -36,13 +36,16 @@ test-watcher: build/ai-barrier
 test-fanotify: build/ai-barrier
 	sh linux/tests/test_fanotify.sh
 
+test-fanotify-service: build/ai-barrier
+	sh linux/tests/test_fanotify_service.sh
+
 test-user: build/ai-barrier
 	sh linux/tests/test_user.sh
 
 test-packaging: linux-static
 	sh linux/tests/test_packaging.sh
 
-test: test-config-proc test-landlock test-watcher test-fanotify test-user test-packaging
+test: test-config-proc test-landlock test-watcher test-fanotify test-fanotify-service test-user test-packaging
 
 clean:
 	rm -rf build dist
