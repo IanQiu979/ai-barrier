@@ -10,7 +10,8 @@ public enum SpotlightProtection {
     public static func apply(to folder: String, policy: IndexingPolicy, home: String = Paths.home) throws -> String {
         guard Paths.isDirectory(folder) else { throw BarrierError.message("not a directory: \(folder)") }
         let canonical = Paths.realpath(folder)
-        guard canonical != "/" && canonical != Paths.realpath(home) else {
+        let realHome = Paths.realpath(home)
+        guard canonical != "/" && canonical != realHome && !Paths.isInside(realHome, folder: canonical) else {
             throw BarrierError.message("Refusing to apply an indexing policy to \(folder): whole-disk / whole-home protection is out of scope")
         }
         switch policy {

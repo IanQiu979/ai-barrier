@@ -11,6 +11,20 @@
 
   const replayed = new WeakSet();
 
+  // A live storage read inside the invalidated-context catch below throws the same error as
+  // sendMessage, so it can never see this value there; keep a cached copy current instead.
+  let everConfigured = false;
+  try {
+    chrome.storage.local.get(['everConfigured']).then((stored) => {
+      everConfigured = !!stored?.everConfigured;
+    }).catch(() => {});
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'local' && 'everConfigured' in changes) {
+        everConfigured = !!changes.everConfigured.newValue;
+      }
+    });
+  } catch (error) {}
+
   function banner(message, warning = false) {
     document.getElementById('ai-barrier-upload-banner')?.remove();
     const host = document.createElement('div');
@@ -93,14 +107,17 @@
       // exactly this scenario, so a promise .catch never runs and the exception would escape,
       // eating the upload with no banner and no replay.
       let stored = {};
+      let liveReadFailed = false;
       try {
         stored = (await chrome.storage.local.get(['everConfigured'])) || {};
       } catch (storageError) {
         stored = {};
+        liveReadFailed = true;
       }
+      const wasEverConfigured = liveReadFailed ? everConfigured : !!stored.everConfigured;
       // A file that could not be hashed still fails closed where the barrier was configured, but
       // it is reported as what it is rather than as a missing native host.
-      if (stored.everConfigured) {
+      if (wasEverConfigured) {
         banner(AIBarrierCore.isHashFailure(error)
           ? `AI Barrier blocked this upload: ${error.message}, so it could not be checked against protected content.`
           : `AI Barrier blocked this upload: protection was configured on this machine but is now unreachable (${error}).`);

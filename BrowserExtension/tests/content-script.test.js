@@ -24,6 +24,10 @@ function unreadableFile(name, message) {
 function load({ hostname, storedDomains, domainsDelay = 0, state, everConfigured }) {
   const banners = [];
   const listeners = {};
+  // Flips from false to true partway through a test, modelling a Chrome update invalidating the
+  // extension context *after* injection-time reads already ran but *before* the in-flight upload
+  // reaches its catch handler — the exact race the fix targets.
+  const contextState = { invalidated: false };
   const element = () => ({
     style: {}, dataset: {},
     setAttribute() {}, remove() {},
@@ -63,23 +67,32 @@ function load({ hostname, storedDomains, domainsDelay = 0, state, everConfigured
     chrome: {
       storage: {
         local: {
-          get: (keys) => new Promise((resolve) => {
-            const answer = {};
-            if (keys.includes('domains') && storedDomains) answer.domains = storedDomains;
-            if (keys.includes('everConfigured') && everConfigured) answer.everConfigured = true;
-            if (domainsDelay) setTimeout(() => resolve(answer), domainsDelay);
-            else resolve(answer);
-          })
-        }
+          get(keys) {
+            if (contextState.invalidated) return Promise.reject(new Error('Extension context invalidated.'));
+            return new Promise((resolve) => {
+              const answer = {};
+              if (keys.includes('domains') && storedDomains) answer.domains = storedDomains;
+              if (keys.includes('everConfigured') && everConfigured) answer.everConfigured = true;
+              if (domainsDelay) setTimeout(() => resolve(answer), domainsDelay);
+              else resolve(answer);
+            });
+          }
+        },
+        onChanged: { addListener() {} }
       },
-      runtime: { sendMessage: async () => state }
+      runtime: {
+        sendMessage: async () => {
+          if (contextState.invalidated) throw new Error('Extension context invalidated.');
+          return state;
+        }
+      }
     }
   };
   const context = vm.createContext(sandbox);
   for (const name of ['core.js', 'content-script.js']) {
     vm.runInContext(fs.readFileSync(path.join(EXTENSION, name), 'utf8'), context, { filename: name });
   }
-  return { listeners, banners, HTMLInputElement, StubEvent };
+  return { listeners, banners, HTMLInputElement, StubEvent, contextState };
 }
 
 function changeEvent(harness, files) {
@@ -150,6 +163,44 @@ test('a never-configured profile is warned, not blocked, when a file cannot be h
     state: { ok: true, blockedHashes: [] }
   });
   const { input, event } = changeEvent(harness, [unreadableFile('huge.bin', 'Array buffer allocation failed')]);
+
+  await harness.listeners.change(event);
+
+  assert.equal(input.replays.length, 1, 'a machine the barrier never protected must not be blocked');
+  assert.match(harness.banners.join('\n'), /could not hash/);
+});
+
+test('a previously configured profile blocks the upload when the extension context invalidates mid-upload', async () => {
+  const harness = load({
+    hostname: 'chatgpt.com',
+    state: { ok: true, blockedHashes: [] },
+    everConfigured: true
+  });
+  // Let the injection-time `everConfigured` read resolve and cache its value before the context
+  // invalidates, matching a real reload/update racing an in-flight upload rather than one at page load.
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  harness.contextState.invalidated = true;
+  const { input, event } = changeEvent(harness, [fileOf('budget.txt', 'protected facts\n')]);
+
+  await harness.listeners.change(event);
+
+  assert.equal(input.replays.length, 0,
+    'a machine the barrier once protected must fail closed even once storage.local.get also throws');
+  assert.match(harness.banners.join('\n'), /unreachable/);
+});
+
+test('a never-configured profile still warns and replays when the extension context invalidates mid-upload', async () => {
+  const harness = load({
+    hostname: 'chatgpt.com',
+    state: { ok: true, blockedHashes: [] }
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  harness.contextState.invalidated = true;
+  const { input, event } = changeEvent(harness, [fileOf('budget.txt', 'nothing secret\n')]);
 
   await harness.listeners.change(event);
 

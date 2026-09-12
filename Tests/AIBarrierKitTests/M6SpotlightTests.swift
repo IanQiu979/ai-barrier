@@ -100,6 +100,19 @@ final class M6SpotlightTests: XCTestCase {
         XCTAssertFalse(Paths.exists(root + "/" + SpotlightProtection.marker))
     }
 
+    func testNoIndexPolicyRefusesToRenameAnAncestorOfHome() throws {
+        let root = try scratch("ancestor")
+        let home = root + "/Users/ian"
+        try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+        let ancestor = root + "/Users"
+
+        XCTAssertThrowsError(try SpotlightProtection.apply(to: ancestor, policy: .noIndexSuffix, home: home))
+
+        XCTAssertTrue(Paths.isDirectory(ancestor), "the shared ancestor must not have been renamed")
+        XCTAssertFalse(Paths.exists(ancestor + ".noindex"))
+        XCTAssertTrue(Paths.isDirectory(home), "home itself must still exist under the un-renamed ancestor")
+    }
+
     func testNoIndexPolicyRefusesTheVolumeRoot() {
         XCTAssertThrowsError(try SpotlightProtection.apply(to: "/", policy: .noIndexSuffix))
         XCTAssertFalse(Paths.exists("/.noindex"))

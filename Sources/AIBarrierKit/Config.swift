@@ -539,7 +539,8 @@ public struct Config: Codable, Equatable {
             if item.path.trimmingCharacters(in: .whitespaces).isEmpty { throw BarrierError.message("folder path is empty") }
             if !item.folder.hasPrefix("/") { throw BarrierError.message("folder path must be absolute (or start with ~): \(item.path)") }
             let canonical = Paths.realpath(item.folder)
-            if canonical == "/" || canonical == Paths.realpath(Paths.home) {
+            let realHome = Paths.realpath(Paths.home)
+            if canonical == "/" || canonical == realHome || Paths.isInside(realHome, folder: canonical) {
                 throw BarrierError.message("Refusing to protect \(item.folder): whole-disk / whole-home protection is out of scope")
             }
             for prior in roots where Paths.isInside(canonical, folder: prior) || Paths.isInside(prior, folder: canonical) {
