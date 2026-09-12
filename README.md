@@ -79,8 +79,10 @@ exists. Two Landlock limits are deliberate: names inside a protected folder stay
 (`READ_DIR` is not handled, because granting it on a parent would grant it below), and a tool run
 through the barrier cannot create new entries directly in the *parent* of a protected folder
 (`~` for `~/Private`) — existing files there stay writable and sibling folders are unaffected —
-because a create grant on the parent would also apply inside the protected tree. Run
-`scripts/acceptance-m7.sh` on the target and compare with the
+because a create grant on the parent would also apply inside the protected tree. With an agent
+user configured, block-mode `run` delegates to that separate account instead of Landlock, because
+`PR_SET_NO_NEW_PRIVS` (required by Landlock) is incompatible with the setuid `sudo` needs to switch
+users. Run `scripts/acceptance-m7.sh` on the target and compare with the
 [Ubuntu 24.04 LTS VM evidence](docs/evidence/m7-linux-ubuntu.md).
 
 ## Install packages

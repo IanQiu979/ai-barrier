@@ -1118,6 +1118,12 @@ itself: with the scratch under `/tmp`, Claude's own `mkdir /tmp/claude-0` was de
 secret was attempted and the "permission denied" text produced a false PASS. The agent scratch now
 lives under `/var/tmp` and a denial only counts if it names `secret.txt`.
 
+With an agent user configured, `cmd_run`'s block-mode path execs `sudo -n -H -u <agent_user> --
+<real>` and never calls `landlock_restrict_self` for that launch: `PR_SET_NO_NEW_PRIVS` is
+incompatible with the setuid `sudo` needs to switch accounts. This is not a fallback to an
+unsandboxed launch — the M3 user-isolation model (protected folders sealed mode 700 plus explicit
+POSIX ACL grants, §16–17) provides the equivalent guarantee for that launch by construction.
+
 ### §20.2 fanotify is proven, and `CAP_SYS_ADMIN` alone is not enough
 
 The daemon opens a content-class fanotify group, mount-marks each protected folder for

@@ -105,6 +105,10 @@ static int cmd_run(int argc, char **argv) {
     if (tool_id && !tool) { fprintf(stderr, "ai-barrier: unknown tool %s\n", tool_id); return 1; }
     enum aib_mode mode = tool ? tool->mode : AIB_BLOCK;
     if (mode == AIB_BLOCK && cfg.agent_user[0]) {
+        /* Landlock is deliberately not applied on this path: landlock_restrict_self
+         * requires PR_SET_NO_NEW_PRIVS, which disables the setuid bit sudo needs
+         * below. This launch relies instead on the separate-account isolation
+         * (protected folders sealed mode 700 plus explicit POSIX ACL grants). */
         char **args = calloc((size_t)(argc - pi + 8), sizeof *args);
         if (!args) return 1;
         int j = 0;
