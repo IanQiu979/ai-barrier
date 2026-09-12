@@ -5,6 +5,9 @@
 
   outputs = { self, nixpkgs }:
     let
+      # Same gate as scripts/barrier-version.sh: the version the binary reports is the one packaged.
+      version = builtins.head (builtins.match ".*public static let current = \"([^\"]+)\".*"
+        (builtins.readFile ./Sources/AIBarrierKit/BarrierAction.swift));
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
     in {
@@ -13,15 +16,15 @@
         in {
           default = pkgs.pkgsStatic.stdenv.mkDerivation {
             pname = "ai-barrier";
-            version = "1.0.0";
+            inherit version;
             src = self;
             strictDeps = true;
             buildPhase = ''
-              make linux-static CC="$CC"
+              make linux-static CC="$CC" VERSION="${version}"
             '';
             doCheck = true;
             checkPhase = ''
-              test "$(build/ai-barrier version)" = 1.0.0
+              test "$(build/ai-barrier version)" = "${version}"
               ${pkgs.file}/bin/file build/ai-barrier | ${pkgs.gnugrep}/bin/grep -q "statically linked"
             '';
             installPhase = ''

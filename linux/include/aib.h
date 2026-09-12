@@ -6,7 +6,9 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define AIB_VERSION "1.0.0"
+#ifndef AIB_VERSION
+#error "AIB_VERSION is supplied by the Makefile from scripts/barrier-version.sh; build with make"
+#endif
 #define AIB_MAX_FOLDERS 32
 #define AIB_MAX_TOOLS 64
 #define AIB_MAX_MATCHES 16
