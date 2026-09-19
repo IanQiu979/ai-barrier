@@ -527,8 +527,8 @@ public struct Config: Codable, Equatable {
     /// watcher still has something to guard). Under sudo the invoking user's store counts too.
     /// Injectable so tests decide the answer without a state dir.
     public static var vaultStoreExists: () -> Bool = {
-        if Paths.exists(Paths.vaultDir + "/registry.json") { return true }
-        if Paths.isRoot, let captain = Account.invoking(), captain.uid != 0 { return Paths.exists(Paths.vaultDir(home: captain.home) + "/registry.json") }
+        if VaultStore.storeExists(dir: Paths.vaultDir) { return true }
+        if Paths.isRoot, let captain = Account.invoking(), captain.uid != 0 { return VaultStore.storeExists(dir: Paths.vaultDir(home: captain.home)) }
         return false
     }
 

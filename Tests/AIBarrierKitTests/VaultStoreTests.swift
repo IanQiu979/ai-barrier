@@ -503,6 +503,33 @@ final class VaultStoreDoctorTests: VaultStoreTestCase {
         try "junk".write(toFile: store.registryPath, atomically: true, encoding: .utf8)
         XCTAssertEqual(Doctor.vaultStoreChecks(store: store).map(\.verdict), [.fail])
     }
+
+    func testADeletedRegistryWithImagesBehindItIsOneFailureAndStillCountsAsAStore() throws {
+        let probe = Config.vaultStoreExists
+        defer { Config.vaultStoreExists = probe }
+        Config.vaultStoreExists = { [unowned self] in VaultStore.storeExists(dir: store.dir) }
+        XCTAssertFalse(VaultStore.storeExists(dir: store.dir))
+        XCTAssertThrowsError(try Config(folders: [], tools: []).validate(), "no store yet: an empty folder list is invalid")
+        _ = try store.createOwnerKey()
+        XCTAssertTrue(VaultStore.storeExists(dir: store.dir))
+        let item = try store.moveIn(path: try makeSource("Doc"), policy: VaultPolicy(ownerOnly: .edit))
+        try FileManager.default.removeItem(atPath: store.registryPath)
+        XCTAssertTrue(VaultStore.storeExists(dir: store.dir), "images behind a deleted registry are still a store to guard")
+        XCTAssertNotNil(VaultStore.liveIfPresent(dir: store.dir, keychain: MemoryKeychain(), images: images.backend))
+        XCTAssertNoThrow(try Config(folders: [], tools: []).validate(), "the watcher must still start on an empty folder list")
+        let checks = Doctor.vaultStoreChecks(store: store)
+        XCTAssertEqual(checks.map(\.verdict), [.fail], checks.map(\.line).joined(separator: "\n"))
+        XCTAssertEqual(checks.first?.name, "vault registry")
+        XCTAssertTrue(checks.first?.detail.contains(store.registryPath) ?? false)
+        XCTAssertTrue(checks.first?.detail.contains((item.image as NSString).lastPathComponent) ?? false, "names the leftover image")
+        XCTAssertEqual(store.tick().tampering, [checks.first!.detail], "doctor and the watcher banner say the same thing")
+        XCTAssertFalse(Paths.exists(store.registryPath), "nothing recreates the registry")
+        // An empty store directory (registry gone, nothing behind it) is not a store.
+        try FileManager.default.removeItem(atPath: item.image)
+        XCTAssertFalse(VaultStore.storeExists(dir: store.dir))
+        XCTAssertTrue(Doctor.vaultStoreChecks(store: store).isEmpty)
+        XCTAssertNil(VaultStore.liveIfPresent(dir: store.dir, keychain: MemoryKeychain(), images: images.backend))
+    }
 }
 
 // MARK: Time-lock

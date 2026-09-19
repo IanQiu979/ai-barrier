@@ -367,7 +367,29 @@ public final class VaultStore {
     /// has images and possibly mounted volumes under `open/`, and the watcher must keep
     /// sealing those and reporting the tampering rather than treating the store as absent.
     public static func liveIfPresent(dir: String = Paths.vaultDir, keychain: VaultKeychain? = nil, images: VaultImageBackend = .live) -> VaultStore? {
-        Paths.isDirectory(dir) ? VaultStore(dir: dir, keychain: keychain, images: images) : nil
+        storeExists(dir: dir) ? VaultStore(dir: dir, keychain: keychain, images: images) : nil
+    }
+
+    /// The one definition of "a vault store exists" shared by the watcher, `Config.validate`,
+    /// the launchd park decision and `doctor`: its registry exists, or images / mount points
+    /// remain under it with the registry gone (which is tampering to guard, not absence).
+    public static func storeExists(dir: String = Paths.vaultDir) -> Bool {
+        Paths.exists(dir + "/registry.json") || !leftovers(dir: dir).isEmpty
+    }
+
+    /// Entries under `items/` and `open/` (absolute paths), which the registry should account for.
+    static func leftovers(dir: String) -> [String] {
+        [dir + "/items", dir + "/open"].flatMap { d in
+            ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).filter { $0 != ".DS_Store" }.sorted().map { d + "/" + $0 }
+        }
+    }
+
+    /// The tampering line for a registry that is gone while the store is not empty; nil otherwise.
+    public var missingRegistryTampering: String? {
+        guard !exists else { return nil }
+        let left = VaultStore.leftovers(dir: dir)
+        guard !left.isEmpty else { return nil }
+        return "\(registryPath) is missing but the store is not empty (\(left.count) entr\(left.count == 1 ? "y" : "ies") under \(dir): \(left.map { ($0 as NSString).lastPathComponent }.joined(separator: ", "))); restore it from a backup"
     }
 
     public var exists: Bool { Paths.exists(registryPath) }
@@ -886,8 +908,7 @@ public final class VaultStore {
         var out = TickOutcome()
         guard exists else {
             out.resealed += sealStrayMounts()
-            let leftovers = [itemsDir, openDir].flatMap { d in ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).filter { $0 != ".DS_Store" }.map { d + "/" + $0 } }
-            if !leftovers.isEmpty { out.tampering.append("\(registryPath) is missing but the store is not empty (\(leftovers.count) entr\(leftovers.count == 1 ? "y" : "ies") under \(dir)); restore it from a backup") }
+            if let t = missingRegistryTampering { out.tampering.append(t) }
             return out
         }
         if registryCorrupt {

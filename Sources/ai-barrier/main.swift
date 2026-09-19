@@ -1812,8 +1812,8 @@ let opts = parse(Array(CommandLine.arguments.dropFirst()))
 // Root commands (`install --system`, `watch --system --user X`) validate the captain's config, whose
 // empty `folders` list is only valid against the captain's vault store, not root's.
 if Paths.isRoot, let captain = opts.values["user"].flatMap(Account.lookup(name:)), captain.uid != 0 {
-    let registry = Paths.vaultDir(home: captain.home) + "/registry.json"
-    Config.vaultStoreExists = { Paths.exists(registry) || Paths.exists(Paths.vaultDir + "/registry.json") }
+    let captainStore = Paths.vaultDir(home: captain.home)
+    Config.vaultStoreExists = { VaultStore.storeExists(dir: captainStore) || VaultStore.storeExists(dir: Paths.vaultDir) }
 }
 if opts.flags.contains("help") { usage(exitCode: 0) }
 if opts.flags.contains("version") { print(BarrierVersion.current); exit(0) }

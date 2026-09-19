@@ -508,8 +508,12 @@ public enum Doctor {
     /// images, and the store secret's owner-wrapped copy exists. The keychain itself is not read:
     /// a read from a binary the item does not yet trust prompts, and `doctor` must stay silent.
     public static func vaultStoreChecks(store: VaultStore, now: Date = Date()) -> [Check] {
-        guard store.exists else { return [] }
+        guard VaultStore.storeExists(dir: store.dir) else { return [] }
         var out: [Check] = []
+        if let missing = store.missingRegistryTampering {
+            out.append(Check(.fail, "vault registry", missing))
+            return out
+        }
         if store.registryCorrupt {
             out.append(Check(.fail, "vault registry", "\(store.registryPath) does not decode; nothing is overwritten — restore it from a backup"))
             return out
