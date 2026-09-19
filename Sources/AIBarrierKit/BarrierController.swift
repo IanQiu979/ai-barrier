@@ -226,17 +226,13 @@ public final class BarrierController {
     }
 
     /// The configured entry for `path`, compared literally and symlink-resolved; nil when it is
-    /// not protected. Throws when it is the only protected folder: the config cannot be left
-    /// empty, so it cannot be released by `vault move-in`.
+    /// not protected. The last watched folder may leave too: an empty `folders` list is valid
+    /// once the vault store exists (`Config.vaultStoreExists`).
     public func releasableFolder(at path: String) throws -> ProtectedFolder? {
         guard Paths.exists(configPath) else { return nil }
         let config = try loadConfig()
         let folder = Paths.expand(path), real = Paths.realpath(folder)
-        guard let match = config.folders.first(where: { $0.folder == folder || Paths.realpath($0.folder) == real }) else { return nil }
-        if config.folders.count == 1 {
-            throw BarrierError.message("\(match.folder) is the only protected folder and the config cannot be empty; protect another folder first (`ai-barrier init --folder <path>`), then move this one in")
-        }
-        return match
+        return config.folders.first { $0.folder == folder || Paths.realpath($0.folder) == real }
     }
 
     /// Drop a folder from the config (the mirror of `addFolder`, used when it moves into the

@@ -548,6 +548,9 @@ public enum Doctor {
         var out = systemChecks(layout: layout, account: account, config: config)
         out += vaultStoreChecks(store: VaultStore(dir: Paths.vaultDir(home: account.home)))
         if let c = config {
+            if c.folders.isEmpty {
+                out.append(Check(.info, "protected folders", "none configured; the watcher guards only the vault store. `ai-barrier init --folder <path>` (or `vault move-out`) adds one"))
+            }
             out += spotlightAndIntelligenceChecks(config: c)
             out += vaultChecks(config: c, ownerKeyExists: VaultStore(dir: Paths.vaultDir(home: account.home)).hasOwnerKey)
             out += agentUserChecks(config: c, account: account, grants: Grants.load(path: Grants.path(stateDir: Paths.stateDir(home: account.home))))

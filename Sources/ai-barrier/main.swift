@@ -546,8 +546,7 @@ func cmdWatch(_ o: Options) {
         guard let act = BlockAction(rawValue: a) else { fail("--action must be lock or kill") }
         cfg.watcher.blockAction = act
     }
-    let missing = cfg.folders.filter { !Paths.isDirectory($0.folder) }
-    guard missing.count != cfg.folders.count else { park("all protected folders are missing: \(missing.map(\.folder).joined(separator: ", "))") }
+    if let why = Watcher.parkReason(config: cfg) { park(why) }
     var ignore: Set<pid_t> = []
     for s in (o.values["ignore-pid"] ?? "").split(separator: ",") { if let p = Int32(s) { ignore.insert(p) } }
     let sink = EventSink(notify: cfg.watcher.notify && !o.flags.contains("no-notify"))
@@ -1807,6 +1806,12 @@ func usage(exitCode: Int32 = 2) -> Never {
 }
 
 let opts = parse(Array(CommandLine.arguments.dropFirst()))
+// Root commands (`install --system`, `watch --system --user X`) validate the captain's config, whose
+// empty `folders` list is only valid against the captain's vault store, not root's.
+if Paths.isRoot, let captain = opts.values["user"].flatMap(Account.lookup(name:)), captain.uid != 0 {
+    let registry = Paths.vaultDir(home: captain.home) + "/registry.json"
+    Config.vaultStoreExists = { Paths.exists(registry) || Paths.exists(Paths.vaultDir + "/registry.json") }
+}
 if opts.flags.contains("help") { usage(exitCode: 0) }
 if opts.flags.contains("version") { print(BarrierVersion.current); exit(0) }
 switch opts.positional.first ?? "" {

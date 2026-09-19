@@ -213,6 +213,15 @@ public final class Watcher {
         return outcome
     }
 
+    /// Why a launchd-started watcher should park (exit 0) rather than run: every configured folder
+    /// is absent. An empty `folders` list is not that — the config only validates empty when the
+    /// vault store exists, and the store is watched on every poll regardless of folders.
+    public static func parkReason(config: Config, isDirectory: (String) -> Bool = Paths.isDirectory) -> String? {
+        let missing = config.folders.filter { !isDirectory($0.folder) }
+        guard !config.folders.isEmpty, missing.count == config.folders.count else { return nil }
+        return "all protected folders are missing: \(missing.map(\.folder).joined(separator: ", "))"
+    }
+
     /// One poll. Events fire on *tool-level* transitions (a Chromium app is a swarm of helper
     /// processes; nobody wants one banner per renderer).
     @discardableResult

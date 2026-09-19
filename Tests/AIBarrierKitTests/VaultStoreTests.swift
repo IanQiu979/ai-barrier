@@ -287,7 +287,10 @@ final class VaultStoreMoveTests: VaultStoreTestCase {
         XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: store.itemsDir)) ?? [], [])
     }
 
-    func testBarrierControllerReleasesAWatchedFolderFromTheConfigButNeverTheLastOne() throws {
+    func testBarrierControllerReleasesAWatchedFolderEvenTheLastOne() throws {
+        let probe = Config.vaultStoreExists
+        defer { Config.vaultStoreExists = probe }
+        Config.vaultStoreExists = { [unowned self] in store.exists }
         _ = try store.createOwnerKey()
         let one = try makeSource("One"), two = try makeSource("Two")
         let configPath = root + "/config.json"
@@ -299,12 +302,33 @@ final class VaultStoreMoveTests: VaultStoreTestCase {
         XCTAssertTrue(item.wasWatched)
         XCTAssertEqual(try Config.load(path: configPath).folders.map(\.folder), [two], "the entry is gone from the saved config")
         XCTAssertFalse(Paths.exists(one))
-        XCTAssertThrowsError(try store.moveIn(path: two, policy: VaultPolicy(ownerOnly: .edit))) { XCTAssertTrue("\($0)".contains("only protected folder"), "\($0)") }
-        XCTAssertTrue(Paths.exists(two + "/a.txt"))
-        XCTAssertEqual(try Config.load(path: configPath).folders.map(\.folder), [two])
+        // The last watched folder may go too: the saved config decodes with an empty list because
+        // the store exists, and the watcher still has the store to guard.
+        let last = try store.moveIn(path: two, policy: VaultPolicy(ownerOnly: .edit))
+        XCTAssertTrue(last.wasWatched); XCTAssertFalse(Paths.exists(two))
+        XCTAssertEqual(try Config.load(path: configPath).folders.count, 0)
+        XCTAssertNil(Watcher.parkReason(config: try Config.load(path: configPath)))
+        Config.vaultStoreExists = { false }
+        XCTAssertThrowsError(try Config.load(path: configPath), "without a store an empty list is still invalid")
         // Without a config nothing is watched.
         try FileManager.default.removeItem(atPath: configPath)
         XCTAssertNil(try controller.releasableFolder(at: two))
+    }
+
+    func testTheOnlyConfiguredFolderBeingAVaultGetsTheVaultRefusal() throws {
+        _ = try store.createOwnerKey()
+        let src = try makeSource("Private")
+        let configPath = root + "/config.json"
+        try Config(folders: [ProtectedFolder(path: src, mode: .closedUntilHuman, vault: VaultConfig(image: root + "/Private.sparsebundle"))], tools: []).save(path: configPath)
+        let controller = BarrierController(configPath: configPath)
+        store.barrier = VaultBarrierLink(watchedFolder: { try controller.releasableFolder(at: $0) }, removeWatch: { try controller.removeFolder(path: $0) })
+        XCTAssertThrowsError(try store.moveIn(path: src, policy: VaultPolicy(ownerOnly: .edit))) {
+            XCTAssertTrue("\($0)".contains("closed-until-human folder vault"), "\($0)")
+            XCTAssertTrue("\($0)".contains("vault open --folder Private"), "\($0)")
+        }
+        XCTAssertTrue(Paths.exists(src + "/a.txt")); XCTAssertTrue(store.items().isEmpty)
+        XCTAssertEqual(try Config.load(path: configPath).folders.count, 1)
+        XCTAssertThrowsError(try controller.removeFolder(path: src)) { XCTAssertTrue("\($0)".contains("folder vault"), "\($0)") }
     }
 }
 
@@ -609,6 +633,48 @@ final class VaultStoreWatcherTests: XCTestCase {
         watcher.vaultStoreDir = home + "/absent"
         _ = watcher.tick()
         XCTAssertEqual(seen.last, [])
+    }
+
+    func testAnEmptyFolderListStillTicksTheVaultStore() throws {
+        let probe = Config.vaultStoreExists
+        defer { Config.vaultStoreExists = probe }
+        Config.vaultStoreExists = { true }
+        let home = NSTemporaryDirectory() + "aib-vsw-empty-\(getpid())"
+        let storeDir = home + "/vault"
+        try FileManager.default.createDirectory(atPath: storeDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: home) }
+        let config = try Config.decode(Data(#"{"folders":[],"tools":[]}"#.utf8))
+        let sink = EventSink(notify: false); sink.quiet = true
+        let watcher = Watcher(config: config, sink: sink)
+        watcher.vaultStoreDir = storeDir
+        watcher.snapshot = { _ in [] }
+        var polls = 0
+        watcher.vaultStoreTick = { _ in polls += 1; var out = VaultStore.TickOutcome(); out.resealed = ["Notes"]; return out }
+        let r = watcher.tick()
+        XCTAssertEqual(polls, 1); XCTAssertEqual(r.vaultStore.resealed, ["Notes"])
+        _ = watcher.tick()
+        XCTAssertEqual(polls, 2)
+    }
+}
+
+final class VaultStoreEmptyConfigDoctorTests: XCTestCase {
+    func testDoctorReportsNoFoldersPlusAStoreAsInformation() throws {
+        let probe = Config.vaultStoreExists
+        defer { Config.vaultStoreExists = probe }
+        Config.vaultStoreExists = { true }
+        let dir = NSTemporaryDirectory() + "aib-doctor-empty-\(getpid())"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let home = dir + "/captain"
+        let store = VaultStore(dir: Paths.vaultDir(home: home), keychain: MemoryKeychain())
+        _ = try store.createOwnerKey()
+        let config = try Config.decode(Data(#"{"folders":[],"tools":[]}"#.utf8))
+        let account = Account(name: "captain", uid: getuid(), gid: getgid(), home: home)
+        let checks = Doctor.run(config: config, layout: SystemLayout.harness(root: dir + "/system"), account: account)
+        let line = checks.first { $0.name == "protected folders" }
+        XCTAssertEqual(line?.verdict, .info, checks.map(\.line).joined(separator: "\n"))
+        XCTAssertTrue(line?.detail.contains("vault store") ?? false)
+        XCTAssertEqual(checks.first { $0.name == "owner key" }?.verdict, .pass)
+        XCTAssertNil(checks.first { $0.name == "config" }, "an empty folder list is not a missing config")
     }
 }
 

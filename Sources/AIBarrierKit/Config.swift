@@ -522,8 +522,18 @@ public struct Config: Codable, Equatable {
         return cfg
     }
 
+    /// Whether the M8 vault store exists for the account whose config this is: an empty
+    /// `folders` list is valid only then (the store is the barrier's own protected thing, so the
+    /// watcher still has something to guard). Under sudo the invoking user's store counts too.
+    /// Injectable so tests decide the answer without a state dir.
+    public static var vaultStoreExists: () -> Bool = {
+        if Paths.exists(Paths.vaultDir + "/registry.json") { return true }
+        if Paths.isRoot, let captain = Account.invoking(), captain.uid != 0 { return Paths.exists(Paths.vaultDir(home: captain.home) + "/registry.json") }
+        return false
+    }
+
     public func validate() throws {
-        if folders.isEmpty { throw BarrierError.message("folders is empty") }
+        if folders.isEmpty && !Config.vaultStoreExists() { throw BarrierError.message("folders is empty (and there is no vault store to guard); `ai-barrier init --folder <path>`") }
         var roots: [String] = []
         for item in folders {
             if item.path.trimmingCharacters(in: .whitespaces).isEmpty { throw BarrierError.message("folder path is empty") }
