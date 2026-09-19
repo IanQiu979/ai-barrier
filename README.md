@@ -124,15 +124,19 @@ Publishing is a separate, deliberate act:
 ## Quick start
 
 The app's first run asks for a folder first, then shows all catalogued tools set to **Block** so
-only exceptions need changing. Choose **Vault** for a folder that stays encrypted and closed until
-Touch ID, or **Watch** for a normal folder that the watcher locks while an outside AI tool runs.
-The dashboard then shows every protected folder, current AI processes with their **Allowed** /
-**Denied** / **Not running** verdict, installed GUI tools that can be opened inside the barrier,
-and the recent event log. That verdict is *effective* access — the Seatbelt profile, a closed
-vault and the folder lock combined — so a row can read `Allowed` next to a folder shown `Closed`
-when the process could lift the lock itself; the row says why. A single lock icon in the menu bar
-carries the same live state (teal protected, amber a vault is open, red a recent denial or alert)
-and reopens the window.
+only exceptions need changing. Choose **Closed until you** for a folder that stays encrypted and
+unmounted until a human opens it, or **Watched** for a normal folder that the watcher locks while
+an outside AI tool runs. The window's **Barrier** section then holds today's features: **Activity**
+shows current AI processes with their **Allowed** / **Denied** / **Not running** verdict and the
+recent event log, **AI tools** the catalog with each tool's mode and one-click launches inside the
+barrier, and **Watched folders** every protected folder with its effective state and open/close
+action. That verdict is *effective* access — the Seatbelt profile, a closed vault and the folder
+lock combined — so a row can read `Allowed` next to a folder shown `Closed` when the process could
+lift the lock itself; the row says why. The mark in the menu bar carries the same live state
+(white with a stepped seam while everything is sealed, amber with a straight seam while something
+is open, red after a refusal or alert), and its popover reopens the window. The Vault and
+Time-locks sections show sample data until the vault core lands
+([docs/design/vault-design-round-1.md](docs/design/vault-design-round-1.md)).
 
 The equivalent CLI path is:
 
