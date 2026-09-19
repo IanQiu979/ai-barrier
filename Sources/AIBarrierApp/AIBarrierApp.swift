@@ -81,8 +81,10 @@ struct AIBarrierMenuBarApp: App {
     }
 
     /// White (a template glyph) while everything is sealed, amber while something is open, red
-    /// after a refusal: the mark and the status light are the same object.
+    /// after a refusal: the mark and the status light are the same object. A refusal wins over an
+    /// open item because it is the one that needs the human.
     private var menuTint: StateLight? {
+        if model.vault.items.contains(where: { if case .refused = $0.state { true } else { false } }) { return .alert }
         if !model.vault.openItems.isEmpty { return .open }
         switch model.snapshot.accent {
         case .protected: return nil

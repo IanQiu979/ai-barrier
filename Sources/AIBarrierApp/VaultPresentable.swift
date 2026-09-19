@@ -15,6 +15,11 @@ import Combine
 //   3. implements the intents. Each intent is `async throws`: the views show the thrown error's
 //      `localizedDescription` and never guess the outcome — the item's next `state` is the truth.
 //      `ownerKey` parameters carry the 25 cleaned characters (A–Z without I/O, 2–9), no spaces.
+//   4. splits owner-key creation in two: `generateOwnerKey()` returns a candidate and persists
+//      nothing (`ownerKey` stays nil, so a quit before the human has written it down leaves the
+//      vault without a key rather than with a lost one); `commitOwnerKey()` persists the candidate
+//      from the same generate call and sets `ownerKey`. The setup screen calls generate on the
+//      "Generate my key" button and commit on Continue, after both acknowledgements.
 //
 // There is deliberately no "cancel time-lock" intent: nothing opens a time-lock sooner, and
 // the view renders "Open now — unavailable" disabled. There is also no biometric intent.
@@ -185,8 +190,12 @@ protocol VaultStore: ObservableObject {
     /// Pull fresh state; called from the window's sampler tick.
     func refresh()
 
-    /// Generate the owner key. Returns the 25 characters exactly once; nothing stores the string.
+    /// Generate a candidate owner key. Returns the 25 characters exactly once; nothing stores the
+    /// string and nothing is persisted until `commitOwnerKey()`.
     func generateOwnerKey() async throws -> String
+    /// Persist the key from the last `generateOwnerKey()` and set `ownerKey`. Throws when nothing
+    /// was generated.
+    func commitOwnerKey() async throws
     /// Verify a typed key without opening anything (Settings → "Show owner key").
     func verifyOwnerKey(_ key: String) async throws -> Bool
 
@@ -280,9 +289,17 @@ final class PreviewVaultStore: VaultStore {
 
     func refresh() {}
 
+    private var pendingOwnerKey: String?
+
     func generateOwnerKey() async throws -> String {
-        ownerKey = OwnerKeyStatus(setAt: Date())
+        pendingOwnerKey = PreviewVaultStore.sampleKey
         return PreviewVaultStore.sampleKey
+    }
+
+    func commitOwnerKey() async throws {
+        guard pendingOwnerKey != nil else { throw VaultUIError.noKeyGenerated }
+        pendingOwnerKey = nil
+        ownerKey = OwnerKeyStatus(setAt: Date())
     }
 
     func verifyOwnerKey(_ key: String) async throws -> Bool {
@@ -353,10 +370,12 @@ final class PreviewVaultStore: VaultStore {
 
 enum VaultUIError: LocalizedError {
     case wrongKey(attemptsLeft: Int)
+    case noKeyGenerated
 
     var errorDescription: String? {
         switch self {
         case .wrongKey(let left): "Wrong owner key. \(left) attempts left before a 30 s pause."
+        case .noKeyGenerated: "No owner key has been generated yet."
         }
     }
 }

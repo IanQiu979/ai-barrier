@@ -62,6 +62,18 @@ final class VaultPresentableTests: XCTestCase {
         XCTAssertEqual(store.item("contracts")?.state, .timeLocked(opensAt: opensAt))
     }
 
+    func testOwnerKeyIsNotPersistedUntilCommitted() async throws {
+        let store = PreviewVaultStore(ownerKey: nil)
+        await XCTAssertThrowsErrorAsync(try await store.commitOwnerKey())
+        XCTAssertNil(store.ownerKey)
+        let key = try await store.generateOwnerKey()
+        XCTAssertTrue(OwnerKeyFormat.isComplete(key))
+        XCTAssertNil(store.ownerKey, "a quit before Continue must leave the vault without a key, not with a lost one")
+        try await store.commitOwnerKey()
+        XCTAssertNotNil(store.ownerKey)
+        await XCTAssertThrowsErrorAsync(try await store.commitOwnerKey())
+    }
+
     func testMoveOutNeedsTheKeyAndRemovesTheItem() async throws {
         let store = PreviewVaultStore()
         await XCTAssertThrowsErrorAsync(try await store.moveOut(id: "contracts", destinationPath: "/tmp", keepBarrier: true,
@@ -78,8 +90,16 @@ final class VaultPresentableTests: XCTestCase {
         XCTAssertEqual(Formatters.bytes(1_200_000), "1.2 MB")
         XCTAssertEqual(Formatters.bytes(14_000), "14 KB")
         XCTAssertEqual(Formatters.bytes(2_400_000_000), "2.4 GB")
-        XCTAssertEqual(Formatters.remaining(Formatters.date(2026, 10, 24, 9, 0), now: now, hours: true), "35 d 10 h")
-        XCTAssertEqual(Formatters.remaining(Formatters.date(2027, 1, 1, 9, 0), now: now), "104 d")
+        // Wall-clock spans in a zone with no DST transition, so the expectation holds wherever the
+        // suite runs; the sample dates themselves are local because the mockups are.
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let utcDate = { (y: Int, m: Int, d: Int, h: Int, min: Int) in
+            utc.date(from: DateComponents(year: y, month: m, day: d, hour: h, minute: min))!
+        }
+        let utcNow = utcDate(2026, 9, 18, 22, 53)
+        XCTAssertEqual(Formatters.remaining(utcDate(2026, 10, 24, 9, 0), now: utcNow, hours: true), "35 d 10 h")
+        XCTAssertEqual(Formatters.remaining(utcDate(2027, 1, 1, 9, 0), now: utcNow), "104 d")
         XCTAssertEqual(Formatters.remaining(now.addingTimeInterval(11 * 60 + 42), now: now), "11 min")
         XCTAssertEqual(Formatters.countdown(now.addingTimeInterval(11 * 60 + 42), now: now), "11:42")
         XCTAssertEqual(Formatters.lastOpened(nil, now: now), "Never")

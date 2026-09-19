@@ -18,9 +18,11 @@ system maps onto the code so nobody re-derives it, and what the renders in `roun
 | Previews and the headless renderer | `DesignPreviews.swift`; `AIBarrierApp --render-design <dir> [--render-scale 1\|2]` |
 | Mark assets, menu-bar templates, app-icon set | `Assets/` (see `Assets/Logo/README.md`) |
 
-`Tests/AIBarrierAppTests/DesignSystemTests.swift` enforces the rules on the source: no colour
-outside `Theme.swift`, no green, no biometrics except the sentence that rejects them, three type
-weights, one product-name constant.
+`scripts/lint-design.sh` enforces the textual rules on the source (run by
+`scripts/test-packaging.sh`): no colour outside `Theme.swift`, no green, no biometrics except the
+sentence that rejects them, three type weights, one product-name constant.
+`Tests/AIBarrierAppTests/DesignSystemTests.swift` checks the behavioural half: token values, the
+mark's geometry and the menu-bar template images.
 
 ## Token names
 
@@ -68,6 +70,9 @@ Deviations from the mockups that were kept on purpose:
 - **The mark is the captain's own** (2026-09-19): one block cut by a stepped seam. The seam
   straightens while something is open, in the sidebar, the popover and the menu bar together.
   The `BarrierMark` shape draws it from geometry; the menu bar uses the shipped template PNGs.
+- **An armed time-lock offers no "Move out when it opens"** (mockups 01 and 07 draw the button).
+  The `VaultStore` contract has no scheduled move-out intent yet, and the ordinary move-out sheet
+  would contradict "Nothing opens it sooner"; the button returns once Lane B ships the intent.
 
 ## Motion
 

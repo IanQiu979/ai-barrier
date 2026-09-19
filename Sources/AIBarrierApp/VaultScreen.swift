@@ -31,11 +31,11 @@ struct VaultScreen<Store: VaultStore>: View {
 
     private var subtitle: some View {
         let open = store.openItems.count
-        let sealed = store.items.count - open
+        let sealed = store.sealedCount
         return HStack(spacing: 0) {
             Text("\(store.items.count) items · \(Formatters.bytes(store.totalBytes)) · ")
             + Text(open == 0 ? "everything sealed" : "\(open) open").fontWeight(open == 0 ? .regular : .medium).foregroundColor(open == 0 ? Theme.Ink.ink2 : Theme.Ink.ink1)
-            + Text(open == 0 ? "" : (sealed == store.items.count - 1 ? " · everything else sealed" : " · \(sealed) sealed"))
+            + Text(open == 0 ? "" : (sealed == store.items.count - open ? " · everything else sealed" : " · \(sealed) sealed"))
             if store.isSampleData {
                 Text(" · sample data").foregroundStyle(Theme.Ink.ink3)
             }
@@ -228,8 +228,6 @@ struct VaultInspector<Store: VaultStore>: View {
                     .buttonStyle(.secondaryFill)
             case .timeLocked:
                 Button("Open now — unavailable") {}.buttonStyle(.secondaryFill).disabled(true)
-                Button("Move out when it opens") { model.sheet = .moveOut(itemID: item.id) }
-                    .buttonStyle(.secondaryFill)
             default:
                 EmptyView()
             }

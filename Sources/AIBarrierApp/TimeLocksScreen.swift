@@ -247,11 +247,8 @@ struct TimeLockInspector<Store: VaultStore>: View {
                     Statement(state: .timed, text: Text("Nothing opens it sooner."),
                               detail: "Not the owner key, not reinstalling \(Brand.name). The background agent holds the timer and opens it at \(Formatters.time(lock.opensAt)) even if this app is closed.",
                               font: Theme.Typography.label)
-                    VStack(spacing: 10) {
-                        Button("Open now — unavailable") {}.buttonStyle(.secondaryFill).disabled(true)
-                            .accessibilityHint("A time-lock cannot be opened early, not even with the owner key")
-                        Button("Move out when it opens") { model.sheet = .moveOut(itemID: item.id) }.buttonStyle(.secondaryFill)
-                    }
+                    Button("Open now — unavailable") {}.buttonStyle(.secondaryFill).disabled(true)
+                        .accessibilityHint("A time-lock cannot be opened early, not even with the owner key")
                 } else {
                     VStack(spacing: 10) {
                         Button("Open with the owner key…") { model.sheet = .unlock(itemID: item.id) }.buttonStyle(.primaryFill)

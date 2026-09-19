@@ -1,73 +1,10 @@
 import XCTest
 @testable import AIBarrierApp
 
-/// The design system's rules, enforced on the source: every colour is a token in Theme.swift,
-/// nothing is green, and no biometric ever appears except in the copy that rejects it.
+/// The design system as behaviour: the tokens' values, the mark's geometry and the menu-bar
+/// images. The textual rules (no colour outside Theme.swift, no green, no biometrics, three
+/// weights, one product-name literal) are `scripts/lint-design.sh`, run by test-packaging.sh.
 final class DesignSystemTests: XCTestCase {
-    private static let sourceDir = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        .appendingPathComponent("Sources/AIBarrierApp")
-
-    private func appSources() throws -> [(name: String, text: String)] {
-        let files = try FileManager.default.contentsOfDirectory(atPath: Self.sourceDir.path).filter { $0.hasSuffix(".swift") }.sorted()
-        XCTAssertGreaterThan(files.count, 8, "expected the app's Swift sources at \(Self.sourceDir.path)")
-        return try files.map { ($0, try String(contentsOf: Self.sourceDir.appendingPathComponent($0), encoding: .utf8)) }
-    }
-
-    /// Strip `//` comments so prose in a comment cannot trip the lint.
-    private func code(_ text: String) -> String {
-        text.split(separator: "\n", omittingEmptySubsequences: false)
-            .map { line -> String in
-                if let range = line.range(of: "//") { return String(line[..<range.lowerBound]) }
-                return String(line)
-            }
-            .joined(separator: "\n")
-    }
-
-    func testNoLiteralColoursOutsideTheme() throws {
-        let banned = ["Color.white", "Color.black", "Color.red", "Color.green", "Color.blue", "Color.gray",
-                      "Color.yellow", "Color.orange", "Color.purple", "Color.pink", "Color.accentColor", "Color.primary",
-                      "Color.secondary", "NSColor(", "NSColor.", ".foregroundStyle(.red", ".foregroundStyle(.white",
-                      ".foregroundStyle(.secondary", ".foregroundStyle(.primary", ".tint("]
-        for (name, text) in try appSources() where name != "Theme.swift" {
-            let body = code(text)
-            XCTAssertNil(body.range(of: #"(?<![A-Za-z])Color\("#, options: .regularExpression),
-                         "\(name) constructs a Color; add a token to Theme.swift instead")
-            for token in banned {
-                XCTAssertFalse(body.contains(token), "\(name) spells a colour with '\(token)'; add a token to Theme.swift instead")
-            }
-        }
-    }
-
-    func testNoGreenAnywhere() throws {
-        // Theme.swift is allowed the `green:` channel label of Color(red:green:blue:).
-        for (name, text) in try appSources() where name != "Theme.swift" {
-            XCTAssertFalse(code(text).lowercased().contains("green"), "\(name) mentions green; success is the return to Ice")
-        }
-    }
-
-    func testNoBiometricsExceptTheRejection() throws {
-        // The copy that rejects biometrics, and the Kit's legacy M2 presence enum (retired by Lane B).
-        let allowed = ["Touch ID is not used. A key is something you hold; a fingerprint is something on this Mac.",
-                       "no fingerprint stands in for it", "Touch-ID-era", ".biometryOrPassword", "fingerprint is ever required"]
-        for (name, text) in try appSources() {
-            var body = code(text)
-            for phrase in allowed { body = body.replacingOccurrences(of: phrase, with: "") }
-            for word in ["Touch ID", "biometr", "fingerprint", "LAContext", "touchid", "faceid"] {
-                XCTAssertFalse(body.lowercased().contains(word.lowercased()), "\(name) references '\(word)'; the owner key replaces biometrics")
-            }
-        }
-    }
-
-    func testOnlyThreeTypeWeights() throws {
-        for (name, text) in try appSources() {
-            let body = code(text)
-            for weight in [".bold", ".heavy", ".black", ".light", ".thin", ".ultraLight"] {
-                XCTAssertFalse(body.contains("weight: \(weight)"), "\(name) uses \(weight); only regular, medium and semibold exist")
-            }
-        }
-    }
-
     func testThemeTokensMatchTheDesignSystem() {
         // The four lights and the near-white, as the design system spells them.
         XCTAssertEqual(Theme.nsColor(.sealed).hexString, "#AEE3FF")
@@ -80,12 +17,6 @@ final class DesignSystemTests: XCTestCase {
         XCTAssertEqual(Theme.Radius.control, 6)
         XCTAssertEqual(Theme.Radius.card, 10)
         XCTAssertEqual(Theme.Radius.sheet, 14)
-    }
-
-    func testBrandNameIsTheOnlyProductNameLiteral() throws {
-        for (name, text) in try appSources() where name != "Theme.swift" {
-            XCTAssertFalse(code(text).contains("\"AI Barrier\""), "\(name) spells the product name; use Brand.name")
-        }
     }
 
     func testMarkGeometryHasASeamInEveryState() {

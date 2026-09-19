@@ -2,7 +2,8 @@ import AppKit
 import SwiftUI
 
 /// Mockup 04: first run. The key is shown once, as an object, on the darker right panel. It
-/// does not fade in, type on or shimmer. Continue is gated on two acknowledgements.
+/// does not fade in, type on or shimmer. It is generated only when the human asks for it, and
+/// persisted only on Continue, which is gated on two acknowledgements.
 struct OwnerKeySetupView<Store: VaultStore>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
@@ -10,6 +11,7 @@ struct OwnerKeySetupView<Store: VaultStore>: View {
     @State var key: String?
     @State private var storedElsewhere = false
     @State private var understoodNoRecovery = false
+    @State private var generating = false
     @State private var failure: String?
     var done: () -> Void = {}
 
@@ -24,9 +26,21 @@ struct OwnerKeySetupView<Store: VaultStore>: View {
         }
         .background(Theme.Surface.canvas)
         .foregroundStyle(Theme.Ink.ink1)
-        .task {
-            guard key == nil else { return }
+    }
+
+    private func generate() {
+        generating = true
+        failure = nil
+        Task {
             do { key = try await store.generateOwnerKey() } catch { failure = error.localizedDescription }
+            generating = false
+        }
+    }
+
+    private func commit() {
+        model.vaultAction("Sealing the owner key…") {
+            try await store.commitOwnerKey()
+            done()
         }
     }
 
@@ -66,8 +80,9 @@ struct OwnerKeySetupView<Store: VaultStore>: View {
     private var right: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                StatusLight(state: .sealed)
-                Text("Shown once · write it down now").font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink2)
+                StatusLight(state: key == nil ? .off : .sealed)
+                Text(key == nil ? "Not generated yet · nothing is stored until you continue" : "Shown once · write it down now")
+                    .font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink2)
             }
             Spacer(minLength: Theme.Space.x24)
             if let key {
@@ -77,12 +92,17 @@ struct OwnerKeySetupView<Store: VaultStore>: View {
                     Button("Print") { print(key) }.buttonStyle(.secondary)
                 }
                 .padding(.top, 20)
-            } else if let failure {
-                Statement(state: .alert, text: Text("The key could not be generated."), detail: failure)
-            } else {
+            } else if generating {
                 HStack(spacing: Theme.Space.x8) {
                     ProgressView().controlSize(.small)
                     Text("Generating the key on this Mac…").font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink2)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: Theme.Space.x12) {
+                    if let failure {
+                        Statement(state: .alert, text: Text("The key could not be generated."), detail: failure)
+                    }
+                    Button("Generate my key") { generate() }.buttonStyle(.primaryLarge)
                 }
             }
             Spacer(minLength: Theme.Space.x24)
@@ -90,9 +110,9 @@ struct OwnerKeySetupView<Store: VaultStore>: View {
             CheckRow(text: "I understand there is no way to recover it", isOn: $understoodNoRecovery).padding(.top, 12)
             HStack {
                 Spacer()
-                Button("Continue", action: done)
+                Button("Continue") { commit() }
                     .buttonStyle(.primaryLarge)
-                    .disabled(key == nil || !storedElsewhere || !understoodNoRecovery)
+                    .disabled(key == nil || !storedElsewhere || !understoodNoRecovery || model.busy)
                     .keyboardShortcut(.defaultAction)
             }
             .padding(.top, 28)

@@ -115,6 +115,7 @@ final class AppModel: ObservableObject {
         rootConfigOutOfDate = sample.rootConfigOutOfDate
         autostartEnabled = sample.autostartEnabled
         currentLogPath = sample.logPath
+        vault.refresh()
     }
 
     /// Run blocking work (hdiutil, the Secure Enclave prompt, launchctl) off the main actor and
@@ -144,7 +145,10 @@ final class AppModel: ObservableObject {
     func chooseOnboardingFolder(_ path: String, mode: FolderMode) {
         let folder = Paths.expand(path)
         let item = mode == .closedUntilHuman
-            ? ProtectedFolder(path: folder, mode: mode, vault: VaultConfig(image: VaultConfig.defaultImagePath(forFolder: folder)))
+            ? ProtectedFolder(path: folder, mode: mode,
+                              // The M2 vault's Secure Enclave presence check; the owner key replaces it
+                              // when Lane B's store lands. Password-capable so no fingerprint is ever required.
+                              vault: VaultConfig(image: VaultConfig.defaultImagePath(forFolder: folder), presence: .biometryOrPassword))
             : ProtectedFolder(path: folder)
         do { try onboarding.chooseFolder(item) }
         catch { showError("\(error)") }
@@ -162,10 +166,7 @@ final class AppModel: ObservableObject {
             perform(folder.isVault ? "Creating the vault…" : "Protecting the folder…") { publish in
                 if folder.isVault {
                     publish(try controller.createVault(path: folder.folder, image: folder.vault?.imagePath,
-                                                       // The M2 vault's Secure Enclave presence check; the owner key
-                                                       // replaces it when Lane B's store lands. Password-capable so no
-                                                       // fingerprint is ever required.
-                                                       presence: folder.vault?.presence ?? .biometryOrPassword))
+                                                       presence: .biometryOrPassword))
                     for tool in pending.tools where tool.mode != .block { try controller.setToolMode(id: tool.id, mode: tool.mode) }
                 } else {
                     try pending.save(path: controller.configPath)
@@ -195,7 +196,7 @@ final class AppModel: ObservableObject {
             let cli = bundledCLIPath()
             perform(mode == .closedUntilHuman ? "Creating the vault…" : "Protecting the folder…") { publish in
                 if mode == .closedUntilHuman {
-                    publish(try controller.createVault(path: path))
+                    publish(try controller.createVault(path: path, presence: .biometryOrPassword))
                 } else {
                     try controller.addFolder(path: path, mode: mode)
                 }

@@ -13,15 +13,20 @@ struct MoveInSheet<Store: VaultStore>: View {
     @State private var timeLock = false
     @State private var mode: VaultAccessMode = .edit
     @State private var opensAt: Date = Date().addingTimeInterval(30 * 86_400)
-    @State private var sourceInfo = SourceInfo(itemCount: nil, bytes: 0)
+    /// nil while the folder is still being measured off the main actor.
+    @State private var sourceInfo: SourceInfo?
     @Environment(\.referenceDate) private var now
     @Environment(\.staticRender) private var staticRender
 
-    struct SourceInfo { var itemCount: Int?; var bytes: Int64 }
+    struct SourceInfo: Sendable { var itemCount: Int?; var bytes: Int64 }
 
     private var name: String { (sourcePath as NSString).lastPathComponent }
     private var parent: String { PathDisplay.abbreviate((sourcePath as NSString).deletingLastPathComponent) }
-    private var isFolder: Bool { sourceInfo.itemCount != nil }
+    private var isFolder: Bool {
+        var isDir: ObjCBool = false
+        return sourceInfo.map { $0.itemCount != nil }
+            ?? (FileManager.default.fileExists(atPath: sourcePath, isDirectory: &isDir) ? isDir.boolValue : true)
+    }
 
     var body: some View {
         SheetChrome(title: "Move into the vault",
@@ -54,22 +59,28 @@ struct MoveInSheet<Store: VaultStore>: View {
             .padding(.top, 20)
             Statement(state: timeLock ? .timed : .sealed, text: statement, detail: detail)
                 .padding(.top, 20)
-            SheetFooter(note: "Vault uses AES-256 · needs \(Formatters.bytes(sourceInfo.bytes)) free", cancel: { model.sheet = nil }) {
+            SheetFooter(note: sourceInfo.map { "Vault uses AES-256 · needs \(Formatters.bytes($0.bytes)) free" } ?? "Vault uses AES-256 · measuring…",
+                        cancel: { model.sheet = nil }) {
                 Button(timeLock ? "Seal until \(Formatters.shortDate(opensAt))" : "Move in") { moveIn() }
                     .buttonStyle(.primary).keyboardShortcut(.defaultAction).disabled(model.busy)
             }
         }
-        .onAppear {
-            sourceInfo = MoveInSheet.inspect(sourcePath)
+        .task(id: sourcePath) {
             // Sample data has no folder on disk; show the mockup's numbers instead of "0 B".
             if store.isSampleData, !FileManager.default.fileExists(atPath: sourcePath) {
                 sourceInfo = SourceInfo(itemCount: 38, bytes: 214_000_000)
+                return
             }
+            // A full tree walk with a size per file; a large folder must never freeze the window.
+            let path = sourcePath
+            let info = await Task.detached(priority: .userInitiated) { MoveInSheet.inspect(path) }.value
+            if !Task.isCancelled { sourceInfo = info }
         }
     }
 
     private var meta: String {
         var parts = [PathDisplay.abbreviate(sourcePath)]
+        guard let sourceInfo else { parts.append("measuring…"); return parts.joined(separator: " · ") }
         if let count = sourceInfo.itemCount { parts.append("\(count) items") }
         parts.append(Formatters.bytes(sourceInfo.bytes))
         return parts.joined(separator: " · ")
@@ -100,7 +111,7 @@ struct MoveInSheet<Store: VaultStore>: View {
         }
     }
 
-    static func inspect(_ path: String) -> SourceInfo {
+    nonisolated static func inspect(_ path: String) -> SourceInfo {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return SourceInfo(itemCount: nil, bytes: 0) }

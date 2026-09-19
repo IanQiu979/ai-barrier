@@ -12,6 +12,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# The design system's textual rules on the app sources; the behavioural half is in swift test.
+"$ROOT/scripts/lint-design.sh"
+
 APP="$TEST_ROOT/AI Barrier.app"
 if "$ROOT/scripts/build-app.sh" --configuration debug --output "$TEST_ROOT/Invalid.app" --version "$VERSION-test" >/dev/null 2>&1; then
   echo "build-app accepted an invalid CFBundleShortVersionString" >&2
@@ -21,7 +24,13 @@ fi
 test -x "$APP/Contents/MacOS/AI Barrier"
 test -x "$APP/Contents/MacOS/ai-barrier"
 test -x "$APP/Contents/MacOS/ai-barrier-launcher"
+# The mark's menu-bar templates and the icon must ship; build-app.sh only degrades when they are
+# missing and DesignAssets falls back to drawn geometry at runtime, which would hide the loss.
+test -f "$APP/Contents/Resources/ai-barrier_AIBarrierApp.bundle/Assets/Logo/menubar/StatusSealedTemplate.png"
+test -f "$APP/Contents/Resources/ai-barrier_AIBarrierApp.bundle/Assets/Logo/menubar/StatusOpenTemplate.png"
+test -f "$APP/Contents/Resources/AppIcon.icns"
 /usr/bin/plutil -lint "$APP/Contents/Info.plist"
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$APP/Contents/Info.plist")" = "AppIcon"
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = "dev.ai-barrier.app"
 test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")" = "13.0"
 /usr/bin/codesign --verify --deep --strict "$APP"
