@@ -9,12 +9,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 /// `AIBarrierApp --render-design <dir> [--render-scale 1|2] [--render-width <px>]` writes the
-/// design screens as PNGs headlessly and exits without opening a window; anything else runs the
-/// app.
+/// design screens as PNGs headlessly and exits without opening a window; `--prove-vault …` drives
+/// the live vault from a script (VaultProof.swift); anything else runs the app.
 @main
 enum Entry {
     static func main() {
         let args = CommandLine.arguments
+        if let index = args.firstIndex(of: "--prove-vault") {
+            VaultProof.main(Array(args[(index + 1)...]))
+        }
         if let index = args.firstIndex(of: "--render-design"), index + 1 < args.count {
             let scale = args.firstIndex(of: "--render-scale").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 2
             let width = args.firstIndex(of: "--render-width").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil }
@@ -37,10 +40,11 @@ struct AIBarrierMenuBarApp: App {
             Group {
                 if let configError = model.configLoadError {
                     ConfigErrorView(message: configError)
+                } else if model.needsOwnerKeySetup {
+                    // Before anything else, including the folder onboarding: the key comes first.
+                    OwnerKeySetupView(model: model, store: model.vault) { model.select(.vault) }
                 } else if model.needsOnboarding {
                     OnboardingView(model: model)
-                } else if model.needsOwnerKeySetup {
-                    OwnerKeySetupView(model: model, store: model.vault) { model.select(.vault) }
                 } else {
                     AppShell(model: model, store: model.vault)
                 }
@@ -107,7 +111,7 @@ struct AIBarrierMenuBarApp: App {
 // MARK: - 08 · The menu-bar popover
 
 /// One light per line, "Seal everything" as the only Ice button.
-struct MenuBarPopover<Store: VaultStore>: View {
+struct MenuBarPopover<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
     var openApp: () -> Void
@@ -160,7 +164,7 @@ struct MenuBarPopover<Store: VaultStore>: View {
         }
     }
 
-    private func row(_ item: VaultItem) -> some View {
+    private func row(_ item: VaultEntry) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 StatusLight(state: item.state.light)
@@ -179,10 +183,10 @@ struct MenuBarPopover<Store: VaultStore>: View {
         }
     }
 
-    private func detail(_ item: VaultItem) -> String {
+    private func detail(_ item: VaultEntry) -> String {
         switch item.state {
         case .open(let mode, let resealsAt):
-            return "\(mode.openedLabel) · reseals in \(Formatters.countdown(resealsAt, now: now))"
+            return resealsAt.map { "\(mode.openedLabel) · reseals in \(Formatters.countdown($0, now: now))" } ?? "\(mode.openedLabel) · until this app quits"
         case .timeLocked(let opensAt):
             let regardless = item.policy.access == nil ? " · regardless" : ""
             return "Opens \(Formatters.dayTime(opensAt)) · \(Formatters.remaining(opensAt, now: now))\(regardless)"
@@ -210,7 +214,7 @@ struct MenuBarPopover<Store: VaultStore>: View {
     }
 
     private var barrierLine: String {
-        var line = "\(store.barrier.blockedToolCount) AI tools blocked"
+        var line = "\(store.barrier.blockedToolCount) AI tool\(store.barrier.blockedToolCount == 1 ? "" : "s") blocked"
         if let running = store.barrier.runningNow?.components(separatedBy: " · ").first {
             line += " · \(running) denied"
         }

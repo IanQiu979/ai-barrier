@@ -4,7 +4,7 @@ import SwiftUI
 /// Mockup 04: first run. The key is shown once, as an object, on the darker right panel. It
 /// does not fade in, type on or shimmer. It is generated only when the human asks for it, and
 /// persisted only on Continue, which is gated on two acknowledgements.
-struct OwnerKeySetupView<Store: VaultStore>: View {
+struct OwnerKeySetupView<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
     /// The key, once generated. Previews pass the sample; the live app asks the store.
@@ -61,7 +61,7 @@ struct OwnerKeySetupView<Store: VaultStore>: View {
                 .padding(.top, 14).frame(maxWidth: 44 * 9.5, alignment: .leading).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: Theme.Space.x24)
             HStack(alignment: .top, spacing: Theme.Space.x16) {
-                footnote("Where it lives", "Wrapped by the Secure Enclave, in the app's own sealed data folder. Never sent anywhere.")
+                footnote("Where it lives", "Nowhere on this Mac. Only its public half is kept, in the app's own sealed data folder, so items can be sealed without it. Never sent anywhere.")
                 footnote("If you lose it", "Sealed items stay sealed. There is no reset, because a reset is a back door.")
             }
         }
@@ -137,7 +137,7 @@ struct OwnerKeySetupView<Store: VaultStore>: View {
 
 /// The sidebar's Owner key section: what the key is, when it was set, and the one way to see it
 /// again — by typing it.
-struct OwnerKeyScreen<Store: VaultStore>: View {
+struct OwnerKeyScreen<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
     @State private var typed = ""
@@ -151,12 +151,12 @@ struct OwnerKeyScreen<Store: VaultStore>: View {
             EmptyView()
         } content: {
             VStack(alignment: .leading, spacing: Theme.Space.x16) {
-                HeroLight(state: .sealed, title: "Sealed", subtitle: "Wrapped by the Secure Enclave. No AI tool can read it, and this app cannot show it without you typing it.")
+                HeroLight(state: .sealed, title: "Sealed", subtitle: "Only its public half is on this Mac. No AI tool can read it, and this app cannot show it without you typing it.")
                     .frame(maxWidth: 560)
                 Card {
                     VStack(alignment: .leading, spacing: Theme.Space.x12) {
                         Text("Show owner key").font(Theme.Typography.subhead).foregroundStyle(Theme.Ink.ink1)
-                        Text("Requires typing it. The key is compared inside the Secure Enclave wrapper and shown once if it matches.")
+                        Text("Requires typing it. The typed key is checked against the stored public half and shown once if it matches; three misses pause checking for 30 seconds.")
                             .font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink2)
                         OwnerKeyEntry(text: $typed, autofocus: false)
                         if let revealed {
@@ -174,6 +174,7 @@ struct OwnerKeyScreen<Store: VaultStore>: View {
                     .padding(Theme.Space.cardPadding)
                 }
                 .frame(maxWidth: 560)
+                LegacyVaultNotice(model: model).frame(maxWidth: 560)
                 Text("Touch ID is not used. A key is something you hold; a fingerprint is something on this Mac.")
                     .font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink3)
             }
@@ -184,8 +185,8 @@ struct OwnerKeyScreen<Store: VaultStore>: View {
         let key = OwnerKeyFormat.clean(typed)
         failure = nil
         model.vaultAction("Checking the key…") {
-            if try await store.verifyOwnerKey(key) { revealed = key; typed = "" }
-            else { failure = "Wrong owner key. The key is not shown." }
+            do { revealed = try await store.revealOwnerKey(key); typed = "" }
+            catch { failure = error.localizedDescription }
         }
     }
 }

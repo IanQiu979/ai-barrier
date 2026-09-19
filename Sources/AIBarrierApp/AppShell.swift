@@ -34,9 +34,9 @@ enum AppSection: Hashable, CaseIterable {
 /// Which sheet floats over the window. One at a time, never stacked.
 enum VaultSheet: Equatable {
     case moveIn(sourcePath: String)
-    case moveOut(itemID: VaultItem.ID)
-    case unlock(itemID: VaultItem.ID)
-    case timeLock(itemID: VaultItem.ID)
+    case moveOut(itemID: VaultEntry.ID)
+    case unlock(itemID: VaultEntry.ID)
+    case timeLock(itemID: VaultEntry.ID)
 }
 
 /// The moment the screens consider "now". Previews and the headless renders pin it to the
@@ -89,7 +89,7 @@ struct ScrollColumn<Content: View>: View {
 }
 
 /// Sidebar, content, and (on wide windows) inspector, separated by hairlines with no gap.
-struct AppShell<Store: VaultStore>: View {
+struct AppShell<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -117,7 +117,7 @@ struct AppShell<Store: VaultStore>: View {
         switch model.section {
         case .vault: VaultScreen(model: model, store: store, showInspector: showInspector)
         case .timeLocks: TimeLocksScreen(model: model, store: store, showInspector: showInspector)
-        case .activity: ActivityScreen(model: model)
+        case .activity: ActivityScreen(model: model, store: store)
         case .aiTools: AIToolsScreen(model: model)
         case .watchedFolders: WatchedFoldersScreen(model: model)
         case .ownerKey: OwnerKeyScreen(model: model, store: store)
@@ -151,7 +151,7 @@ struct AppShell<Store: VaultStore>: View {
 
 // MARK: - Sidebar
 
-struct Sidebar<Store: VaultStore>: View {
+struct Sidebar<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
 

@@ -132,6 +132,21 @@ final class VaultStoreOwnerKeyTests: VaultStoreTestCase {
         XCTAssertThrowsError(try store.createOwnerKey()) { XCTAssertTrue("\($0)".contains("cannot be regenerated")) }
     }
 
+    func testACallerGeneratedKeyIsCommittedOnlyWhenAskedAndOnlyOnce() throws {
+        // The app shows a candidate first and persists nothing until Continue.
+        let candidate = OwnerKey.generate()
+        XCTAssertFalse(store.hasOwnerKey)
+        XCTAssertFalse(store.exists, "generating a candidate wrote nothing")
+        try store.createOwnerKey(using: candidate)
+        XCTAssertTrue(store.hasOwnerKey)
+        XCTAssertTrue(store.verify(candidate))
+        XCTAssertEqual(keychain.secret?.count, 32)
+        XCTAssertNotNil(store.registry().storeSecretWrapped)
+        XCTAssertEqual(store.activity().first?.kind, "vault-key-created")
+        XCTAssertThrowsError(try store.createOwnerKey(using: OwnerKey.generate())) { XCTAssertTrue("\($0)".contains("cannot be regenerated")) }
+        XCTAssertTrue(store.verify(candidate), "a refused second key changes nothing")
+    }
+
     func testKeychainRepairRestoresTheStoreSecretFromTheRegistry() throws {
         let key = try store.createOwnerKey()
         let secret = keychain.secret

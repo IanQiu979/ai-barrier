@@ -59,6 +59,13 @@ if AI_BARRIER_ARCHIVE_URL="file://$CLI_ARCHIVE" AI_BARRIER_CHECKSUM_URL="file://
   exit 1
 fi
 
+# The app's vault path end to end (LiveVaultStore over the Kit's store) on a scratch store with
+# real images, from the bundle that was just built: the owner key, move in/out, open/seal, the
+# idle reseal and a time-lock. Needs hdiutil (~1 min); AIB_SKIP_M8_APP_PROOF=1 skips it.
+if [ "${AIB_SKIP_M8_APP_PROOF:-0}" != 1 ]; then
+  "$ROOT/scripts/acceptance-m8-app.sh" --app "$APP/Contents/MacOS/AI Barrier" --cli "$APP/Contents/MacOS/ai-barrier"
+fi
+
 /usr/bin/ruby -c "$ROOT/Formula/ai-barrier.rb.in"
 /usr/bin/ruby -c "$ROOT/Casks/ai-barrier.rb.in"
 

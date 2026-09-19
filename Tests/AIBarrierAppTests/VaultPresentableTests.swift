@@ -40,7 +40,7 @@ final class VaultPresentableTests: XCTestCase {
         }
         XCTAssertEqual(store.item("tax-2025")?.state, .sealed)
         try await store.open(id: "tax-2025", mode: .view, window: .idle15, ownerKey: PreviewVaultStore.sampleKey)
-        guard case .open(let mode, let resealsAt)? = store.item("tax-2025")?.state else { return XCTFail("not open") }
+        guard case .open(let mode, let resealsAt?)? = store.item("tax-2025")?.state else { return XCTFail("not open") }
         XCTAssertEqual(mode, .view)
         XCTAssertEqual(resealsAt.timeIntervalSinceNow, 15 * 60, accuracy: 5)
         XCTAssertEqual(store.openItems.count, 2)
@@ -51,7 +51,7 @@ final class VaultPresentableTests: XCTestCase {
     func testTimeLockRoundTrip() async throws {
         let store = PreviewVaultStore()
         let opensAt = Formatters.date(2027, 3, 1, 9, 0)
-        try await store.createTimeLock(id: "contracts", opensAt: opensAt, requireOwnerKeyAfter: true)
+        try await store.createTimeLock(id: "contracts", opensAt: opensAt, requireOwnerKeyAfter: true, ownerKey: nil)
         let item = try XCTUnwrap(store.item("contracts"))
         XCTAssertEqual(item.state, .timeLocked(opensAt: opensAt))
         XCTAssertEqual(item.policy.title, "Owner-only + Time-lock")

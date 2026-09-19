@@ -2,7 +2,7 @@ import SwiftUI
 import AIBarrierKit
 
 /// Startup, the hardened install, the owner key, and the catalog — as rows in the instrument.
-struct SettingsView<Store: VaultStore>: View {
+struct SettingsView<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
 

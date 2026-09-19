@@ -12,12 +12,15 @@ final class AppModel: ObservableObject {
     /// The floating sheet, if any. Set to nil to dismiss.
     @Published var sheet: VaultSheet?
     /// The vault row the inspector describes; defaults to the open item, then the first.
-    @Published var selectedItemID: VaultItem.ID?
+    @Published var selectedItemID: VaultEntry.ID?
     /// The time-lock row the inspector describes.
-    @Published var selectedTimeLockID: VaultItem.ID?
-    /// The vault as the screens see it. Sample data until Lane B's store conforms to
-    /// `VaultStore`; see VaultPresentable.swift.
-    let vault = PreviewVaultStore()
+    @Published var selectedTimeLockID: VaultEntry.ID?
+    /// The vault as the screens see it: the Kit's store behind `VaultPresentable`
+    /// (LiveVaultStore.swift). Previews render `PreviewVaultStore` instead.
+    let vault: LiveVaultStore
+    /// M2 folder vaults whose key file is still the Touch-ID-era wrap: only `ai-barrier vault
+    /// rewrap` (typing the recovery key printed at creation) brings them under the owner key.
+    @Published private(set) var legacyFolderVaults: [ProtectedFolder] = []
     @Published var onboarding = OnboardingFlow()
     @Published private(set) var presentation = ActionPresentation()
     @Published private(set) var autostartEnabled = false
@@ -34,6 +37,7 @@ final class AppModel: ObservableObject {
     let userWatcher: UserWatcherController
     private let sampler: AppSampler
     private var timer: AnyCancellable?
+    private var vaultChanges: AnyCancellable?
     private var sampling = false
     private var currentLogPath: String = Paths.eventLogPath
 
@@ -41,15 +45,25 @@ final class AppModel: ObservableObject {
     private let frozenSample: AppSample?
 
     init(controller: BarrierController = BarrierController(), userWatcher: UserWatcherController = UserWatcherController(),
-         frozenSample: AppSample? = nil) {
+         frozenSample: AppSample? = nil, vault: LiveVaultStore? = nil) {
         self.controller = controller
         self.userWatcher = userWatcher
         self.frozenSample = frozenSample
+        // A frozen sample never reads the account's vault: its store points at a directory that
+        // does not exist, so `ownerKey` is nil and `items` empty until the preview supplies its own.
+        self.vault = vault ?? (frozenSample == nil
+            ? LiveVaultStore(controller: controller)
+            : LiveVaultStore(dir: NSTemporaryDirectory() + "ai-barrier-preview-\(getpid())/vault", controller: nil))
         var probes = AppSampler.Probes(loadConfig: { try controller.loadConfig() },
                                        configPath: { controller.configPath })
         probes.userWatcherRunning = { userWatcher.isRunning }
         probes.userWatcherInstalled = { userWatcher.isInstalled }
         self.sampler = AppSampler(probes: probes)
+        self.vault.foldersChanged = { [weak self] in self?.watcherFoldersChanged() }
+        // The scene and the menu bar observe the model; the vault's own changes (the first key,
+        // an item opening) must reach them without waiting for the next sampler tick.
+        vaultChanges = self.vault.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        self.vault.refreshBrowserManifest = { [controller] in _ = try BrowserProtection.refresh(config: try controller.loadConfig()) }
         if let frozenSample {
             apply(frozenSample)
             return
@@ -60,6 +74,8 @@ final class AppModel: ObservableObject {
     }
 
     var needsOnboarding: Bool { config == nil && configLoadError == nil }
+    /// The first launch goes straight into owner-key setup: the key is the first thing the
+    /// barrier seals and everything in the vault is wrapped to it.
     var needsOwnerKeySetup: Bool { vault.ownerKey == nil }
 
     func select(_ section: AppSection) {
@@ -103,6 +119,39 @@ final class AppModel: ObservableObject {
         let sampler = self.sampler
         let sample = await Task.detached(priority: .utility) { sampler.sample() }.value
         apply(sample)
+        vault.configure(config: sample.config)
+        vault.barrier = AppModel.barrierFacts(sample)
+        await vault.refresh()
+        if let config = sample.config {
+            let legacy = await Task.detached(priority: .utility) { VaultStore.legacyFolderVaults(config: config) }.value
+            if legacy != legacyFolderVaults { legacyFolderVaults = legacy }
+        } else if !legacyFolderVaults.isEmpty {
+            legacyFolderVaults = []
+        }
+    }
+
+    /// The M1–M7 facts the inspector shows beside an open item.
+    static func barrierFacts(_ sample: AppSample) -> BarrierFacts {
+        let blocked = sample.config?.tools.filter { $0.mode == .block }.count ?? 0
+        let running = sample.snapshot.activity.first { !$0.processes.isEmpty }
+        let verdict: String? = running.map {
+            switch $0.verdict {
+            case .denied: "denied by kernel"
+            case .allowed: "allowed"
+            case .notRunning: "not running"
+            }
+        }
+        let files = (try? BrowserHashManifest.load())?.blockedHashes.count ?? 0
+        return BarrierFacts(blockedToolCount: blocked, runningNow: running.map { "\($0.tool.name) · \(verdict ?? "")" }, browserBlockedFileCount: files)
+    }
+
+    /// A move in or out changed the watched-folder list; a running user watcher keeps the list
+    /// it started with, so restart it on the same LaunchAgent.
+    private func watcherFoldersChanged() {
+        let controller = self.controller, userWatcher = self.userWatcher
+        let cli = bundledCLIPath()
+        Task.detached(priority: .utility) { try? userWatcher.reloadIfInstalled(configPath: controller.configPath, barrier: cli) }
+        sampler.invalidateLaunchdState()
     }
 
     private func apply(_ sample: AppSample) {
@@ -115,7 +164,6 @@ final class AppModel: ObservableObject {
         rootConfigOutOfDate = sample.rootConfigOutOfDate
         autostartEnabled = sample.autostartEnabled
         currentLogPath = sample.logPath
-        vault.refresh()
     }
 
     /// Run blocking work (hdiutil, launchctl) off the main actor and report its outcome — a
