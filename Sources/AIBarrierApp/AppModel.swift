@@ -26,7 +26,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var userWatcherRunning = false
     @Published private(set) var rootConfigOutOfDate = false
     @Published private(set) var configLoadError: String?
-    /// A privileged or long-running action (vault creation, Touch ID, launchctl) is in flight.
+    /// A privileged or long-running action (vault creation, vault open, launchctl) is in flight.
     @Published private(set) var busy = false
     @Published private(set) var busyMessage: String?
 

@@ -1,8 +1,9 @@
 import Foundation
 
-/// What a long-running window action produced. A vault's recovery key is printed once and never
-/// again, so a step that fails *after* the vault exists must still hand the key back: the error and
-/// the key are independent results, not alternatives.
+/// What a long-running window action produced. The owner key (`recoveryKey`, named before M8
+/// replaced the per-image recovery key) is printed once and never again, so a step that fails
+/// *after* the vault exists must still hand the key back: the error and the key are independent
+/// results, not alternatives.
 public struct ActionOutcome {
     public var recoveryKey: String?
     public var error: Error?
@@ -42,7 +43,7 @@ final class RecoveryKeyRelay: @unchecked Sendable {
 }
 
 /// Sequences the two modals an action can produce. SwiftUI presents at most one at a time and
-/// drops the loser, so a recovery key — printed once, ever — is shown first and the error waits
+/// drops the loser, so the owner key — printed once, ever — is shown first and the error waits
 /// until the human has acknowledged it.
 public struct ActionPresentation: Equatable {
     private var pendingKeys: [String] = []

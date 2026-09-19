@@ -76,14 +76,14 @@ fi
 say "4. Finder and Preview can read it (a Preview window opens and is closed again)"
 osascript -e "tell application \"Finder\" to get name of every item of (POSIX file \"$FOLDER\" as alias)" >/dev/null 2>&1; check "Finder lists the vault" '[ $? -eq 0 ]'
 cupsfilter "$FOLDER/notes.txt" > "$FOLDER/notes.pdf" 2>/dev/null   # Preview does not open .txt
-open -a Preview "$FOLDER/notes.pdf" 2>/dev/null; for i in 1 2 3 4 5 6; do sleep 1; [ "$(osascript -e 'tell application "Preview" to count documents' 2>/dev/null)" != "0" ] && break; done
+open -a Preview "$FOLDER/notes.pdf" 2>/dev/null; for _ in 1 2 3 4 5 6; do sleep 1; [ "$(osascript -e 'tell application "Preview" to count documents' 2>/dev/null)" != "0" ] && break; done
 check "Preview opened the file" '[ "$(osascript -e "tell application \"Preview\" to count documents" 2>/dev/null)" -ge 1 ]'
 osascript -e 'tell application "Preview" to quit' >/dev/null 2>&1
 
 say "5. Watcher: a block-mode tool outside the barrier ejects the vault within one poll"
 "$B" watch --no-notify > "$SCRATCH/watch.log" 2>&1 & WPID=$!; sleep 1.5
 "$SCRATCH/$FAKE" 30 & FPID=$!
-T0=$(date +%s.%N); for i in $(seq 1 200); do $G -q ejected "$SCRATCH/watch.log" && break; sleep 0.02; done
+T0=$(date +%s.%N); for _ in $(seq 1 200); do $G -q ejected "$SCRATCH/watch.log" && break; sleep 0.02; done
 echo "  ejected after $(echo "$(date +%s.%N) - $T0" | bc) s (poll while open: 100 ms)"
 check "ejected event logged" '$G -q "^\[.*\] ejected" "$SCRATCH/watch.log"'
 check "vault closed after the eject" '"$B" vault status | $G -q "state      closed"'
@@ -105,7 +105,7 @@ json.dump(c, open(p, "w"), indent=1)
 PY
     echo "$KEY" | "$B" vault open --for 2m >/dev/null || exit 1
     "$B" watch > "$SCRATCH/watch2.log" 2>&1 & WPID=$!; sleep 1.5
-    open -a Cursor "$FOLDER"; T0=$(date +%s.%N); for i in $(seq 1 600); do $G -q ejected "$SCRATCH/watch2.log" && break; sleep 0.05; done
+    open -a Cursor "$FOLDER"; T0=$(date +%s.%N); for _ in $(seq 1 600); do $G -q ejected "$SCRATCH/watch2.log" && break; sleep 0.05; done
     echo "  ejected after $(echo "$(date +%s.%N) - $T0" | bc) s of \`open -a Cursor\` (includes Cursor's own startup)"
     check "Cursor from the Dock path ejected the vault (banner posted)" '$G -q "ejected" "$SCRATCH/watch2.log"'
     sleep 3; check "Cursor survived the eject" 'pgrep -x Cursor >/dev/null'

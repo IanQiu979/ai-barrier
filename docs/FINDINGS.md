@@ -373,6 +373,9 @@ tolerant of the documented column variants, and a dead stream is reported once a
 
 ## M2 (2026-09-03): the vault — closed until a human opens it
 
+*Superseded in part by §21 (M8): the Secure Enclave / Touch ID wrap measured in 15.1 and the
+`--touch-id` step below were replaced by the owner key; the keychain measurements still hold.*
+
 Spikes for the closed-until-human folder mode, run as the same non-root user on this Mac
 (macOS 26.2, MacBook Air M3 `Mac15,12`, Secure Enclave and Touch ID hardware present, but **no
 fingerprint enrolled for this user**: `bioutil -c` → `0 biometric template(s)`), against scratch

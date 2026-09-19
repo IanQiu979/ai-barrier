@@ -29,7 +29,8 @@ public enum Vault {
     public static var sessionPath: String { Paths.stateDir + "/vault.json" }
     private static var sessionLockPath: String { Paths.stateDir + "/vault.lock" }
 
-    /// 32 random bytes, base64: the image password and, printed once at creation, the recovery key.
+    /// 32 random bytes, base64: the image password (what M2 printed once as the recovery key; since
+    /// M8 it is wrapped to the owner key and never shown).
     public static func generatePassword() -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
@@ -175,7 +176,8 @@ public enum Vault {
     // MARK: Time Machine
 
     /// Sticky exclusion (an xattr on the bundle; no sudo). Time Machine then never backs the
-    /// vault up — the recovery key and a copy of the bundle elsewhere are the backup.
+    /// vault up — a copy of the bundle plus its `.vaultkey` elsewhere, and the owner key, are the
+    /// backup.
     public static func excludeFromTimeMachine(_ path: String) throws {
         let (st, out) = try run(["/usr/bin/tmutil", "addexclusion", path])
         guard st == 0 else { throw BarrierError.message("tmutil addexclusion failed: \(out.trimmingCharacters(in: .whitespacesAndNewlines))") }
