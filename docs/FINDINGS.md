@@ -1208,3 +1208,91 @@ until someone presses Seal (or Seal everything, or `ai-barrier vault seal`). The
 no longer claims it will seal on quit: it shows such a session as "until sealed by hand", the
 same as a CLI `vault open --idle 0`. Durable session ownership (an owner marker on the session
 that a relaunch or the watcher can reclaim) belongs to the Kit/daemon boundary and is not built.
+
+**What a time-lock alone means (2026-09-19, captain's decision: accept as is, say it plainly).**
+A time-lock-only item is sealed under the *store secret*, so once its date has passed it opens
+with no key typed — that is the mechanism behind "opens on its date, nobody was asked" — and
+before the date only policy refuses. The time-lock sheet must therefore say: **"Sealed by the
+clock, not by your key — add Owner-only if this must be unreadable until then."** Stacked with
+Owner-only the password has no store seal at all, and after the date the item is owner-only again.
+(The sheet copy itself belongs to the integration lane; this line is the contract it renders.)
+
+### §21.1 The vault agent (M8.5): the clock while the app is closed
+
+**What it is.** `~/Library/LaunchAgents/dev.ai-barrier.vault.plist` runs `ai-barrier vault agent
+run --launchd` (`Installers.vaultAgentPlist`; `install --system` writes the same plist for the
+captain against the root-owned binary, `SystemInstall.installVaultAgent`). One pass is one
+`VaultStore.tick` — the same call the watcher and the app make — so three of them at once are
+safe under the registry `flock` and a fire record lands exactly once. Between passes it sleeps
+until the store's `nextDeadline`, on a 5-minute sanity cadence otherwise, at 2 s while an item is
+open (the idle clock reads mtimes; the offender scan reads the process table), and at 1 min while
+no store exists yet: **it never parks.** `--launchd` changes nothing but the wording; an empty
+`folders` list is the watcher's concern (`Watcher.parkReason`), the agent reads no config at all
+beyond the tool catalog and the notify flag. It needs no keychain and never sees the owner key:
+firing a time-lock is bookkeeping (the state was already derived from the date), the plaintext
+appears only when someone runs `vault open` afterwards, and the agent mounts nothing, ever.
+
+**Wake, measured.** `DispatchSemaphore.wait(wallTimeout:)` is the timer, on purpose: a
+`DispatchTime` (mach_absolute_time) deadline does not advance while the Mac sleeps, so a
+one-hour timer that spans a two-hour nap would fire an hour *after* wake. The wall-clock timer
+fires promptly on power-on when its deadline passed during sleep, and the loop treats an
+overshoot of more than 30 s past the planned wake as "the Mac slept" (`VaultAgent.slept`). The
+brace to that belt is `IORegisterForSystemPower`: `kIOMessageSystemHasPoweredOn` wakes a pass
+immediately (`kIOMessageCanSystemSleep`/`WillSleep` are allowed at once, or the kernel waits 30 s
+to sleep). Both paths converge on `pass(reason:)`, which the unit tests drive with an injected
+clock: two locks due during a simulated nap fire on the wake pass, the stacked item comes back
+owner-only, the clock-only one opens keyless, and the second pass fires nothing. Evidence on this
+Mac (2026-09-19, scratch `AI_BARRIER_HOME`, real `hdiutil` images, the agent started from a
+terminal with no AI ancestor): two one-minute locks fired at `13:24:39` and `13:24:54` on their
+deadlines; an item opened with `--idle 1` was resealed at `13:26:03` by the agent alone (no
+watcher, no app); deleting an image and planting a stray bundle produced two `vault-tamper`
+lines within a second through the kqueue watch on `items/`; SIGTERM ended the loop with
+`vault-agent-stop after 49 passes` and exit 0. A physical sleep/wake cycle was not exercised in
+the lane (headless, no captain present): the wall-clock and IOKit paths are the documented
+mechanisms, the overshoot path is unit-tested, the IOKit path is registration-tested only.
+
+**Tampering.** `tick` already names a missing image, an unregistered entry under `items/`, a
+registry that is gone with images behind it, one that no longer decodes, and any mount under
+`open/` with no session (sealed on the spot). The agent latches those lines so each is reported
+once (`vault-tamper` event with a banner, and a `vault-tamper` activity record when the registry
+still decodes — a missing or corrupt registry is never written, so those go to the event log
+alone) and wakes on a directory change rather than waiting for the next cadence. The item behind a
+missing image refuses to open because there is nothing to attach; the registry's rule of never
+overwriting a corrupt file is unchanged.
+
+**Doctor.** `Doctor.vaultAgentChecks` reads the plist, `launchctl print`, and
+`~/.ai-barrier/vault-agent.json` — the agent's status record (pid, version, last run and reason,
+next look, next deadline, last outcome; item names only, never a key). A store with no agent is a
+`warn`, an agent whose next look is more than two minutes overdue is a `warn` naming the restart,
+a running one is a `pass` with its last run. `vault agent install|start|stop|remove|status` are
+idempotent (install rewrites and reloads; the second remove is not an error).
+
+### §21.2 The terminal guard: `ai-barrier vault` under an AI tool
+
+**Decision (captain, 2026-09-19): "agents live in terminals, the CLI is hostile territory."**
+Every `ai-barrier vault` verb except `list` and `status` (and the hidden `autoclose` helper, whose
+false refusal would leave a vault mounted) is refused with one line and exit 1 when a catalogued
+AI tool is in the caller's process tree, and the store's activity trail records
+`vault-refused — AI tool in caller lineage: …` with a banner. The check is the watcher's own
+lineage machinery pointed the other way: `ProcessScanner.ancestors` for the chain,
+`ToolMatcher.match` (with the barrier-launcher exclusion) for "is this a tool", against the
+config's catalog *merged with the built-in one* (`CallerLineage.catalog`) so `--config /dev/null`
+or an emptied `tools` list is not the bypass. `mode` is ignored: a tool set to `alert` or `off`
+for the folders is still an AI tool to the vault.
+
+**Measured here.** The lane that built this is a Claude Code session: from its shell every
+guarded verb answered `refused — AI tool in caller lineage: Claude Code (pid 16183, 2.1.278)
+started the shell that ran …` and `vault list` still listed. The refusal record is visible in
+`vault activity` from a clean terminal.
+
+**Honest limit, and the second signal.** Lineage is attribution by ancestry, so a child an agent
+orphans to launchd (`setsid` plus a double fork: the intermediate parent exits and pid 1 adopts
+the grandchild) shows no AI ancestor — that is exactly how the lane ran the verbs it needed for
+the evidence above. The second signal closes the common case: Claude Code exports `CLAUDECODE=1`
+into every shell it runs, and such a child inherits its environment, so `CallerLineage`
+also refuses on the environment markers it knows (`CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`,
+firstmate's `AI_AGENT`). Slipping past needs both the orphaning and a scrubbed environment; an
+agent that does both on purpose is not confused, it is hostile, and no same-user process check
+can tell it from the captain. The owner key is still the thing it does not have: the guard keeps
+an agent from *sealing, moving, time-locking or listing the trail* on its own initiative, and
+the key keeps it from opening anything owner-only.

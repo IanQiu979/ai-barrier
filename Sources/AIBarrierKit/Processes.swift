@@ -43,26 +43,35 @@ public enum ProcessScanner {
         var pids = [Int32](repeating: 0, count: 8192)
         let n = Int(csb_list_pids(&pids, Int32(pids.count)))
         var out: [ProcessRecord] = []
-        var buf = [CChar](repeating: 0, count: 4096)
         for i in 0..<n {
             let pid = pids[i]
             if pid <= 0 { continue }
             let u = Int(csb_pid_uid(pid))
             if u < 0 { continue }
             if let want = uid, u != want { continue }
-            _ = csb_pid_path(pid, &buf, Int32(buf.count))
-            let path = String(cString: buf)
-            _ = csb_pid_name(pid, &buf, Int32(buf.count))
-            let name = String(cString: buf)
-            var args: [String] = []
-            let base = (path as NSString).lastPathComponent
-            if isInterpreter(base) || isInterpreter(name) {
-                _ = csb_pid_args(pid, &buf, Int32(buf.count), 8)
-                args = String(cString: buf).split(separator: "\n").map(String.init)
-            }
-            out.append(ProcessRecord(pid: pid, ppid: csb_pid_ppid(pid), uid: u, name: name, path: path, args: args))
+            if let r = record(pid: pid, uid: u) { out.append(r) }
         }
         return out
+    }
+
+    /// One process, or nil once it is gone. A process of another user still answers (uid, ppid
+    /// and name come from the kernel's proc table) but its path stays empty for a non-root
+    /// caller, so it matches no tool by path — only by name.
+    public static func record(pid: pid_t, uid known: Int? = nil) -> ProcessRecord? {
+        let u = known ?? Int(csb_pid_uid(pid))
+        if u < 0 { return nil }
+        var buf = [CChar](repeating: 0, count: 4096)
+        _ = csb_pid_path(pid, &buf, Int32(buf.count))
+        let path = String(cString: buf)
+        _ = csb_pid_name(pid, &buf, Int32(buf.count))
+        let name = String(cString: buf)
+        var args: [String] = []
+        let base = (path as NSString).lastPathComponent
+        if isInterpreter(base) || isInterpreter(name) {
+            _ = csb_pid_args(pid, &buf, Int32(buf.count), 8)
+            args = String(cString: buf).split(separator: "\n").map(String.init)
+        }
+        return ProcessRecord(pid: pid, ppid: csb_pid_ppid(pid), uid: u, name: name, path: path, args: args)
     }
 
     /// Current working directory and open vnode paths of a process (same user only).

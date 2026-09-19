@@ -445,6 +445,42 @@ public final class VaultStore {
         return Array(all.suffix(limit).reversed())
     }
 
+    /// The terminal guard's trail: a catalogued AI tool in the CLI's ancestry asked for a
+    /// guarded verb and was refused (`CallerLineage`). Recorded only when a registry exists and
+    /// decodes; nothing is created for a store that does not exist, and the refusal itself never
+    /// depends on the record landing.
+    ///
+    /// The same refusal repeated within a minute is one record: the trail is capped, and an
+    /// agent retrying in a loop must not push a tampering line out of it (the event log keeps
+    /// every attempt regardless).
+    public func recordCallerRefusal(hit: ToolMatcher.Hit, verb: String) {
+        guard exists else { return }
+        let detail = CallerLineage.refusalMessage(hit: hit, verb: verb)
+        let at = now()
+        try? mutate { r in
+            if let last = r.activity.last(where: { $0.kind == "vault-refused" }), last.detail == detail, at.timeIntervalSince(last.at) < 60 { return }
+            record(&r, item: nil, kind: "vault-refused", detail: detail,
+                   banner: "\(hit.tool.name) tried `ai-barrier vault \(verb)` — refused")
+        }
+    }
+
+    /// The agent's trail for tampering `tick` found (a missing image, an unregistered entry):
+    /// one `vault-tamper` event with a banner per line, recorded in the registry's activity when
+    /// it still decodes and through the event log alone when it is corrupt or missing, since
+    /// that registry is never overwritten.
+    public func reportTampering(_ lines: [String]) {
+        guard !lines.isEmpty else { return }
+        let banner = { (line: String) in "Vault store tampering: \(line)" }
+        if exists && !registryCorrupt {
+            let recorded: Bool? = try? mutate { r in
+                for line in lines { record(&r, item: nil, kind: "vault-tamper", detail: line, banner: banner(line)) }
+                return true
+            }
+            if recorded == true { return }
+        }
+        for line in lines { sink?.emit(Event(kind: "vault-tamper", detail: line), banner: banner(line)) }
+    }
+
     // MARK: Owner key
 
     public var ownerKeyRecord: OwnerKeyRecord? { registry().ownerKey }
