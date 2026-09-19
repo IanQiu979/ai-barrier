@@ -1,5 +1,4 @@
 import XCTest
-import LocalAuthentication
 @testable import AIBarrierKit
 
 final class VaultConfigTests: XCTestCase {
@@ -16,7 +15,6 @@ final class VaultConfigTests: XCTestCase {
         let cfg = try Config.decode(json.data(using: .utf8)!)
         XCTAssertTrue(cfg.isVault)
         XCTAssertEqual(cfg.vault?.windowMinutes, 15)
-        XCTAssertEqual(cfg.vault?.presence, .biometry)
         XCTAssertEqual(cfg.vault?.imagePath, Paths.home + "/Library/Application Support/ai-barrier/vaults/Private.sparsebundle")
         XCTAssertEqual(cfg.vault?.keyPath, Paths.home + "/Library/Application Support/ai-barrier/vaults/Private.vaultkey")
         XCTAssertEqual(try Config.decode(try cfg.encoded()), cfg)
@@ -29,7 +27,7 @@ final class VaultConfigTests: XCTestCase {
         XCTAssertThrowsError(try Config.decode(#"{"protectedFolder":"/tmp/x","mode":"closed-until-human"}"#.data(using: .utf8)!))
         XCTAssertThrowsError(try Config.decode(#"{"protectedFolder":"/tmp/x","mode":"closed-until-human","vault":{"image":"/tmp/x/img.sparsebundle"}}"#.data(using: .utf8)!))
         XCTAssertThrowsError(try Config.decode(#"{"protectedFolder":"/tmp/x","mode":"closed-until-human","vault":{"image":"/tmp/i.sparsebundle","windowMinutes":-1}}"#.data(using: .utf8)!))
-        XCTAssertThrowsError(try Config.decode(#"{"protectedFolder":"/tmp/x","mode":"closed-until-human","vault":{"image":"/tmp/i.sparsebundle","presence":"none"}}"#.data(using: .utf8)!), "presence none is test-only, never config")
+        // The M2 `presence` key (Touch ID) is ignored, never an error.
         XCTAssertNoThrow(try Config.decode(#"{"protectedFolder":"/tmp/x","mode":"closed-until-human","vault":{"image":"/tmp/i.sparsebundle","windowMinutes":0,"presence":"biometry-or-password"}}"#.data(using: .utf8)!))
     }
 
@@ -62,9 +60,14 @@ final class VaultConfigTests: XCTestCase {
         XCTAssertTrue(p.contains("(subpath \"/tmp/img.sparsebundle\")"))
         XCTAssertTrue(p.contains("(regex #\"^/dev/r?disk[0-9]\")"))
         // A plain folder's profile is unchanged.
-        let plain = Sandbox.profile(for: Config(protectedFolder: "/tmp/v", tools: []))
+        let plain = Sandbox.profile(for: Config(protectedFolder: "/tmp/v", tools: []), vaultStoreDir: nil)
         XCTAssertFalse(plain.contains("/dev/"))
         XCTAssertEqual(plain, Sandbox.profile(protecting: "/tmp/v"))
+        // The M8 item store is denied by every config profile, with the raw disks, even before it exists.
+        let withStore = Sandbox.profile(for: Config(protectedFolder: "/tmp/v", tools: []), vaultStoreDir: "/tmp/home/.ai-barrier/vault")
+        XCTAssertTrue(withStore.contains("(subpath \"/tmp/home/.ai-barrier/vault\")"))
+        XCTAssertTrue(withStore.contains("(subpath \"/private/tmp/home/.ai-barrier/vault\")"))
+        XCTAssertTrue(withStore.contains("/dev/"))
     }
 
     func testKernelDeniesRawDisksUnderVaultProfile() throws {
@@ -136,16 +139,15 @@ final class VaultSessionTests: XCTestCase {
 }
 
 final class VaultKeyTests: XCTestCase {
-    /// Wrap/unwrap through the Secure Enclave with no human check (`Presence.none`, test-only):
-    /// proves the mechanics from an ad-hoc-signed test binary. The biometric flags need an
-    /// enrolled fingerprint and a human at the prompt, so they are exercised by
-    /// scripts/acceptance-m2.sh instead.
-    func testWrapUnwrapRoundTripWithoutPresence() throws {
-        try XCTSkipUnless(VaultKey.secureEnclaveAvailable, "no Secure Enclave")
+    /// Wrap to the owner's public half (no human), unwrap with the typed key, tamper fails closed,
+    /// and the on-disk file keeps mode 600.
+    func testWrapUnwrapRoundTripWithOwnerKey() throws {
+        let key = OwnerKey.generate()
+        let record = OwnerKeyRecord.make(for: key, now: Date())
         let secret = "correct horse battery".data(using: .utf8)!
-        let w = try VaultKey.wrap(secret: secret, presence: .none)
-        XCTAssertEqual(w.presence, "none"); XCTAssertEqual(w.version, 1)
-        XCTAssertFalse(w.box.contains(secret.first!) && String(decoding: w.box, as: UTF8.self).contains("horse"))
+        let w = try VaultKey.wrap(secret: secret, toOwner: record.publicKey)
+        XCTAssertEqual(w.version, WrappedSecret.currentVersion); XCTAssertFalse(w.isLegacy)
+        XCTAssertFalse(String(decoding: w.box, as: UTF8.self).contains("horse"))
         let dir = NSTemporaryDirectory() + "aib-vk-\(getpid())"
         defer { try? FileManager.default.removeItem(atPath: dir) }
         let path = dir + "/Private.vaultkey"
@@ -153,27 +155,31 @@ final class VaultKeyTests: XCTestCase {
         XCTAssertEqual(Paths.mode(of: path), 0o600)
         let loaded = try VaultKey.load(path)
         XCTAssertEqual(loaded, w)
-        let ctx = LAContext(); ctx.interactionNotAllowed = true
-        XCTAssertEqual(try VaultKey.unwrap(loaded, context: ctx, reason: "test"), secret)
-        // A tampered box fails closed.
+        let unlock = OwnerUnlock(privateKey: key.privateKey(salt: record.salt), key: key)
+        XCTAssertEqual(try VaultKey.unwrap(loaded, with: unlock), secret)
+        // A tampered box fails closed; another owner key cannot open it.
         var bad = loaded; bad.box[bad.box.count - 1] ^= 0xff
-        XCTAssertThrowsError(try VaultKey.unwrap(bad, context: ctx, reason: "test"))
+        XCTAssertThrowsError(try VaultKey.unwrap(bad, with: unlock))
+        let other = OwnerKey.generate()
+        XCTAssertThrowsError(try VaultKey.unwrap(loaded, with: OwnerUnlock(privateKey: other.privateKey(salt: record.salt), key: other)))
     }
 
-    func testUserPresenceKeyRefusesWithoutInteraction() throws {
-        try XCTSkipUnless(VaultKey.secureEnclaveAvailable, "no Secure Enclave")
-        let w = try VaultKey.wrap(secret: Data([1, 2, 3]), presence: .biometryOrPassword)
-        let ctx = LAContext(); ctx.interactionNotAllowed = true
-        XCTAssertThrowsError(try VaultKey.unwrap(w, context: ctx, reason: "test")) { e in
-            XCTAssertTrue("\(e)".contains("human check") || "\(e)".contains("interaction"), "\(e)")
+    /// An M2 (Secure Enclave, Touch ID) key file decodes as legacy and is refused with the rewrap hint.
+    func testLegacySecureEnclaveFileIsRecognisedNotOpened() throws {
+        let json = #"{"version":1,"keyBlob":"AAEC","ephemeralPublicKey":"AAEC","box":"AAEC","presence":"biometry","createdAt":"2026-09-01T00:00:00Z"}"#
+        let w = try JSONDecoder().decode(WrappedSecret.self, from: json.data(using: .utf8)!)
+        XCTAssertTrue(w.isLegacy)
+        let key = OwnerKey.generate()
+        XCTAssertThrowsError(try VaultKey.unwrap(w, with: OwnerUnlock(privateKey: key.privateKey(salt: Data()), key: key))) { e in
+            XCTAssertTrue("\(e)".contains("rewrap"), "\(e)")
         }
     }
 
-    func testPresenceMapping() {
-        XCTAssertEqual(VaultKey.Presence(.biometry), .biometry)
-        XCTAssertEqual(VaultKey.Presence(.biometryOrPassword), .biometryOrPassword)
-        XCTAssertEqual(VaultKey.Presence.biometry.flags, [.privateKeyUsage, .biometryCurrentSet])
-        XCTAssertEqual(VaultKey.Presence.biometryOrPassword.flags, [.privateKeyUsage, .userPresence])
+    func testStoreSecretSealRoundTrip() throws {
+        let s = Data(OwnerKey.secureRandom(32))
+        let sealed = try VaultKey.seal(Data("pw".utf8), storeSecret: s)
+        XCTAssertEqual(try VaultKey.open(sealed, storeSecret: s), Data("pw".utf8))
+        XCTAssertThrowsError(try VaultKey.open(sealed, storeSecret: Data(OwnerKey.secureRandom(32))))
     }
 }
 
@@ -184,7 +190,7 @@ final class VaultImageTests: XCTestCase {
         let dir = NSTemporaryDirectory() + "aib-img-\(getpid())"
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let image = dir + "/Test.sparsebundle", mnt = dir + "/Private"
-        defer { try? Vault.detach(mountpoint: mnt, force: true); try? FileManager.default.removeItem(atPath: dir) }
+        defer { try? Vault.detach(mountpoint: mnt, force: true); chmod(mnt, 0o700); try? FileManager.default.removeItem(atPath: dir) }
         let pw = Vault.generatePassword()
         XCTAssertEqual(pw.count, 44)
         try Vault.create(image: image, volumeName: "Private", sizeMB: 32, password: pw)
@@ -349,8 +355,7 @@ final class VaultDoctorTests: XCTestCase {
             ProtectedFolder(path: two, mode: .closedUntilHuman, vault: VaultConfig(image: root + "/two.sparsebundle")),
         ], tools: [])
 
-        let checks = Doctor.vaultChecks(config: config, home: root, secureEnclave: true,
-                                        biometry: (true, "ok"), mounted: { _ in false },
+        let checks = Doctor.vaultChecks(config: config, home: root, ownerKeyExists: true, mounted: { _ in false },
                                         session: { _ in nil }, tmExcluded: { _ in false })
         XCTAssertEqual(checks.filter { $0.name.hasPrefix("vault image") }.count, 2)
         XCTAssertTrue(checks.contains { $0.detail.contains("one.sparsebundle") })
@@ -363,23 +368,29 @@ final class VaultDoctorTests: XCTestCase {
         defer { try? FileManager.default.removeItem(atPath: dir) }
         let cfg = Config(protectedFolder: dir + "/Private", mode: .closedUntilHuman,
                          vault: VaultConfig(image: dir + "/Documents/Private.sparsebundle"), tools: [])
-        let checks = Doctor.vaultChecks(config: cfg, home: dir, secureEnclave: true, biometry: (false, "Biometry is not enrolled."),
+        let checks = Doctor.vaultChecks(config: cfg, home: dir, ownerKeyExists: false,
                                         mounted: { _ in false }, session: { _ in nil }, tmExcluded: { _ in false })
         func verdict(_ name: String) -> Doctor.Verdict? { checks.first { $0.name == name }?.verdict }
         XCTAssertEqual(verdict("vault image"), .fail)
         XCTAssertEqual(verdict("vault key"), .fail)
-        XCTAssertEqual(verdict("touch id"), .fail)
+        XCTAssertEqual(verdict("owner key"), .fail)
         XCTAssertEqual(verdict("vault image location"), .warn, checks.map { $0.line }.joined(separator: "\n"))
         XCTAssertEqual(verdict("vault state"), .info)
-        XCTAssertTrue(Doctor.vaultChecks(config: Config(protectedFolder: "/tmp/x", tools: [])).isEmpty, "plain folders have no vault checks")
+        XCTAssertTrue(Doctor.vaultChecks(config: Config(protectedFolder: "/tmp/x", tools: []), ownerKeyExists: false).isEmpty, "plain folders have no vault checks")
         // Mounted past its window, with the image present and excluded: warn about the stale window.
         try FileManager.default.createDirectory(atPath: cfg.vault!.imagePath, withIntermediateDirectories: true)
         let stale = VaultSession(folder: cfg.folder, image: cfg.vault!.imagePath, openedAt: .distantPast, closesAt: Date(timeIntervalSince1970: 1))
-        let c2 = Doctor.vaultChecks(config: cfg, home: dir, secureEnclave: true, biometry: (true, "ok"), mounted: { _ in true }, session: { _ in stale }, tmExcluded: { _ in true })
+        let c2 = Doctor.vaultChecks(config: cfg, home: dir, ownerKeyExists: true, mounted: { _ in true }, session: { _ in stale }, tmExcluded: { _ in true })
         XCTAssertEqual(c2.first { $0.name == "vault image" }?.verdict, .pass)
         XCTAssertEqual(c2.first { $0.name == "vault backups" }?.verdict, .pass)
         XCTAssertEqual(c2.first { $0.name == "vault state" }?.verdict, .warn)
-        XCTAssertEqual(c2.first { $0.name == "touch id" }?.verdict, .pass)
+        XCTAssertNil(c2.first { $0.name == "owner key" })
+        // A legacy (M2 Touch ID) key file is a failure naming the rewrap.
+        let legacy = #"{"version":1,"keyBlob":"AAEC","ephemeralPublicKey":"AAEC","box":"AAEC","presence":"biometry","createdAt":"x"}"#
+        try legacy.write(toFile: cfg.vault!.keyPath, atomically: true, encoding: .utf8)
+        let c3 = Doctor.vaultChecks(config: cfg, home: dir, ownerKeyExists: true, mounted: { _ in false }, session: { _ in nil }, tmExcluded: { _ in true })
+        XCTAssertEqual(c3.first { $0.name == "vault key" }?.verdict, .fail)
+        XCTAssertTrue(c3.first { $0.name == "vault key" }?.detail.contains("rewrap") ?? false)
     }
 }
 
@@ -388,8 +399,8 @@ final class DefaultVaultImageOwnershipTests: XCTestCase {
     private var configPath: String { root + "/config.json" }
 
     private let operations = BarrierVaultOperations(
-        create: { item, _ in "recovery-key-for-\(item.folder)" },
-        open: { item, _ in VaultSession(folder: item.folder, image: item.vault!.imagePath, closesAt: nil) },
+        create: { _, _ in nil },
+        open: { item, _, _ in VaultSession(folder: item.folder, image: item.vault!.imagePath, closesAt: nil) },
         close: { _ in }
     )
 

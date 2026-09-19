@@ -62,7 +62,7 @@ public enum Vault {
                                  "-encryption", "AES-256", "-stdinpass", "-quiet", image], stdin: password)
         guard st == 0 else { throw BarrierError.message("hdiutil create failed (\(st)): \(out.trimmingCharacters(in: .whitespacesAndNewlines))") }
         chmod(image, 0o700)
-        let tmp = NSTemporaryDirectory() + "ai-barrier-vault-\(getpid())"
+        let tmp = NSTemporaryDirectory() + "ai-barrier-vault-\(getpid())-\(UUID().uuidString.prefix(8))"
         var attached = false
         do {
             try FileManager.default.createDirectory(atPath: tmp, withIntermediateDirectories: true)
@@ -71,10 +71,12 @@ public enum Vault {
             FileManager.default.createFile(atPath: tmp + "/" + neverIndexMarker, contents: nil)
             try detach(mountpoint: tmp, force: false)
             attached = false
+            chmod(tmp, 0o700)   // detach sealed it
             try? FileManager.default.removeItem(atPath: tmp)
             try? excludeFromTimeMachine(image)
         } catch {
             if attached { try? detach(mountpoint: tmp, force: true) }
+            chmod(tmp, 0o700)
             try? FileManager.default.removeItem(atPath: tmp)
             try? FileManager.default.removeItem(atPath: image)
             throw error
@@ -98,16 +100,21 @@ public enum Vault {
         guard !isMounted(mountpoint), let m = Paths.mode(of: mountpoint) else { return [] }
         if m == sealedMode { chmod(mountpoint, 0o700) }
         defer { if m == sealedMode { chmod(mountpoint, sealedMode) } }
-        return ((try? FileManager.default.contentsOfDirectory(atPath: mountpoint)) ?? []).filter { $0 != ".DS_Store" }
+        return ((try? FileManager.default.contentsOfDirectory(atPath: mountpoint)) ?? []).filter { $0 != ".DS_Store" && $0 != neverIndexMarker }
     }
 
-    public static func attach(image: String, mountpoint: String, password: String) throws {
+    /// `readOnly` attaches the volume read-only (`hdiutil attach -readonly`): the M8 "View" mode,
+    /// where even the human cannot change or exfiltrate-by-edit what is open.
+    public static func attach(image: String, mountpoint: String, password: String, readOnly: Bool = false) throws {
         guard Paths.isDirectory(image) else { throw BarrierError.message("no vault image at \(image)") }
         try FileManager.default.createDirectory(atPath: mountpoint, withIntermediateDirectories: true)
         if isMounted(mountpoint) { throw BarrierError.message("already mounted at \(mountpoint)") }
         let stray = strayEntries(in: mountpoint)
         if !stray.isEmpty { throw BarrierError.message("\(mountpoint) is not empty (\(stray.prefix(3).joined(separator: ", "))\(stray.count > 3 ? ", …" : "")); those files would be hidden under the mount. Move them out (or `vault migrate` them) first.") }
-        let (st, out) = try run([hdiutil, "attach", "-stdinpass", "-mountpoint", mountpoint, "-nobrowse", "-noautoopen", image], stdin: password)
+        var argv = [hdiutil, "attach", "-stdinpass", "-mountpoint", mountpoint, "-nobrowse", "-noautoopen"]
+        if readOnly { argv.append("-readonly") }
+        argv.append(image)
+        let (st, out) = try run(argv, stdin: password)
         guard st == 0 else {
             let msg = out.trimmingCharacters(in: .whitespacesAndNewlines)
             throw BarrierError.message(msg.lowercased().contains("authentication") ? "wrong password for \(image)" : "hdiutil attach failed (\(st)): \(msg)")
@@ -180,16 +187,38 @@ public enum Vault {
 
     // MARK: Migration helpers
 
-    /// Copy a folder's contents into the mounted vault with `ditto` (keeps xattrs, resource forks,
-    /// permissions) and prove the copy with `diff -r` before the caller removes the original.
+    /// Copy a folder's contents (or one file) into the mounted vault with `ditto` (keeps xattrs,
+    /// resource forks, permissions) and prove the copy with `diff -r` before the caller removes
+    /// the original. `dest` is the destination *path* of the copy: the folder itself, or the
+    /// file's new path. Returns the number of entries under `source` (1 for a file).
     public static func copyAndVerify(from source: String, to dest: String) throws -> Int {
         let (st, out) = try run(["/usr/bin/ditto", source, dest])
         guard st == 0 else { throw BarrierError.message("ditto failed: \(out.trimmingCharacters(in: .whitespacesAndNewlines))") }
         let (dst, dout) = try run(["/usr/bin/diff", "-rq", "--exclude=" + neverIndexMarker, "--exclude=.DS_Store", "--exclude=.fseventsd", "--exclude=.Spotlight-V100", "--exclude=.Trashes", source, dest])
         guard dst == 0 else { throw BarrierError.message("copy verification failed:\n" + dout.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard Paths.isDirectory(source) else { return 1 }
         var n = 0
         if let e = FileManager.default.enumerator(atPath: source) { while e.nextObject() != nil { n += 1 } }
         return n
+    }
+
+    /// The newest modification time under `root` (the root itself included): the M8 idle clock's
+    /// evidence that someone is still working in an open item. Reads are invisible to it, so an
+    /// open *View* session idles out on the timer alone unless the app records activity.
+    public static func newestModification(under root: String) -> Date? {
+        var newest: Date?
+        let fm = FileManager.default
+        let consider = { (path: String) in
+            if let m = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date, newest.map({ m > $0 }) ?? true { newest = m }
+        }
+        consider(root)
+        if let e = fm.enumerator(atPath: root) {
+            while let rel = e.nextObject() as? String {
+                if rel.hasPrefix(".fseventsd") || rel.hasPrefix(".Spotlight-V100") || rel.hasPrefix(".Trashes") { e.skipDescendants(); continue }
+                consider(root + "/" + rel)
+            }
+        }
+        return newest
     }
 
     // MARK: Session

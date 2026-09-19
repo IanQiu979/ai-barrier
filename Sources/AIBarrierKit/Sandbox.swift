@@ -19,14 +19,23 @@ public enum Sandbox {
         return render(paths: paths, denyRawDisks: hasVault)
     }
 
-    /// The profile for a config: folder, plus the vault denies for a `closed-until-human` folder.
-    public static func profile(for config: Config) -> String {
+    /// The profile for a config: folder, plus the vault denies for a `closed-until-human` folder,
+    /// plus the M8 vault store (`vaultStoreDir`): its registry, every item image and every open
+    /// item's mount point are denied to anything launched through the barrier, whether or not the
+    /// store exists yet, because a tool started before the first `move in` keeps its profile.
+    public static func profile(for config: Config, vaultStoreDir: String? = Paths.vaultDir) -> String {
         var paths: [String] = []
         var hasVault = false
         for item in config.folders {
             let (folderPaths, folderHasVault) = denyPaths(folder: item.folder, vault: item.isVault ? item.vault : nil)
             paths.append(contentsOf: folderPaths)
             hasVault = hasVault || folderHasVault
+        }
+        if let store = vaultStoreDir {
+            paths.append(store)
+            let real = Paths.realpath(store)
+            if real != store { paths.append(real) }
+            hasVault = true
         }
         return render(paths: paths, denyRawDisks: hasVault)
     }

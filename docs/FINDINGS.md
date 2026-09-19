@@ -1157,3 +1157,41 @@ The acceptance script labels its environment from `/.dockerenv` and `systemd-det
 (container / VM / bare metal) so a future table cannot silently overclaim. The remaining open row
 is physical hardware, and it stays open until someone runs the script on it.
 
+
+## §21 The vault (M8): one image per item, an owner key instead of Touch ID
+
+**Decision (2026-09-15/19):** biometrics are gone. A key is something you hold; a fingerprint is
+something on this Mac, and the captain wanted the one object AI can never touch to be the same
+object on every machine. The owner key is 25 characters in five groups from a 32-symbol alphabet
+(no 0/O, 1/I/l), 125 bits, generated once with `SecRandomCopyBytes`, shown once, never stored.
+
+**Why asymmetric.** The design's move-in sheet has no key entry, so wrapping an item's image
+password must work without the key present. HKDF-SHA256 turns the typed key plus a per-registry
+salt into a Curve25519 pair; the registry keeps only the public half and the salt. Wrap is ECIES
+(ephemeral agreement → HKDF → ChaChaPoly), unwrap needs the private half, i.e. the human. A wrong
+key is detected by deriving its public half and comparing — no separate verifier to attack.
+
+**The store secret.** A time-lock-only item must open after its date with nobody present, so its
+password is *also* sealed under 32 random bytes kept as one generic-password item in the login
+keychain (`dev.ai-barrier.vault`; the data-protection keychain and `SecAccessControl` are still
+`-34018` from an ad-hoc binary, §15). The same bytes are wrapped to the owner key in the registry
+so a lost keychain item is repairable. Owner-only items never get that seal: the registry plus
+the keychain cannot open them, only the typed key can.
+
+**What the registry proves and does not.** `~/.ai-barrier/vault/registry.json` holds names,
+paths, policies, sessions, the activity trail and ciphertext. An agent that reads it learns what
+exists and when it opens — which is why the directory is in every Seatbelt profile and why the
+watcher seals every open item when an unsandboxed block-mode tool can read it. Time-lock state
+is derived from the date at read time; the "fired" record is bookkeeping written by whoever
+notices first. So a time-lock opens on its date without any daemon (the first `open` after the
+date fires it), and M8.5's agent only makes the *unattended* case prompt: fire on the minute,
+including after wake, and reseal idle sessions while the app is closed.
+
+**Honest limits.** The owner key wraps every password, so the owner with custom code could open
+a time-locked item early; agents are the threat model, not the owner. Read-only sessions are a
+read-only attach (`hdiutil attach -readonly`, `EROFS` on write, measured), but the idle clock
+sees writes (newest mtime) and explicit app activity, not reads: a View session idles out on the
+timer alone. Each distinct binary that reads the keychain item (Homebrew CLI, the app's bundled
+copy) is a separate keychain client and may be asked once. Legacy M2 images can only be rewrapped
+by typing the recovery key printed at their creation: the v1 wrap needs the Secure Enclave and a
+fingerprint, and that path was deleted rather than kept alongside.

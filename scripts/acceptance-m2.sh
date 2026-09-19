@@ -3,17 +3,19 @@
 # temp dir (AI_BARRIER_CONFIG / AI_BARRIER_HOME), with a catalog of ONE fake tool (a compiled
 # sleeper) — never the real catalog, never the real config. Cleans up on exit.
 #
-#   scripts/acceptance-m2.sh              part A: closed/open/eject/strings with the recovery key (no human needed)
-#   scripts/acceptance-m2.sh --touch-id   part B: create with presence=biometry and open with Touch ID (needs an
-#                                         enrolled fingerprint and YOU at the sensor)
+#   scripts/acceptance-m2.sh              part A: closed/open/eject/strings with the owner key piped in (no human)
 #   scripts/acceptance-m2.sh --real-cursor   part C: plain Cursor opened on the vault gets ejected within one poll
 #                                         (launches and quits Cursor; close your own Cursor first)
+#
+# Since M8 the owner key replaced Touch ID: `vault create` prints it once and `vault open` reads
+# it from stdin. The store secret goes to a scratch file (AI_BARRIER_VAULT_KEYCHAIN_FILE), never
+# the login keychain.
 set -u
-TOUCH=0; CURSOR=0
-for a in "$@"; do case "$a" in --touch-id) TOUCH=1;; --real-cursor) CURSOR=1;; *) echo "unknown flag $a"; exit 2;; esac; done
+CURSOR=0
+for a in "$@"; do case "$a" in --real-cursor) CURSOR=1;; --touch-id) echo "--touch-id is gone: the owner key replaced Touch ID in M8"; exit 2;; *) echo "unknown flag $a"; exit 2;; esac; done
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SCRATCH="$(mktemp -d /tmp/aib-m2.XXXXXX)"
-export AI_BARRIER_CONFIG="$SCRATCH/config.json" AI_BARRIER_HOME="$SCRATCH/home"
+export AI_BARRIER_CONFIG="$SCRATCH/config.json" AI_BARRIER_HOME="$SCRATCH/home" AI_BARRIER_VAULT_KEYCHAIN_FILE="$SCRATCH/home/keychain.bin"
 FOLDER="$SCRATCH/Private"; IMAGE="$SCRATCH/vaults/Private.sparsebundle"
 G=/usr/bin/grep
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
@@ -43,15 +45,12 @@ c = json.load(open(p)); c["tools"] = [{"id": "fake", "name": "Fake Agent", "mode
 json.dump(c, open(p, "w"), indent=1)
 PY
 
-if [ $TOUCH -eq 1 ]; then
-  say "B1. vault create (presence=biometry; needs an enrolled fingerprint)"
-  "$B" vault create --image "$IMAGE" | tee "$SCRATCH/create.out" | $G -v '^ *[A-Za-z0-9+/]\{43\}=$'
-else
-  say "A1. vault create (presence=biometry-or-password so part A needs no human; --touch-id for the real thing)"
-  "$B" vault create --image "$IMAGE" --presence biometry-or-password > "$SCRATCH/create.out" 2>&1 || { cat "$SCRATCH/create.out"; exit 1; }
-fi
-KEY=$($G -E '^ *[A-Za-z0-9+/]{43}=$' "$SCRATCH/create.out" | tr -d ' ')
-check "recovery key printed once (44 chars)" '[ ${#KEY} -eq 44 ]'
+say "A1. vault create (the first vault creates the owner key and prints it once)"
+"$B" vault create --image "$IMAGE" > "$SCRATCH/create.out" 2>&1 || { cat "$SCRATCH/create.out"; exit 1; }
+KEY=$($G -E '^ *[A-Z2-9]{5}(-[A-Z2-9]{5}){4} *$' "$SCRATCH/create.out" | tr -d ' ')
+check "owner key printed once (five groups of five)" '[ ${#KEY} -eq 29 ]'
+check "owner key verifies" 'echo "$KEY" | "$B" vault key verify >/dev/null'
+check "a wrong key is refused" '! echo "AAAAA-AAAAA-AAAAA-AAAAA-AAAAA" | "$B" vault key verify >/dev/null 2>&1'
 check "image excluded from Time Machine" '"$B" vault status | $G -q "Time Machine: excluded"'
 
 say "2. Closed: nothing to read, mount point sealed"
@@ -59,13 +58,8 @@ check "cat fails while closed" '! cat "$FOLDER/notes.txt" 2>/dev/null'
 check "uncatalogued node script fails while closed" '! node -e "require(\"fs\").readFileSync(process.argv[1])" "$FOLDER/notes.txt" 2>/dev/null'
 check "mount point is mode 000" '[ "$(stat -f %Lp "$FOLDER")" = 0 ]'
 
-if [ $TOUCH -eq 1 ]; then
-  say "B2. vault open — TOUCH THE SENSOR when prompted"
-  "$B" vault open --for 2m || exit 1
-else
-  say "3. vault open --recovery (key from the create output), 2-minute window"
-  echo "$KEY" | "$B" vault open --recovery --for 2m || exit 1
-fi
+say "3. vault open (owner key from the create output on stdin), 2-minute window"
+echo "$KEY" | "$B" vault open --for 2m || exit 1
 check "mounted at the folder path" '"$B" vault status | $G -q "OPEN (mounted"'
 echo "TOP SECRET 42" > "$FOLDER/notes.txt"
 check "the captain can read it" '[ "$(cat "$FOLDER/notes.txt")" = "TOP SECRET 42" ]'
@@ -93,7 +87,7 @@ T0=$(date +%s.%N); for i in $(seq 1 200); do $G -q ejected "$SCRATCH/watch.log" 
 echo "  ejected after $(echo "$(date +%s.%N) - $T0" | bc) s (poll while open: 100 ms)"
 check "ejected event logged" '$G -q "^\[.*\] ejected" "$SCRATCH/watch.log"'
 check "vault closed after the eject" '"$B" vault status | $G -q "state      closed"'
-check "reopen refused while the tool runs" '! echo "$KEY" | "$B" vault open --recovery 2>/dev/null'
+check "reopen refused while the tool runs" '! echo "$KEY" | "$B" vault open 2>/dev/null'
 kill "$FPID"; wait "$FPID" 2>/dev/null; FPID=""; sleep 0.5; kill "$WPID"; wait "$WPID" 2>/dev/null; WPID=""
 
 say "6. Ciphertext at rest"
@@ -109,7 +103,7 @@ p = sys.argv[1]; c = json.load(open(p))
 c["tools"].append({"id": "cursor", "name": "Cursor", "mode": "block", "bundleIds": ["com.todesktop.230313mzl4w4u92"], "appPath": "/Applications/Cursor.app", "executables": ["Cursor"], "pathPatterns": ["/Cursor.app/"], "launchArgs": ["--no-sandbox"]})
 json.dump(c, open(p, "w"), indent=1)
 PY
-    echo "$KEY" | "$B" vault open --recovery --for 2m >/dev/null || exit 1
+    echo "$KEY" | "$B" vault open --for 2m >/dev/null || exit 1
     "$B" watch > "$SCRATCH/watch2.log" 2>&1 & WPID=$!; sleep 1.5
     open -a Cursor "$FOLDER"; T0=$(date +%s.%N); for i in $(seq 1 600); do $G -q ejected "$SCRATCH/watch2.log" && break; sleep 0.05; done
     echo "  ejected after $(echo "$(date +%s.%N) - $T0" | bc) s of \`open -a Cursor\` (includes Cursor's own startup)"

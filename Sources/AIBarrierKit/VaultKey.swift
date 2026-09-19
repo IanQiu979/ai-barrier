@@ -1,126 +1,89 @@
 import Foundation
 import CryptoKit
-import LocalAuthentication
-import Security
 
-/// The vault password, wrapped so that only this Mac's Secure Enclave, after a human-presence
-/// check, can unwrap it.
+/// An image password wrapped to the owner key (M8) — ECIES: an ephemeral Curve25519 key agrees
+/// with the owner's public key, HKDF-SHA256 derives a ChaChaPoly key, the password is sealed.
+/// Wrapping needs only the public half from the registry (so `move in` never asks for the key);
+/// unwrapping needs the private half, i.e. the human typing the owner key.
 ///
-/// Why not the keychain: an ad-hoc or self-signed binary cannot store anything behind a
-/// `SecAccessControl` — every such `SecItemAdd` fails with `errSecMissingEntitlement` (-34018), and
-/// adding the `keychain-access-groups` entitlement to an ad-hoc signature gets the process killed
-/// by AMFI. Both need a provisioning profile, i.e. the paid Developer Program (docs/FINDINGS.md
-/// §15). A Secure Enclave key created through CryptoKit needs no entitlement, its
-/// `dataRepresentation` is a blob the SE wrapped with its own device key (useless on any other
-/// Mac and without the enrolled fingerprint), and it works unchanged across rebuilds of the
-/// binary because nothing is tied to the code signature.
-///
-/// Scheme: SE P-256 key K (ACL: private-key usage + the configured presence flag). Wrap = ECDH
-/// between an ephemeral P-256 key and K's public key → HKDF-SHA256 → ChaChaPoly seal of the
-/// password. Unwrap = ECDH with K, which is the operation the SE gates behind Touch ID.
+/// Version 1 of this file was the M2 Secure Enclave + Touch ID wrap. That path is gone (the owner
+/// key replaced biometrics, decision 2026-09-15); a v1 file is recognised only so `doctor` and
+/// `vault rewrap` can say "this image still needs its M2 recovery key typed once".
 public struct WrappedSecret: Codable, Equatable {
     public var version: Int
-    /// `SecureEnclave.P256.KeyAgreement.PrivateKey.dataRepresentation`.
-    public var keyBlob: Data
     public var ephemeralPublicKey: Data
     /// `ChaChaPoly.SealedBox.combined`.
     public var box: Data
-    public var presence: String
     public var createdAt: String
 
-    public init(version: Int = 1, keyBlob: Data, ephemeralPublicKey: Data, box: Data, presence: String, createdAt: String) {
-        self.version = version; self.keyBlob = keyBlob; self.ephemeralPublicKey = ephemeralPublicKey
-        self.box = box; self.presence = presence; self.createdAt = createdAt
+    public static let currentVersion = 2
+
+    public init(version: Int = WrappedSecret.currentVersion, ephemeralPublicKey: Data, box: Data, createdAt: String) {
+        self.version = version; self.ephemeralPublicKey = ephemeralPublicKey; self.box = box; self.createdAt = createdAt
     }
+
+    enum CodingKeys: String, CodingKey { case version, ephemeralPublicKey, box, createdAt }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        ephemeralPublicKey = try c.decodeIfPresent(Data.self, forKey: .ephemeralPublicKey) ?? Data()
+        box = try c.decodeIfPresent(Data.self, forKey: .box) ?? Data()
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+    }
+
+    /// An M2 Secure Enclave wrap that only Touch ID could have opened.
+    public var isLegacy: Bool { version < WrappedSecret.currentVersion }
 }
 
 public enum VaultKey {
-    /// Which check the Secure Enclave performs before it will unwrap.
-    public enum Presence: String {
-        case biometry = "biometry"
-        case biometryOrPassword = "biometry-or-password"
-        /// No human check: only for unit tests of the wrap/unwrap mechanics. Never reachable from
-        /// config (`VaultPresence` has no such case).
-        case none = "none"
+    static let hkdfSalt = Data("ai-barrier vault v2".utf8)
+    static let hkdfInfo = Data("image password".utf8)
 
-        var flags: SecAccessControlCreateFlags {
-            switch self {
-            case .biometry: return [.privateKeyUsage, .biometryCurrentSet]
-            case .biometryOrPassword: return [.privateKeyUsage, .userPresence]
-            case .none: return [.privateKeyUsage]
-            }
-        }
-        public init(_ p: VaultPresence) {
-            switch p { case .biometry: self = .biometry; case .biometryOrPassword: self = .biometryOrPassword }
-        }
-    }
-
-    static let salt = "ai-barrier vault v1".data(using: .utf8)!
-
-    public static var secureEnclaveAvailable: Bool { SecureEnclave.isAvailable }
-
-    /// Whether Touch ID can be used right now, and why not otherwise ("Biometry is not enrolled").
-    public static func biometryStatus() -> (usable: Bool, detail: String) {
-        let ctx = LAContext()
-        var err: NSError?
-        if ctx.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &err) { return (true, "Touch ID available") }
-        return (false, err?.localizedDescription ?? "biometrics unavailable")
-    }
-
-    public static func wrap(secret: Data, presence: Presence) throws -> WrappedSecret {
-        guard SecureEnclave.isAvailable else { throw BarrierError.message("this Mac has no Secure Enclave; the vault needs one") }
-        var cfErr: Unmanaged<CFError>?
-        guard let ac = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, presence.flags, &cfErr) else {
-            throw BarrierError.message("access control: \(cfErr.map { "\($0.takeRetainedValue())" } ?? "?")")
-        }
-        let key: SecureEnclave.P256.KeyAgreement.PrivateKey
-        do { key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: ac) }
-        catch { throw BarrierError.message("Secure Enclave key: \(describe(error))") }
-        let eph = P256.KeyAgreement.PrivateKey()
-        let shared = try eph.sharedSecretFromKeyAgreement(with: key.publicKey)
-        let sym = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt, sharedInfo: Data(), outputByteCount: 32)
+    /// Wrap `secret` to the owner's public key. No human is needed.
+    public static func wrap(secret: Data, toOwner publicKey: Data) throws -> WrappedSecret {
+        let owner: Curve25519.KeyAgreement.PublicKey
+        do { owner = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: publicKey) }
+        catch { throw BarrierError.message("owner public key is corrupt: \(error)") }
+        let eph = Curve25519.KeyAgreement.PrivateKey()
+        let shared = try eph.sharedSecretFromKeyAgreement(with: owner)
+        let sym = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: hkdfSalt, sharedInfo: hkdfInfo, outputByteCount: 32)
         let box = try ChaChaPoly.seal(secret, using: sym)
-        return WrappedSecret(keyBlob: key.dataRepresentation, ephemeralPublicKey: eph.publicKey.rawRepresentation, box: box.combined,
-                             presence: presence.rawValue, createdAt: ISO8601DateFormatter().string(from: Date()))
+        return WrappedSecret(ephemeralPublicKey: eph.publicKey.rawRepresentation, box: box.combined,
+                             createdAt: ISO8601DateFormatter().string(from: Date()))
     }
 
-    /// Unwrap; the Secure Enclave evaluates the key's ACL through `context` (Touch ID prompt with
-    /// `reason`). With `context.interactionNotAllowed` set this never prompts and throws instead.
-    public static func unwrap(_ w: WrappedSecret, context: LAContext, reason: String) throws -> Data {
-        guard w.version == 1 else { throw BarrierError.message("unknown vaultkey version \(w.version)") }
-        context.localizedReason = reason
-        let key: SecureEnclave.P256.KeyAgreement.PrivateKey
-        do { key = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: w.keyBlob, authenticationContext: context) }
-        catch { throw BarrierError.message("Secure Enclave key: \(describe(error))") }
-        let ephPub = try P256.KeyAgreement.PublicKey(rawRepresentation: w.ephemeralPublicKey)
-        let shared: SharedSecret
-        do { shared = try key.sharedSecretFromKeyAgreement(with: ephPub) }
-        catch { throw BarrierError.message(describe(error)) }
-        let sym = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt, sharedInfo: Data(), outputByteCount: 32)
-        do { return try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: w.box), using: sym) }
-        catch { throw BarrierError.message("vaultkey is corrupt (authentication tag mismatch)") }
-    }
-
-    /// Human-readable LocalAuthentication / Security errors.
-    static func describe(_ error: Error) -> String {
-        let ns = error as NSError
-        if ns.domain == LAError.errorDomain || ns.domain == "com.apple.LocalAuthentication" {
-            switch LAError.Code(rawValue: ns.code) {
-            case .userCancel: return "cancelled"
-            case .userFallback: return "password fallback chosen but not allowed for this vault"
-            case .biometryNotEnrolled: return "no fingerprint is enrolled for this user (System Settings › Touch ID & Password)"
-            case .biometryNotAvailable: return "Touch ID is not available on this Mac"
-            case .biometryLockout: return "Touch ID is locked out; unlock the Mac with your password first"
-            case .authenticationFailed: return "authentication failed"
-            case .notInteractive: return "a human check is required and this process cannot prompt (no UI session)"
-            default: break
-            }
-            if ns.code == -1000, ns.localizedDescription.contains("catacomb") { return "no fingerprint is enrolled for this user (System Settings › Touch ID & Password)" }
+    /// Unwrap with the typed-and-verified owner key.
+    public static func unwrap(_ w: WrappedSecret, with unlock: OwnerUnlock) throws -> Data {
+        guard !w.isLegacy else {
+            throw BarrierError.message("this key file is the M2 Touch ID wrap (version \(w.version)); `ai-barrier vault rewrap` it with the image's recovery key once")
         }
-        return ns.localizedDescription
+        guard w.version == WrappedSecret.currentVersion else { throw BarrierError.message("unknown vaultkey version \(w.version)") }
+        let ephPub: Curve25519.KeyAgreement.PublicKey
+        do { ephPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: w.ephemeralPublicKey) }
+        catch { throw BarrierError.message("vaultkey is corrupt (ephemeral key)") }
+        let shared = try unlock.privateKey.sharedSecretFromKeyAgreement(with: ephPub)
+        let sym = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: hkdfSalt, sharedInfo: hkdfInfo, outputByteCount: 32)
+        do { return try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: w.box), using: sym) }
+        catch { throw BarrierError.message("vaultkey does not open with this owner key (authentication tag mismatch)") }
     }
 
-    // MARK: On disk
+    // MARK: Symmetric seal under the store secret (time-lock-only items, see VaultStore)
+
+    public static func seal(_ secret: Data, storeSecret: Data) throws -> Data {
+        try ChaChaPoly.seal(secret, using: symmetricKey(storeSecret)).combined
+    }
+
+    public static func open(_ sealed: Data, storeSecret: Data) throws -> Data {
+        do { return try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: sealed), using: symmetricKey(storeSecret)) }
+        catch { throw BarrierError.message("the store secret does not open this item (keychain item replaced?); `ai-barrier vault key repair`") }
+    }
+
+    static func symmetricKey(_ storeSecret: Data) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: storeSecret), salt: hkdfSalt,
+                               info: Data("store secret".utf8), outputByteCount: 32)
+    }
+
+    // MARK: On disk (M2 folder vaults keep their wrap in `<image>.vaultkey`)
 
     public static func save(_ w: WrappedSecret, to path: String) throws {
         try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)

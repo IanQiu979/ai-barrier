@@ -21,7 +21,7 @@ public enum FolderMode: String, Codable, CaseIterable {
     /// block-mode AI tool appears, when the watcher locks it (or kills the tool).
     case openUntilAI = "open-until-ai"
     /// M2 vault: the folder is the mount point of an encrypted sparse bundle that is unmounted by
-    /// default. Only `ai-barrier vault open` (Touch ID) mounts it, for a window; the watcher
+    /// default. Only `ai-barrier vault open` (the owner key) mounts it, for a window; the watcher
     /// ejects it when an unsandboxed block-mode tool appears.
     case closedUntilHuman = "closed-until-human"
 }
@@ -34,40 +34,30 @@ public enum IndexingPolicy: String, Codable, CaseIterable {
     case noIndexSuffix = "noindex-suffix"
 }
 
-/// Which human-presence check the Secure Enclave demands before it releases the vault password.
-public enum VaultPresence: String, Codable, CaseIterable {
-    /// Touch ID with the fingerprints enrolled at creation time (`.biometryCurrentSet`); re-enrolling
-    /// invalidates the key, which is what makes the recovery passphrase necessary.
-    case biometry
-    /// Touch ID or the login password (`.userPresence`): for Macs without Touch ID, or before a
-    /// fingerprint is enrolled.
-    case biometryOrPassword = "biometry-or-password"
-}
-
-/// Settings of a `closed-until-human` folder.
+/// Settings of a `closed-until-human` folder (an M2 folder vault: the image mounts at the folder
+/// path). Its password is wrapped to the owner key since M8; the M2 `presence` key (Touch ID) is
+/// ignored on decode and never written.
 public struct VaultConfig: Codable, Equatable {
     /// The encrypted sparse bundle (`~` expanded on use). Keep it outside iCloud-synced folders.
     public var image: String
     /// Minutes an `open` lasts before the watcher/auto-closer ejects it; 0 = until `vault close`.
     public var windowMinutes: Int
-    public var presence: VaultPresence
 
     public static let defaultWindowMinutes = 15
 
-    public init(image: String, windowMinutes: Int = defaultWindowMinutes, presence: VaultPresence = .biometry) {
-        self.image = image; self.windowMinutes = windowMinutes; self.presence = presence
+    public init(image: String, windowMinutes: Int = defaultWindowMinutes) {
+        self.image = image; self.windowMinutes = windowMinutes
     }
-    enum CodingKeys: String, CodingKey { case image, windowMinutes, presence }
+    enum CodingKeys: String, CodingKey { case image, windowMinutes }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         image = try c.decode(String.self, forKey: .image)
         windowMinutes = try c.decodeIfPresent(Int.self, forKey: .windowMinutes) ?? VaultConfig.defaultWindowMinutes
-        presence = try c.decodeIfPresent(VaultPresence.self, forKey: .presence) ?? .biometry
     }
 
     /// Absolute, tilde-expanded image path.
     public var imagePath: String { Paths.expand(image) }
-    /// The Secure Enclave-wrapped password lives next to the image (`Name.sparsebundle` → `Name.vaultkey`).
+    /// The owner-key-wrapped password lives next to the image (`Name.sparsebundle` → `Name.vaultkey`).
     public var keyPath: String { VaultConfig.keyPath(forImage: imagePath) }
     public static func keyPath(forImage image: String) -> String {
         ((image as NSString).deletingPathExtension as NSString).appendingPathExtension("vaultkey") ?? image + ".vaultkey"

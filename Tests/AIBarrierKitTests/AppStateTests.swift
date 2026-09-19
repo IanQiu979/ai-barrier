@@ -146,12 +146,12 @@ final class AppStateTests: XCTestCase {
         let config = Config(folders: [item], tools: [], agentUser: AgentUserConfig(name: "daemon"))
         try config.save(path: configPath)
         let operations = BarrierVaultOperations(
-            create: { _, _ in "unused" },
-            open: { item, _ in VaultSession(folder: item.folder, image: item.vault!.imagePath, closesAt: nil) },
+            create: { _, _ in nil },
+            open: { item, _, _ in VaultSession(folder: item.folder, image: item.vault!.imagePath, closesAt: nil) },
             close: { _ in }
         )
 
-        _ = try BarrierController(configPath: configPath, vaultOperations: operations).openVault(folder: folder)
+        _ = try BarrierController(configPath: configPath, vaultOperations: operations).openVault(folder: folder, unlock: .imagePassword("unused"))
 
         XCTAssertEqual(Paths.mode(of: folder), 0o700, "a mounted vault must remain unreadable to the configured AI user")
     }
@@ -165,7 +165,7 @@ final class AppStateTests: XCTestCase {
         try original.save(path: configPath)
         let operations = BarrierVaultOperations(
             create: { _, _ in throw BarrierError.message("synthetic create failure") },
-            open: { item, _ in VaultSession(folder: item.folder, image: item.vault!.imagePath, closesAt: nil) },
+            open: { item, _, _ in VaultSession(folder: item.folder, image: item.vault!.imagePath, closesAt: nil) },
             close: { _ in }
         )
         let controller = BarrierController(configPath: configPath, vaultOperations: operations)

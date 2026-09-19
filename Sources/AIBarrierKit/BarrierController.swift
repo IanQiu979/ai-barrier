@@ -1,5 +1,4 @@
 import Foundation
-import LocalAuthentication
 
 public struct UserWatcherOperations {
     public var isInstalled: () -> Bool
@@ -103,59 +102,74 @@ public enum BarrierAutoclosePlanner {
     }
 }
 
+/// How a folder vault is unlocked since M8: the typed owner key, or the image password itself
+/// (the M2 recovery key, kept for `vault rewrap` and scripted acceptance runs).
+public enum VaultUnlock {
+    case ownerKey(OwnerKey)
+    case imagePassword(String)
+}
+
 public struct BarrierVaultOperations {
-    public var create: (ProtectedFolder, Int) throws -> String
-    public var open: (ProtectedFolder, Int) throws -> VaultSession
+    /// Create the image and wrap its password to the owner key. Returns the owner key's formatted
+    /// text when this call had to create the owner key (first vault on this Mac) — shown once —
+    /// and nil otherwise.
+    public var create: (ProtectedFolder, Int) throws -> String?
+    public var open: (ProtectedFolder, Int, VaultUnlock) throws -> VaultSession
     public var close: (ProtectedFolder) throws -> Void
 
-    public init(create: @escaping (ProtectedFolder, Int) throws -> String,
-                open: @escaping (ProtectedFolder, Int) throws -> VaultSession,
+    public init(create: @escaping (ProtectedFolder, Int) throws -> String?,
+                open: @escaping (ProtectedFolder, Int, VaultUnlock) throws -> VaultSession,
                 close: @escaping (ProtectedFolder) throws -> Void) {
         self.create = create
         self.open = open
         self.close = close
     }
 
+    /// The image password for `unlock`, verified: the owner key must match the store's record.
+    public static func password(for vault: VaultConfig, unlock: VaultUnlock, store: VaultStore) throws -> String {
+        switch unlock {
+        case .imagePassword(let p): return p
+        case .ownerKey(let key):
+            let wrapped = try VaultKey.load(vault.keyPath)
+            return String(decoding: try VaultKey.unwrap(wrapped, with: try store.unlock(key)), as: UTF8.self)
+        }
+    }
+
     public static let live = BarrierVaultOperations(
         create: { item, sizeMB in
             guard item.isVault, let vault = item.vault else { throw BarrierError.message("folder is not configured as a vault") }
-            guard VaultKey.secureEnclaveAvailable else { throw BarrierError.message("this Mac has no Secure Enclave") }
-            if vault.presence == .biometry {
-                let status = VaultKey.biometryStatus()
-                guard status.usable else { throw BarrierError.message("Touch ID is not usable: \(status.detail)") }
-            }
             guard !Paths.exists(vault.imagePath), !Paths.exists(vault.keyPath) else {
                 throw BarrierError.message("vault image or key already exists for \(item.folder)")
             }
             if Paths.isDirectory(item.folder) {
-                let contents = (try? FileManager.default.contentsOfDirectory(atPath: item.folder))?.filter { $0 != ".DS_Store" } ?? []
+                let contents = (try? FileManager.default.contentsOfDirectory(atPath: item.folder))?.filter { $0 != ".DS_Store" && $0 != Vault.neverIndexMarker } ?? []
                 guard contents.isEmpty else { throw BarrierError.message("\(item.folder) is not empty; migrate it with the CLI first") }
             } else if Paths.exists(item.folder) {
                 throw BarrierError.message("\(item.folder) exists and is not a directory")
             }
+            let store = VaultStore()
+            let owner = try store.ensureOwnerKey()
+            guard let record = store.ownerKeyRecord else { throw BarrierError.message("owner key record missing after creation") }
             let password = Vault.generatePassword()
-            let wrapped = try VaultKey.wrap(secret: Data(password.utf8), presence: VaultKey.Presence(vault.presence))
+            let wrapped = try VaultKey.wrap(secret: Data(password.utf8), toOwner: record.publicKey)
             do {
                 try VaultKey.save(wrapped, to: vault.keyPath)
                 try Vault.create(image: vault.imagePath, volumeName: item.name, sizeMB: sizeMB, password: password)
                 try FileManager.default.createDirectory(atPath: item.folder, withIntermediateDirectories: true)
                 Vault.seal(mountpoint: item.folder)
-                return password
+                return owner.created ? owner.key?.formatted : nil
             } catch {
                 try? FileManager.default.removeItem(atPath: vault.keyPath)
                 try? FileManager.default.removeItem(atPath: vault.imagePath)
                 throw error
             }
         },
-        open: { item, minutes in
+        open: { item, minutes, unlock in
             guard item.isVault, let vault = item.vault else { throw BarrierError.message("folder is not configured as a vault") }
             if Vault.isMounted(item.folder) {
                 return Vault.session(for: item.folder) ?? VaultSession(folder: item.folder, image: vault.imagePath, closesAt: nil)
             }
-            let wrapped = try VaultKey.load(vault.keyPath)
-            let context = LAContext()
-            if vault.presence == .biometry { context.localizedFallbackTitle = "" }
-            let password = String(decoding: try VaultKey.unwrap(wrapped, context: context, reason: "open the vault \(item.name)"), as: UTF8.self)
+            let password = try BarrierVaultOperations.password(for: vault, unlock: unlock, store: VaultStore())
             try Vault.attach(image: vault.imagePath, mountpoint: item.folder, password: password)
             let closesAt = minutes > 0 ? Date().addingTimeInterval(TimeInterval(minutes * 60)) : nil
             let session = VaultSession(folder: item.folder, image: vault.imagePath, closesAt: closesAt)
@@ -211,15 +225,16 @@ public final class BarrierController {
         }
     }
 
+    /// Returns the owner key's formatted text if this created it (the first vault on this Mac);
+    /// the caller must show it once. Nil when an owner key already existed.
     @discardableResult
     public func createVault(path: String, image: String? = nil,
-                            presence: VaultPresence = .biometry,
                             windowMinutes: Int = VaultConfig.defaultWindowMinutes,
-                            sizeMB: Int = Vault.defaultSizeMB) throws -> String {
+                            sizeMB: Int = Vault.defaultSizeMB) throws -> String? {
         let folder = Paths.expand(path)
         let imagePath = image.map { Paths.expand($0) } ?? VaultConfig.defaultImagePath(forFolder: folder)
         let item = ProtectedFolder(path: folder, mode: .closedUntilHuman,
-                                   vault: VaultConfig(image: imagePath, windowMinutes: windowMinutes, presence: presence))
+                                   vault: VaultConfig(image: imagePath, windowMinutes: windowMinutes))
         var config = Paths.exists(configPath) ? try loadConfig() : Config(folders: [], tools: Config.defaultTools())
         if let owner = config.folders.first(where: { $0.vault?.imagePath == imagePath && $0.folder != folder }) {
             throw BarrierError.message("\(imagePath) is already the vault of \(owner.folder); \(folder) needs its own image (`vault create --image <path>`)")
@@ -251,14 +266,14 @@ public final class BarrierController {
         try config.save(path: configPath)
     }
 
-    public func openVault(folder selector: String, minutes: Int? = nil) throws -> VaultSession {
+    public func openVault(folder selector: String, minutes: Int? = nil, unlock: VaultUnlock) throws -> VaultSession {
         let config = try loadConfig()
         let item = try config.folder(matching: selector)
         let hits = ToolMatcher.hits(in: ProcessScanner.snapshot(), tools: config.tools)
         if let offender = hits.first(where: { $0.tool.mode == .block && Sandbox.mayRead(pid: $0.process.pid, path: item.folder) }) {
             throw BarrierError.message("\(offender.tool.name) is running outside the barrier (pid \(offender.process.pid)); quit it before opening \(item.name)")
         }
-        var session = try vaultOperations.open(item, minutes ?? item.vault?.windowMinutes ?? VaultConfig.defaultWindowMinutes)
+        var session = try vaultOperations.open(item, minutes ?? item.vault?.windowMinutes ?? VaultConfig.defaultWindowMinutes, unlock)
         do {
             try sealAgainstAgent(folder: item.folder, config: config)
         } catch {
