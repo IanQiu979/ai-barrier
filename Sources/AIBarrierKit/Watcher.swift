@@ -56,6 +56,13 @@ public final class Watcher {
         SpotlightProtection.ensureApplied(config: $0)
     }
 
+    /// M8 item vault: one pass of the store per poll — seal every open item when an unsandboxed
+    /// block-mode tool could read the store directory, fire due time-locks, reseal idle sessions.
+    /// Injectable; the default touches the live store only once a registry exists.
+    public var vaultStoreTick: (_ offenders: [String]) -> VaultStore.TickOutcome
+    public var vaultStoreDir: String = Paths.vaultDir
+    private var reportedVaultTampering: Set<String> = []
+
     // Vault mode; overridable so tests can simulate a mounted vault without hdiutil.
     public var vaultIsMounted: (String) -> Bool = Vault.isMounted
     public var vaultEject: (String) throws -> Void = { try Vault.detach(mountpoint: $0, force: true) }
@@ -116,6 +123,11 @@ public final class Watcher {
         }
         let networkMonitor = NetworkNoticeMonitor(config: config.network)
         self.networkNoticePoll = { networkMonitor.poll(hits: $0, sink: sink) }
+        self.vaultStoreTick = { offenders in
+            guard let store = VaultStore.liveIfPresent() else { return VaultStore.TickOutcome() }
+            store.sink = sink
+            return store.tick(offenders: offenders)
+        }
         var ignore = ignoredPids
         ignore.insert(getpid())
         // Never react to the shell/terminal/agent that launched the watcher itself.
@@ -133,6 +145,8 @@ public final class Watcher {
         /// Vault mode: this tick ejected the volume.
         public var ejected = false
         public var folderStates: [String: FolderTickResult] = [:]
+        /// M8 item vault: what the store did this poll.
+        public var vaultStore = VaultStore.TickOutcome()
     }
 
     public struct FolderTickResult {
@@ -176,6 +190,36 @@ public final class Watcher {
             // Keep enforcing and avoid repeating the same error every poll. A later success clears
             // the latch, so a new failure is still reported.
         }
+    }
+
+    /// The item vault's poll: block-mode tools that the kernel would let read the store directory
+    /// (not sandboxed, not the agent user) get every open item sealed; the store's own activity
+    /// trail records each item, this only latches the tampering reports so they are not repeated
+    /// every poll.
+    private func tickVaultStore(hits: [ToolMatcher.Hit]) -> VaultStore.TickOutcome {
+        var names: [String] = []
+        if Paths.isDirectory(vaultStoreDir) {
+            for hit in hits where hit.tool.mode == .block && hit.process.uid != agentUid && !names.contains(hit.tool.name)
+                && Sandbox.mayRead(pid: hit.process.pid, path: vaultStoreDir) {
+                names.append(hit.tool.name)
+            }
+        }
+        let outcome = vaultStoreTick(names.sorted())
+        let current = Set(outcome.tampering)
+        for t in current.subtracting(reportedVaultTampering).sorted() {
+            sink.emit(Event(kind: "vault-tamper", detail: t), banner: "Vault store tampering: \(t)")
+        }
+        reportedVaultTampering = current
+        return outcome
+    }
+
+    /// Why a launchd-started watcher should park (exit 0) rather than run: every configured folder
+    /// is absent. An empty `folders` list is not that — the config only validates empty when the
+    /// vault store exists, and the store is watched on every poll regardless of folders.
+    public static func parkReason(config: Config, isDirectory: (String) -> Bool = Paths.isDirectory) -> String? {
+        let missing = config.folders.filter { !isDirectory($0.folder) }
+        guard !config.folders.isEmpty, missing.count == config.folders.count else { return nil }
+        return "all protected folders are missing: \(missing.map(\.folder).joined(separator: ", "))"
     }
 
     /// One poll. Events fire on *tool-level* transitions (a Chromium app is a swarm of helper
@@ -340,6 +384,9 @@ public final class Watcher {
             r.ejected = r.ejected || state.ejected
             r.folderStates[folder] = state
         }
+
+        r.vaultStore = tickVaultStore(hits: r.hits)
+        r.ejected = r.ejected || !r.vaultStore.ejected.isEmpty
 
         let runningToolIDs = Set(r.hits.map { $0.tool.id })
         for id in previousToolIDs.subtracting(runningToolIDs) {
@@ -516,7 +563,7 @@ public final class Watcher {
             if oneShot { break }
             // A mounted vault is polled at the fast cadence too: the window is bounded, and the
             // eject should land within one poll of the tool appearing.
-            let active = r.locked || !r.offenders.isEmpty || r.vaultOpen
+            let active = r.locked || !r.offenders.isEmpty || r.vaultOpen || r.vaultStore.open > 0
             usleep(active ? lockedInterval : idleInterval)
         }
         for folder in lockedByUs.sorted() where (try? FolderLock.unlock(folder)) == true {

@@ -1,5 +1,4 @@
 import Foundation
-import LocalAuthentication
 import AIBarrierKit
 
 // MARK: - helpers
@@ -44,7 +43,8 @@ func parse(_ args: [String]) -> Options {
         if a == "--" { o.passthrough = Array(args[(i + 1)...]); break }
         if a.hasPrefix("--") {
             let name = String(a.dropFirst(2))
-            let valued = ["config", "folder", "tool", "ignore-pid", "action", "system-root", "user", "log", "for", "image", "size", "presence", "session", "name", "extension", "native-host-dir"]
+            let valued = ["config", "folder", "tool", "ignore-pid", "action", "system-root", "user", "log", "for", "image", "size", "session", "name", "extension", "native-host-dir",
+                          "owner-only", "time-lock", "until", "to", "idle", "n", "item"]
             if valued.contains(name), i + 1 < args.count {
                 if name == "ignore-pid" { o.values[name] = (o.values[name].map { $0 + "," } ?? "") + args[i + 1] }
                 else { o.values[name] = args[i + 1] }
@@ -546,8 +546,7 @@ func cmdWatch(_ o: Options) {
         guard let act = BlockAction(rawValue: a) else { fail("--action must be lock or kill") }
         cfg.watcher.blockAction = act
     }
-    let missing = cfg.folders.filter { !Paths.isDirectory($0.folder) }
-    guard missing.count != cfg.folders.count else { park("all protected folders are missing: \(missing.map(\.folder).joined(separator: ", "))") }
+    if let why = Watcher.parkReason(config: cfg) { park(why) }
     var ignore: Set<pid_t> = []
     for s in (o.values["ignore-pid"] ?? "").split(separator: ",") { if let p = Int32(s) { ignore.insert(p) } }
     let sink = EventSink(notify: cfg.watcher.notify && !o.flags.contains("no-notify"))
@@ -1176,7 +1175,7 @@ func vaultSummary(_ cfg: Config, _ v: VaultConfig) -> String {
     } else {
         s = "closed"
     }
-    return s + "; image \(v.image); window \(v.windowMinutes == 0 ? "until closed" : "\(v.windowMinutes) min"); presence \(v.presence.rawValue)"
+    return s + "; image \(v.image); window \(v.windowMinutes == 0 ? "until closed" : "\(v.windowMinutes) min")"
 }
 
 func clock(_ d: Date) -> String {
@@ -1198,7 +1197,7 @@ func readSecret(_ prompt: String) -> String {
         guard let c = getpass(prompt) else { fail("no input") }
         return String(cString: c)
     }
-    guard let line = readLine(strippingNewline: true), !line.isEmpty else { fail("expected the recovery key on stdin") }
+    guard let line = readLine(strippingNewline: true), !line.isEmpty else { fail("expected the secret on stdin") }
     return line
 }
 
@@ -1227,7 +1226,6 @@ func iCloudWarning(forImage image: String) -> String? {
 struct VaultBuildPlan {
     var folder: String
     var image: String
-    var presence: VaultPresence
     var sizeMB: Int
 }
 
@@ -1244,31 +1242,25 @@ func vaultBuildPlan(_ o: Options, cfg: inout Config) -> VaultBuildPlan {
         guard let n = Int(t), n > 0 else { fail("--size expects gigabytes (e.g. 64, 64g) or megabytes (512m)") }
         sizeMB = n * mult
     }
-    var presence = cfg.vault?.presence ?? .biometry
-    if let p = o.values["presence"] {
-        guard let pr = VaultPresence(rawValue: p) else { fail("--presence must be biometry or biometry-or-password") }
-        presence = pr
-    }
-    guard VaultKey.secureEnclaveAvailable else { fail("this Mac has no Secure Enclave; the vault's password cannot be protected here") }
-    let bio = VaultKey.biometryStatus()
-    if presence == .biometry && !bio.usable {
-        fail("Touch ID is not usable for this user (\(bio.detail)). Enroll a fingerprint in System Settings › Touch ID & Password, or pass --presence biometry-or-password to accept the login password as the human check.")
-    }
     cfg.mode = .closedUntilHuman
-    cfg.vault = VaultConfig(image: image, windowMinutes: cfg.vault?.windowMinutes ?? VaultConfig.defaultWindowMinutes, presence: presence)
-    return VaultBuildPlan(folder: folder, image: image, presence: presence, sizeMB: sizeMB)
+    cfg.vault = VaultConfig(image: image, windowMinutes: cfg.vault?.windowMinutes ?? VaultConfig.defaultWindowMinutes)
+    return VaultBuildPlan(folder: folder, image: image, sizeMB: sizeMB)
 }
 
-/// Execute a previously validated plan. The caller owns config/filesystem transaction ordering.
-func vaultBuild(_ plan: VaultBuildPlan) throws -> String {
+/// Execute a previously validated plan: the image password is wrapped to the owner key (created
+/// now if this is the first vault). Returns the password and the owner key if it was just made.
+func vaultBuild(_ plan: VaultBuildPlan) throws -> (password: String, ownerKey: OwnerKey?) {
+    let store = VaultStore()
+    let owner = try store.ensureOwnerKey()
+    guard let record = store.ownerKeyRecord else { throw BarrierError.message("owner key record missing after creation") }
     let password = Vault.generatePassword()
-    let wrapped = try VaultKey.wrap(secret: password.data(using: .utf8)!, presence: VaultKey.Presence(plan.presence))
+    let wrapped = try VaultKey.wrap(secret: password.data(using: .utf8)!, toOwner: record.publicKey)
     do {
         try VaultKey.save(wrapped, to: VaultConfig.keyPath(forImage: plan.image))
         print("creating \(plan.image) (\(plan.sizeMB / 1024) GB ceiling, sparse, AES-256) …")
         try Vault.create(image: plan.image, volumeName: (plan.folder as NSString).lastPathComponent,
                          sizeMB: plan.sizeMB, password: password)
-        return password
+        return (password, owner.key)
     } catch {
         try? FileManager.default.removeItem(atPath: VaultConfig.keyPath(forImage: plan.image))
         try? FileManager.default.removeItem(atPath: plan.image)
@@ -1276,38 +1268,267 @@ func vaultBuild(_ plan: VaultBuildPlan) throws -> String {
     }
 }
 
-func vaultPrintCreated(_ cfg: Config, password: String, image: String, presence: VaultPresence, configPath: String) {
+func printOwnerKeyOnce(_ key: OwnerKey) {
+    print("""
+
+    OWNER KEY — shown once, never stored on this Mac. Write it down somewhere that is not this Mac.
+    It is the only thing that opens owner-only items and folder vaults, and the only way to move
+    anything out of the vault. AI Barrier cannot show it again without it being typed first.
+
+        \(key.formatted)
+
+    """)
+}
+
+func vaultPrintCreated(_ cfg: Config, image: String, ownerKey: OwnerKey?, configPath: String) {
     print("""
 
     Vault ready: \(cfg.folder) is now closed-until-human (config: \(configPath)).
       image     \(image)  (\(Vault.isExcludedFromTimeMachine(image) ? "excluded from Time Machine" : "NOT excluded from Time Machine"))
-      key       \(VaultConfig.keyPath(forImage: image))  (Secure Enclave-wrapped; presence: \(presence.rawValue))
+      key       \(VaultConfig.keyPath(forImage: image))  (image password wrapped to the owner key)
       folder    \(cfg.folder)  (closed: mode 000 so nothing lands there by mistake; the mount goes over it)
-      open      ai-barrier vault open [--for 30m | --until-closed]   (default window \(cfg.vault?.windowMinutes ?? 15) min)
-      close     ai-barrier vault close
-
-    RECOVERY KEY — shown once, never stored anywhere on this Mac. Write it down somewhere that is not this Mac.
-    It is the only way in if the fingerprint set changes, the Secure Enclave key is lost, or you move the image
-    to another machine (`ai-barrier vault open --recovery`, or `hdiutil attach` with it as the password):
-
-        \(password)
+      open      ai-barrier vault open --folder \(cfg.folders[0].name) [--for 30m | --until-closed]   (types the owner key; default window \(cfg.vault?.windowMinutes ?? 15) min)
+      close     ai-barrier vault close --folder \(cfg.folders[0].name)
 
     Backups: Time Machine skips the image (sticky exclusion), so the vault is NOT in your backups.
-    Back it up by copying the .sparsebundle elsewhere while it is closed (it is ciphertext), and keep the recovery key.
+    Back it up by copying the .sparsebundle elsewhere while it is closed (it is ciphertext), and keep the owner key.
     """)
+    if let k = ownerKey { printOwnerKeyOnce(k) }
     if let w = iCloudWarning(forImage: image) { print("    WARNING: \(w)") }
+}
+
+// MARK: M8 item vault helpers
+
+func readOwnerKey(_ prompt: String = "Owner key: ") -> OwnerKey {
+    let typed = readSecret(prompt)
+    guard let key = OwnerKey(typed) else { fail("that is not a well-formed owner key (25 characters in five groups of five; no 0, O, 1, I or L confusion — case and dashes do not matter)") }
+    return key
+}
+
+/// `2027-01-01`, `2027-01-01T09:00`, or a duration `30m`, `12h`, `5d`, `3w`.
+func parseDeadline(_ raw: String, from now: Date = Date()) -> Date? {
+    let t = raw.trimmingCharacters(in: .whitespaces).lowercased()
+    if let unit = t.last, let n = Double(t.dropLast()), n > 0 {
+        let mult: Double? = ["m": 60, "h": 3600, "d": 86400, "w": 7 * 86400][String(unit)]
+        if let m = mult { return now.addingTimeInterval(n * m) }
+    }
+    let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime]
+    if let d = iso.date(from: raw) { return d }
+    for fmt in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm", "yyyy-MM-dd"] {
+        let f = DateFormatter(); f.dateFormat = fmt; f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = .current
+        if let d = f.date(from: raw) { return d }
+    }
+    return nil
+}
+
+func parseIdle(_ o: Options) -> Int {
+    guard let raw = o.values["idle"] else { return VaultStore.defaultIdleMinutes }
+    var t = raw.lowercased(); var mult = 1
+    if t.hasSuffix("h") { mult = 60; t.removeLast() } else if t.hasSuffix("m") { t.removeLast() }
+    guard let n = Int(t), n >= 0 else { fail("--idle expects minutes (e.g. 15, 15m, 2h) or 0 for until sealed") }
+    return n * mult
+}
+
+func itemStore(_ o: Options) -> VaultStore {
+    let store = VaultStore()
+    if let cfg = try? Config.load(path: o.configPath) {
+        store.offenders = { VaultStore.liveOffenders(config: cfg) }
+        let sink = EventSink(notify: cfg.watcher.notify); sink.quiet = true
+        store.sink = sink
+        let controller = BarrierController(configPath: o.configPath ?? Config.defaultPath)
+        store.barrier = VaultBarrierLink(watchedFolder: { try controller.releasableFolder(at: $0) },
+                                         removeWatch: { try controller.removeFolder(path: $0) })
+    }
+    return store
+}
+
+/// A running user watcher keeps the config it started with; after a move changed the folders it
+/// is restarted on the same LaunchAgent file so the new list takes effect.
+func reloadWatcherAfterFolderChange() {
+    guard Installers.isWatchAgentLoaded() else { return }
+    do {
+        _ = try Installers.bootoutWatchAgent()
+        try Installers.startWatchAgent()
+        print("watcher restarted with the new folder list")
+    } catch { FileHandle.standardError.write(Data("WARNING: the watcher could not be restarted (\(error)); `ai-barrier autostart start`\n".utf8)) }
+}
+
+func describe(_ item: VaultItem, store: VaultStore) -> String {
+    let st = store.state(of: item)
+    var state: String
+    switch st {
+    case .sealed: state = "sealed"
+    case .open(let mode, let at): state = "OPEN \(mode == .edit ? "editing" : "read-only") at \(item.session?.mountpoint ?? "?")" + (at.map { ", reseals \(clock($0)) if idle" } ?? ", until sealed")
+    case .timeLocked(let at): state = "time-locked until \(VaultStore.clock(at))"
+    case .refused(let why): state = "REFUSED: \(why)"
+    }
+    if let tl = item.policy.timeLock, let f = tl.firedAt { state += " (time-lock opened \(VaultStore.clock(f)) automatically)" }
+    return "\(item.name)  [\(item.kind.rawValue)]  \(item.policy.summary)  —  \(state)\n    id \(item.id)  from \(item.originalPath)  \(item.entries) entr\(item.entries == 1 ? "y" : "ies"), \(ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file))"
+}
+
+func cmdVaultItems(_ o: Options, sub: String) {
+    let store = itemStore(o)
+    switch sub {
+    case "key":
+        switch o.positional.dropFirst(2).first ?? "" {
+        case "create":
+            if store.hasOwnerKey { fail("an owner key already exists (created \(store.ownerKeyRecord!.createdAt)); it cannot be regenerated") }
+            do { printOwnerKeyOnce(try store.createOwnerKey()) } catch { fail("\(error)") }
+        case "show":
+            guard store.hasOwnerKey else { fail("no owner key exists yet; `ai-barrier vault key create`") }
+            let key = readOwnerKey()
+            do { print(try store.show(key)) } catch { fail("\(error)") }
+        case "verify":
+            guard store.hasOwnerKey else { fail("no owner key exists yet; `ai-barrier vault key create`") }
+            let key = readOwnerKey()
+            if store.verify(key) { print("owner key verified") } else { fail("that is not the owner key") }
+        case "repair":
+            let key = readOwnerKey()
+            do { try store.repairStoreSecret(key: key); print("keychain store secret restored") } catch { fail("\(error)") }
+        case "status":
+            if let r = store.ownerKeyRecord { print("owner key created \(r.createdAt); keychain store secret \((try? store.keychain.readStoreSecret()) != nil ? "present" : "MISSING (`vault key repair`)")") }
+            else { print("no owner key yet (`ai-barrier vault key create`, or the first `move-in`/`vault create` makes one)") }
+        default:
+            fail("usage: ai-barrier vault key create|show|verify|repair|status")
+        }
+    case "list":
+        let items = store.items()
+        if o.flags.contains("json") {
+            let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            print(String(decoding: (try? enc.encode(items)) ?? Data("[]".utf8), as: UTF8.self)); return
+        }
+        print(store.ownerKeyRecord.map { "Owner key  created \($0.createdAt)  —  always sealed · AI can never read it" } ?? "Owner key  (not created yet)")
+        if items.isEmpty { print("(no items; `ai-barrier vault move-in <path> --owner-only edit`)") }
+        for item in items { print(describe(item, store: store)) }
+    case "move-in":
+        guard let path = o.positional.dropFirst(2).first else { fail("usage: ai-barrier vault move-in <path> [--owner-only view|edit] [--time-lock <date|30d>]") }
+        var policy = VaultPolicy()
+        if let a = o.values["owner-only"] {
+            guard let access = VaultAccess(rawValue: a) else { fail("--owner-only must be view or edit") }
+            policy.ownerOnly = access
+        }
+        if let raw = o.values["time-lock"] {
+            guard let at = parseDeadline(raw) else { fail("--time-lock expects a date (2027-01-01, 2027-01-01T09:00) or a duration (30m, 12h, 5d, 3w)") }
+            policy.timeLock = VaultTimeLock(opensAt: at, setAt: Date())
+        }
+        if policy.isEmpty { fail("choose a policy: --owner-only view|edit and/or --time-lock <date|duration> (both stack: not even you until the date)") }
+        if !store.hasOwnerKey {
+            do { printOwnerKeyOnce(try store.createOwnerKey()) } catch { fail("\(error)") }
+        }
+        let src = Paths.expand(path)
+        confirm("This copies \(src) into a new encrypted vault item (\(policy.summary)), verifies the copy, then REMOVES the original. Nothing readable is left behind.", o)
+        do {
+            let item = try store.moveIn(path: src, policy: policy)
+            print("moved in: \(describe(item, store: store))")
+            if item.wasWatched { print("\(src) left the protected folders (it no longer exists); `vault move-out` puts the watch back"); reloadWatcherAfterFolderChange() }
+            if let tl = item.policy.timeLock { print("opens \(VaultStore.clock(tl.opensAt)) whether or not you are here\(item.policy.ownerOnly != nil ? "; the owner key is required again after" : "")") }
+        } catch { fail("\(error)") }
+    case "move-out":
+        guard let ref = o.positional.dropFirst(2).first else { fail("usage: ai-barrier vault move-out <item> [--to <path>] [--no-watch]") }
+        let item: VaultItem
+        do { item = try store.item(ref) } catch { fail("\(error)") }
+        let key = readOwnerKey()
+        let dest = o.values["to"].map { Paths.expand($0) } ?? item.originalPath
+        let keep = !o.flags.contains("no-watch")
+        print("Outside the vault, anything running as you can read \(dest).\(keep && item.kind == .folder ? " The barrier watch stays on the folder." : "")")
+        let addWatch: ((String) throws -> Void)? = Paths.exists(o.configPath ?? Config.defaultPath)
+            ? { try BarrierController(configPath: o.configPath ?? Config.defaultPath).addFolder(path: $0, mode: .openUntilAI) }
+            : nil
+        do {
+            let r = try store.moveOut(item, key: key, to: dest, keepBarrierWatch: keep, addWatch: addWatch)
+            print("moved out: \(item.name) → \(r.restoredPath)\(r.watched ? " (barrier watch on)" : "")")
+            if let n = r.note { print("note: \(n)") }
+            if r.watched { reloadWatcherAfterFolderChange() }
+        } catch { fail("\(error)") }
+    case "open":
+        guard let ref = o.positional.dropFirst(2).first else { fail("usage: ai-barrier vault open <item> [--edit] [--idle 15m|0]") }
+        let item: VaultItem
+        do { item = try store.item(ref) } catch { fail("\(error)") }
+        let mode: VaultAccess = o.flags.contains("edit") ? .edit : .view
+        let idle = parseIdle(o)
+        if case .timeLocked(let at) = store.state(of: item) { fail("\(item.name) is time-locked until \(VaultStore.clock(at)); not even the owner key opens it early") }
+        let key: OwnerKey? = item.requiresOwnerKey ? readOwnerKey() : nil
+        do {
+            let opened = try store.open(item, mode: mode, idleMinutes: idle, key: key)
+            print("open: \(opened.session!.mountpoint) \(mode == .edit ? "for editing" : "read-only")\(opened.session!.resealsAt.map { "; reseals \(clock($0)) if idle" } ?? "; until `vault seal`")")
+            print("plain files exist at that path until it reseals; the barrier guards it and records every denial")
+            if Installers.watchAgentStatus().pid == nil && !systemLayout.isInstalled && idle > 0 {
+                print("note: no watcher LaunchAgent or daemon is running (`ai-barrier autostart start`); nothing reseals it when idle until one runs")
+            }
+        } catch { fail("\(error)") }
+    case "seal":
+        if o.flags.contains("all") {
+            let r = store.sealAll(reason: "sealed on request (everything)")
+            if !r.sealed.isEmpty { print("sealed: " + r.sealed.map(\.name).joined(separator: ", ")) }
+            if !r.strayMounts.isEmpty { print("detached \(r.strayMounts.count) mount\(r.strayMounts.count == 1 ? "" : "s") the registry did not account for: " + r.strayMounts.map { store.openDir + "/" + $0 }.joined(separator: ", ") + (store.registryCorrupt ? " (the registry does not decode)" : "")) }
+            if r.isEmpty { print("nothing was open") }
+            return
+        }
+        guard let ref = o.positional.dropFirst(2).first else { fail("usage: ai-barrier vault seal <item>|--all") }
+        do {
+            let item = try store.item(ref)
+            guard item.session != nil else { print("\(item.name) is already sealed"); return }
+            try store.seal(item)
+            print("sealed: \(item.name)")
+        } catch { fail("\(error)") }
+    case "timelock":
+        guard let ref = o.positional.dropFirst(2).first, let raw = o.values["until"] else { fail("usage: ai-barrier vault timelock <item> --until <date|30d> [--no-key-after]") }
+        guard let at = parseDeadline(raw) else { fail("--until expects a date (2027-01-01, 2027-01-01T09:00) or a duration (30m, 12h, 5d, 3w)") }
+        do {
+            let item = try store.item(ref)
+            let requireKey = !o.flags.contains("no-key-after")
+            let key: OwnerKey? = (!requireKey && item.policy.ownerOnly != nil) ? readOwnerKey("Owner key (dropping the key requirement after the lock): ") : nil
+            try store.timeLock(item, until: at, requireOwnerKeyAfter: requireKey, key: key)
+            print("time-locked: \(item.name) opens \(VaultStore.clock(at)) whether or not you are here; until then not even the owner key opens it\(requireKey ? "; the owner key is required again after" : "")")
+        } catch { fail("\(error)") }
+    case "activity":
+        let n = o.values["n"].flatMap(Int.init) ?? 50
+        var itemID: String?
+        if let ref = o.positional.dropFirst(2).first { do { itemID = try store.item(ref).id } catch { fail("\(error)") } }
+        for a in store.activity(limit: n, item: itemID).reversed() {
+            print("[\(ISO8601DateFormatter().string(from: a.at))] \(a.kind)\(a.itemName.map { " item=\($0)" } ?? "") \(a.detail)")
+        }
+    case "tick":
+        // One pass of what the watcher/daemon does: fire due time-locks, reseal idle items.
+        let out = store.tick(offenders: store.offenders())
+        if out.isEmpty { print("nothing due") }
+        for n in out.fired { print("time-lock opened: \(n) — nobody was asked") }
+        for n in out.resealed { print("resealed: \(n)") }
+        for n in out.ejected { print("ejected: \(n)") }
+        for t in out.tampering { print("TAMPERING: \(t)") }
+        if let next = store.nextDeadline() { print("next deadline \(VaultStore.clock(next))") }
+    default:
+        fail("unknown vault subcommand \(sub)")
+    }
 }
 
 func cmdVault(_ o: Options) {
     let configPath = o.configPath ?? Config.defaultPath
-    switch o.positional.dropFirst().first ?? "" {
+    let sub = o.positional.dropFirst().first ?? ""
+    // M8 item vault: everything without --folder except the M2 folder-vault verbs.
+    let itemVerbs: Set<String> = ["key", "list", "move-in", "move-out", "seal", "timelock", "activity", "tick"]
+    if itemVerbs.contains(sub) || (sub == "open" && o.values["folder"] == nil && o.positional.count > 2) {
+        cmdVaultItems(o, sub: sub); return
+    }
+    switch sub {
+    case "rewrap":
+        // M2 → M8: type the image's recovery key once; it is verified against the image, then
+        // wrapped to the owner key in place of the Secure Enclave wrap.
+        let whole = loadConfig(o)
+        let folder = selectedFolder(whole, o)
+        guard folder.isVault else { fail("\(folder.folder) is a plain folder (mode open-until-ai)") }
+        let store = VaultStore()
+        if !store.hasOwnerKey { do { printOwnerKeyOnce(try store.createOwnerKey()) } catch { fail("\(error)") } }
+        let recovery = readSecret("Recovery key for \(folder.name) (printed when the vault was created): ")
+        do { try store.rewrapLegacy(folder: folder, imagePassword: recovery) } catch { fail("\(error)") }
+        print("rewrapped: \(folder.vault!.keyPath) now opens with the owner key")
     case "create":
         var whole = loadConfig(o)
         var cfg = scopedConfig(whole, folder: selectedFolder(whole, o))
         if cfg.isVault, let v = cfg.vault, Paths.exists(v.imagePath) { fail("\(cfg.folder) is already a vault (image \(v.image))") }
         let folder = cfg.folder
         if Paths.isDirectory(folder) {
-            let contents = (try? FileManager.default.contentsOfDirectory(atPath: folder))?.filter { $0 != ".DS_Store" } ?? []
+            let contents = (try? FileManager.default.contentsOfDirectory(atPath: folder))?.filter { $0 != ".DS_Store" && $0 != Vault.neverIndexMarker } ?? []
             if !contents.isEmpty { fail("\(folder) is not empty (\(contents.count) entries); `ai-barrier vault migrate` moves existing content into a vault") }
             if Vault.isMounted(folder) { fail("\(folder) is a mount point already") }
         } else if Paths.exists(folder) {
@@ -1317,8 +1538,8 @@ func cmdVault(_ o: Options) {
         let originalMode = Paths.mode(of: folder)
         let plan = vaultBuildPlan(o, cfg: &cfg)
         do { try whole.updateFolder(cfg.folders[0]) } catch { fail("invalid vault configuration: \(error)") }
-        let pw: String
-        do { pw = try vaultBuild(plan) } catch { fail("\(error)") }
+        let built: (password: String, ownerKey: OwnerKey?)
+        do { built = try vaultBuild(plan) } catch { fail("\(error)") }
         do {
             try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
             Vault.seal(mountpoint: folder)
@@ -1328,9 +1549,10 @@ func cmdVault(_ o: Options) {
             else if !existed { try? FileManager.default.removeItem(atPath: folder) }
             try? FileManager.default.removeItem(atPath: VaultConfig.keyPath(forImage: plan.image))
             try? FileManager.default.removeItem(atPath: plan.image)
+            if let k = built.ownerKey { printOwnerKeyOnce(k) }
             fail("could not commit the vault configuration: \(error); the empty folder was restored")
         }
-        vaultPrintCreated(cfg, password: pw, image: plan.image, presence: plan.presence, configPath: configPath)
+        vaultPrintCreated(cfg, image: plan.image, ownerKey: built.ownerKey, configPath: configPath)
     case "migrate":
         var whole = loadConfig(o)
         var cfg = scopedConfig(whole, folder: selectedFolder(whole, o))
@@ -1347,8 +1569,9 @@ func cmdVault(_ o: Options) {
             var candidate = whole
             try candidate.updateFolder(cfg.folders[0])
         } catch { fail("invalid vault configuration: \(error)") }
-        let pw: String
-        do { pw = try vaultBuild(plan) } catch { fail("\(error)") }
+        let built: (password: String, ownerKey: OwnerKey?)
+        do { built = try vaultBuild(plan) } catch { fail("\(error)") }
+        let pw = built.password
         let tmp = NSTemporaryDirectory() + "ai-barrier-migrate-\(getpid())"
         do {
             try FileManager.default.createDirectory(atPath: tmp, withIntermediateDirectories: true)
@@ -1374,7 +1597,8 @@ func cmdVault(_ o: Options) {
                     try? FileManager.default.removeItem(atPath: plan.image)
                     fail("\(error)\nThe original folder was restored; no vault configuration was committed.")
                 } catch {
-                    fail("\(error)\nAutomatic rollback also failed. Do not delete \(aside), \(plan.image), or \(VaultConfig.keyPath(forImage: plan.image)). RECOVERY KEY: \(pw)")
+                    if let k = built.ownerKey { printOwnerKeyOnce(k) }
+                    fail("\(error)\nAutomatic rollback also failed. Do not delete \(aside), \(plan.image), or \(VaultConfig.keyPath(forImage: plan.image)); the owner key opens the image.")
                 }
             }
             try? FileManager.default.removeItem(atPath: VaultConfig.keyPath(forImage: plan.image))
@@ -1387,7 +1611,7 @@ func cmdVault(_ o: Options) {
             do { try FileManager.default.removeItem(atPath: aside); print("original plaintext removed") }
             catch { print("WARNING: vault is configured, but the verified plaintext original remains at \(aside): \(error)") }
         }
-        vaultPrintCreated(cfg, password: pw, image: plan.image, presence: plan.presence, configPath: configPath)
+        vaultPrintCreated(cfg, image: plan.image, ownerKey: built.ownerKey, configPath: configPath)
     case "open":
         let whole = loadConfig(o)
         let cfg = scopedConfig(whole, folder: selectedFolder(whole, o))
@@ -1404,16 +1628,16 @@ func cmdVault(_ o: Options) {
             fail("not opening: \(list) \(byTool.count == 1 ? "is" : "are") running outside the barrier and would read the vault the moment it mounts. Quit \(byTool.count == 1 ? "it" : "them") or restart through the launcher/shim, then try again.")
         }
         let name = (folder as NSString).lastPathComponent
-        let minutes = parseWindow(o, default: v.windowMinutes)   // a typo here must not cost a Touch ID prompt
+        let minutes = parseWindow(o, default: v.windowMinutes)   // a typo here must not cost typing the key
         let password: String
         if o.flags.contains("recovery") {
             password = readSecret("Recovery key for \(name): ")
         } else {
             let wrapped: WrappedSecret
-            do { wrapped = try VaultKey.load(v.keyPath) } catch { fail("\(error); `ai-barrier vault open --recovery` uses the recovery key instead") }
-            let ctx = LAContext()
-            if v.presence == .biometry { ctx.localizedFallbackTitle = "" }   // no "Use Password…" button: Touch ID only
-            do { password = String(decoding: try VaultKey.unwrap(wrapped, context: ctx, reason: "open the vault \(name)"), as: UTF8.self) }
+            do { wrapped = try VaultKey.load(v.keyPath) } catch { fail("\(error); `ai-barrier vault open --recovery` uses the image's recovery key instead") }
+            if wrapped.isLegacy { fail("\(v.keyPath) is the M2 Touch ID wrap; `ai-barrier vault rewrap --folder \(name)` with its recovery key once") }
+            let key = readOwnerKey()
+            do { password = try BarrierVaultOperations.password(for: v, unlock: .ownerKey(key), store: VaultStore()) }
             catch { fail("\(error)") }
         }
         do { try Vault.attach(image: v.imagePath, mountpoint: folder, password: password) } catch { fail("\(error)") }
@@ -1476,9 +1700,8 @@ func cmdVault(_ o: Options) {
         print("  state      \(vaultSummary(cfg, v))")
         print("  image      \(v.imagePath) (\(Paths.exists(v.imagePath) ? "present" : "MISSING")\(Paths.exists(v.imagePath) ? (Vault.isExcludedFromTimeMachine(v.imagePath) ? ", Time Machine: excluded" : ", Time Machine: NOT excluded") : ""))")
         let key = (try? VaultKey.load(v.keyPath))
-        print("  key        \(v.keyPath) (\(key.map { "Secure Enclave-wrapped, presence \($0.presence), created \($0.createdAt)" } ?? "MISSING — only the recovery key opens it"))")
-        let bio = VaultKey.biometryStatus()
-        print("  touch id   \(bio.detail)\(v.presence == .biometry && !bio.usable ? " — `vault open` cannot pass the human check; enroll a fingerprint or use --recovery" : "")")
+        print("  key        \(v.keyPath) (\(key.map { $0.isLegacy ? "M2 Touch ID wrap — `vault rewrap` needed" : "wrapped to the owner key, created \($0.createdAt)" } ?? "MISSING — only the recovery key opens it"))")
+        print("  owner key  \(VaultStore().hasOwnerKey ? "created" : "NOT created (`ai-barrier vault key create`)")")
         print("  mountpoint \(Paths.isInside(Paths.realpath(cfg.folder), folder: Paths.realpath(Paths.home) + "/Documents") ? "under ~/Documents: Dock-launched apps also need TCC consent for it" : "not under ~/Documents/Desktop/Downloads: no TCC fence for GUI apps (the image is not a TCC removable volume)")")
         if let w = iCloudWarning(forImage: v.imagePath) { print("  WARNING    \(w)") }
     case "autoclose":
@@ -1504,9 +1727,33 @@ func cmdVault(_ o: Options) {
             sleep(1)
         }
     default:
-        fail("usage: ai-barrier vault create|migrate|open|close|status [--folder <path-or-name>]\n  create  [--image <path>] [--size <GB>] [--presence biometry|biometry-or-password]   empty folder → vault\n  migrate [--keep-original] [-y] [same options]                                      folder with content → vault\n  open    [--for 30m|2h | --until-closed] [--recovery]                              Touch ID, then mount for the window\n  close   [--force]                                                                  eject now")
+        fail(vaultUsage)
     }
 }
+
+let vaultUsage = """
+usage: ai-barrier vault <verb> …
+
+  Items (M8: one encrypted image per file or folder, opened with the owner key)
+    key create|show|verify|repair|status           the owner key: made once, shown once; `show` needs it typed
+    list [--json]                                  every item with its policy and state
+    move-in <path> [--owner-only view|edit] [--time-lock <date|30d>] [-y]
+                                                   copy → verify → remove the original; policies stack
+    move-out <item> [--to <path>] [--no-watch]     owner key; restores it and keeps the barrier watch on
+    open <item> [--edit] [--idle 15m|0]            read-only by default; reseals when idle
+    seal <item> | --all                            eject now
+    timelock <item> --until <date|30d> [--no-key-after]
+                                                   one-way: not even the owner key opens it early
+    activity [<item>] [--n 50]
+
+  Folder vaults (M2: the image mounts at the folder path) — pass --folder <path-or-name>
+    create  [--image <path>] [--size <GB>]         empty folder → vault
+    migrate [--keep-original] [-y]                 folder with content → vault
+    open    [--for 30m|2h | --until-closed] [--recovery]
+    close   [--force]
+    status
+    rewrap                                         M2 Touch ID wrap → owner key (types the recovery key once)
+"""
 
 func usage(exitCode: Int32 = 2) -> Never {
     print("""
@@ -1541,10 +1788,13 @@ func usage(exitCode: Int32 = 2) -> Never {
       lock | unlock [--folder <path-or-name>]
                                        manually apply / clear one watcher lock; selector required with multiple folders
       tcc reset [tool-id]              revoke Documents/Desktop/Downloads grants (folder must live there)
-      vault create|migrate|open|close|status [--folder <path-or-name>]
-                                       closed-until-human mode: the folder becomes an encrypted sparse bundle,
-                                       unmounted by default; `open` asks Touch ID and mounts it for a window;
-                                       selector required with multiple folders
+      vault key|list|move-in|move-out|open|seal|timelock|activity
+                                       the vault (M8): one encrypted image per item, opened with the owner key;
+                                       `ai-barrier vault` alone lists every verb
+      vault create|migrate|open|close|status|rewrap [--folder <path-or-name>]
+                                       closed-until-human folders (M2): the folder becomes an encrypted sparse
+                                       bundle, unmounted by default; `open` takes the owner key and mounts it
+                                       for a window; selector required with multiple folders
       user create|remove|sudoers|sync|status
                                        (sudo, except status) a separate standard macOS user for CLI agents: the
                                        folder is 700 and yours, so it is denied by construction; shims run tools as it
@@ -1559,6 +1809,12 @@ func usage(exitCode: Int32 = 2) -> Never {
 }
 
 let opts = parse(Array(CommandLine.arguments.dropFirst()))
+// Root commands (`install --system`, `watch --system --user X`) validate the captain's config, whose
+// empty `folders` list is only valid against the captain's vault store, not root's.
+if Paths.isRoot, let captain = opts.values["user"].flatMap(Account.lookup(name:)), captain.uid != 0 {
+    let captainStore = Paths.vaultDir(home: captain.home)
+    Config.vaultStoreExists = { VaultStore.storeExists(dir: captainStore) || VaultStore.storeExists(dir: Paths.vaultDir) }
+}
 if opts.flags.contains("help") { usage(exitCode: 0) }
 if opts.flags.contains("version") { print(BarrierVersion.current); exit(0) }
 switch opts.positional.first ?? "" {

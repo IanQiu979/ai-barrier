@@ -251,17 +251,19 @@ public enum Doctor {
         return out
     }
 
-    /// A `closed-until-human` folder: image and key present, backups excluded, the human check
-    /// actually passable on this Mac, and the pieces placed where iCloud and TCC do the right thing.
+    /// A `closed-until-human` folder: image and key present, the key wrapped to the owner key (not
+    /// the M2 Touch ID wrap), backups excluded, and the pieces placed where iCloud and TCC do the
+    /// right thing.
     public static func vaultChecks(config: Config, home: String = Paths.home,
-                                   secureEnclave: Bool = VaultKey.secureEnclaveAvailable,
-                                   biometry: (usable: Bool, detail: String) = VaultKey.biometryStatus(),
+                                   ownerKeyExists: Bool = VaultStore().hasOwnerKey,
                                    mounted: (String) -> Bool = Vault.isMounted,
                                    session: (String) -> VaultSession? = Vault.session(for:),
                                    tmExcluded: (String) -> Bool = Vault.isExcludedFromTimeMachine) -> [Check] {
         let vaultFolders = config.folders.filter { $0.isVault && $0.vault != nil }
         guard !vaultFolders.isEmpty else { return [] }
         var out: [Check] = []
+        if !ownerKeyExists { out.append(Check(.fail, "owner key", "no owner key exists; folder vaults cannot be opened until `ai-barrier vault key create` (then `vault rewrap` each one)")) }
+        let legacy = Set(VaultStore.legacyFolderVaults(config: config).map(\.folder))
         for item in vaultFolders {
         let v = item.vault!
         let suffix = vaultFolders.count == 1 ? "" : " (\(item.name))"
@@ -272,13 +274,12 @@ public enum Doctor {
             out.append(tmExcluded(image) ? Check(.pass, named("vault backups"), "image excluded from Time Machine (back it up by copying the bundle while closed)")
                                          : Check(.warn, named("vault backups"), "image is NOT excluded from Time Machine: `tmutil addexclusion \(image)` (or accept ciphertext bands in backups)"))
         }
-        let key = try? VaultKey.load(v.keyPath)
-        out.append(key != nil ? Check(.pass, named("vault key"), "\(v.keyPath) (Secure Enclave-wrapped, presence \(key!.presence))")
-                              : Check(.fail, named("vault key"), "missing or unreadable: \(v.keyPath); only the recovery key opens the vault"))
-        if !secureEnclave { out.append(Check(.fail, named("secure enclave"), "not available on this Mac; the vault key cannot be unwrapped here")) }
-        if v.presence == .biometry {
-            out.append(biometry.usable ? Check(.pass, named("touch id"), biometry.detail)
-                                       : Check(.fail, named("touch id"), "\(biometry.detail); `vault open` cannot pass the human check. Enroll a fingerprint, or recreate with --presence biometry-or-password"))
+        if legacy.contains(item.folder) {
+            out.append(Check(.fail, named("vault key"), "\(v.keyPath) is the M2 Touch ID wrap; `ai-barrier vault rewrap --folder \(item.name)` with its recovery key once"))
+        } else if let key = try? VaultKey.load(v.keyPath) {
+            out.append(Check(.pass, named("vault key"), "\(v.keyPath) (wrapped to the owner key, \(key.createdAt))"))
+        } else {
+            out.append(Check(.fail, named("vault key"), "missing or unreadable: \(v.keyPath); `vault rewrap` with the recovery key"))
         }
         let real = Paths.realpath(image); let rhome = Paths.realpath(home)
         for d in ["/Documents", "/Desktop", "/Library/Mobile Documents"] where Paths.isInside(real, folder: rhome + d) {
@@ -502,11 +503,60 @@ public enum Doctor {
     /// After this long an unfinished retirement is an abandoned one, not a teardown in progress.
     static let abandonedRetirementAfter: TimeInterval = 7 * 24 * 60 * 60
 
+    /// The M8 item store: the registry decodes, the owner key exists, every item's image is where
+    /// the registry says, every open session is still mounted, nothing unregistered sits among the
+    /// images, and the store secret's owner-wrapped copy exists. The keychain itself is not read:
+    /// a read from a binary the item does not yet trust prompts, and `doctor` must stay silent.
+    public static func vaultStoreChecks(store: VaultStore, now: Date = Date()) -> [Check] {
+        guard VaultStore.storeExists(dir: store.dir) else { return [] }
+        var out: [Check] = []
+        if let missing = store.missingRegistryTampering {
+            out.append(Check(.fail, "vault registry", missing))
+            return out
+        }
+        if store.registryCorrupt {
+            out.append(Check(.fail, "vault registry", "\(store.registryPath) does not decode; nothing is overwritten — restore it from a backup"))
+            return out
+        }
+        let r = store.registry()
+        out.append(r.ownerKey != nil ? Check(.pass, "owner key", "created \(r.ownerKey!.createdAt); never stored, shown only when typed")
+                                     : Check(.fail, "owner key", "the vault registry has no owner key; `ai-barrier vault key create`"))
+        out.append(r.storeSecretWrapped != nil ? Check(.pass, "vault store secret", "keychain item \(SystemKeychain.service), repairable with the owner key")
+                                               : Check(.warn, "vault store secret", "no owner-wrapped copy in the registry; a lost keychain item cannot be repaired"))
+        var open = 0
+        for item in r.items {
+            if !Paths.isDirectory(item.image) { out.append(Check(.fail, "vault item \(item.name)", "image missing at \(item.image)")) }
+            if r.secrets[item.id] == nil { out.append(Check(.fail, "vault item \(item.name)", "no wrapped password in the registry")) }
+            if let s = item.session {
+                open += 1
+                if !store.images.isMounted(s.mountpoint) {
+                    out.append(Check(.warn, "vault item \(item.name)", "recorded open at \(s.mountpoint) but nothing is mounted there; the next poll closes the session"))
+                } else if s.idle(at: now) {
+                    out.append(Check(.warn, "vault item \(item.name)", "open past its idle window (\(s.idleMinutes) min); is the watcher running? `ai-barrier vault seal \(item.name)`"))
+                }
+            }
+            if let tl = item.policy.timeLock, tl.firedAt == nil, now >= tl.opensAt {
+                out.append(Check(.info, "vault item \(item.name)", "time-lock date passed at \(VaultStore.clock(tl.opensAt)) and nothing has noticed yet; the next poll or open records it"))
+            }
+        }
+        let known = Set(r.items.map { ($0.image as NSString).lastPathComponent })
+        for e in (try? FileManager.default.contentsOfDirectory(atPath: store.itemsDir)) ?? [] where e != ".DS_Store" && !known.contains(e) {
+            out.append(Check(.fail, "vault store", "unregistered entry among the images: \(store.itemsDir)/\(e)"))
+        }
+        let summary = "\(r.items.count) item\(r.items.count == 1 ? "" : "s"), \(open) open, \(r.items.filter { $0.isTimeLocked(at: now) }.count) time-locked"
+        out.append(Check(.info, "vault store", "\(store.dir): \(summary)"))
+        return out
+    }
+
     public static func run(config: Config?, layout: SystemLayout, account: Account) -> [Check] {
         var out = systemChecks(layout: layout, account: account, config: config)
+        out += vaultStoreChecks(store: VaultStore(dir: Paths.vaultDir(home: account.home)))
         if let c = config {
+            if c.folders.isEmpty {
+                out.append(Check(.info, "protected folders", "none configured; the watcher guards only the vault store. `ai-barrier init --folder <path>` (or `vault move-out`) adds one"))
+            }
             out += spotlightAndIntelligenceChecks(config: c)
-            out += vaultChecks(config: c)
+            out += vaultChecks(config: c, ownerKeyExists: VaultStore(dir: Paths.vaultDir(home: account.home)).hasOwnerKey)
             out += agentUserChecks(config: c, account: account, grants: Grants.load(path: Grants.path(stateDir: Paths.stateDir(home: account.home))))
             out += shimChecks(config: c)
             out += launcherChecks(config: c, dir: Installers.launchersDir(home: account.home),

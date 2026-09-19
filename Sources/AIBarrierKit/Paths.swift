@@ -18,6 +18,11 @@ public enum Paths {
     public static var lockStatePath: String { stateDir + "/lock.json" }
     public static var eventLogPath: String { stateDir + "/events.log" }
     public static var browserManifestPath: String { stateDir + "/browser-manifest.json" }
+    /// M8: the vault store — item registry, one encrypted image per item, and the mount points of
+    /// open items. The barrier's own first protected thing: always denied to sandboxed tools and
+    /// guarded by the watcher (`VaultStore`).
+    public static var vaultDir: String { stateDir + "/vault" }
+    public static func vaultDir(home: String) -> String { stateDir(home: home) + "/vault" }
     /// The manifest Chrome's native messaging host reads. Chrome launches that host as the login
     /// user with no `AI_BARRIER_HOME`, so a root daemon must write *this* path for the captain
     /// rather than its own `--system` state dir, which the host never looks at.

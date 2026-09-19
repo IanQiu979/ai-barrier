@@ -33,6 +33,22 @@ final class ConfigTests: XCTestCase {
         XCTAssertFalse(encoded.contains("\"protectedFolder\""))
     }
 
+    func testEmptyFoldersIsValidOnlyWhenTheVaultStoreExists() throws {
+        let probe = Config.vaultStoreExists
+        defer { Config.vaultStoreExists = probe }
+        let empty = Data(#"{"folders":[],"tools":[]}"#.utf8)
+        Config.vaultStoreExists = { false }
+        XCTAssertThrowsError(try Config(folders: [], tools: []).validate()) { XCTAssertTrue("\($0)".contains("folders is empty"), "\($0)") }
+        XCTAssertThrowsError(try Config.decode(empty))
+        Config.vaultStoreExists = { true }
+        XCTAssertNoThrow(try Config(folders: [], tools: []).validate())
+        XCTAssertEqual(try Config.decode(empty).folders.count, 0)
+        XCTAssertNil(Watcher.parkReason(config: Config(folders: [], tools: []), isDirectory: { _ in false }), "nothing to park on: the store is watched")
+        XCTAssertNotNil(Watcher.parkReason(config: Config(protectedFolder: "/tmp/gone", tools: []), isDirectory: { _ in false }))
+        XCTAssertNil(Watcher.parkReason(config: Config(folders: [ProtectedFolder(path: "/tmp/gone"), ProtectedFolder(path: "/tmp/here")], tools: []),
+                                        isDirectory: { $0 == "/tmp/here" }), "one present folder is enough to run")
+    }
+
     func testRejectsDuplicateAndNestedFolders() {
         XCTAssertThrowsError(try Config(folders: [ProtectedFolder(path: "/tmp/a"), ProtectedFolder(path: "/tmp/a")], tools: []).validate())
         XCTAssertThrowsError(try Config(folders: [ProtectedFolder(path: "/tmp/a"), ProtectedFolder(path: "/tmp/a/inside")], tools: []).validate())

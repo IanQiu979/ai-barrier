@@ -26,7 +26,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var userWatcherRunning = false
     @Published private(set) var rootConfigOutOfDate = false
     @Published private(set) var configLoadError: String?
-    /// A privileged or long-running action (vault creation, Touch ID, launchctl) is in flight.
+    /// A privileged or long-running action (vault creation, vault open, launchctl) is in flight.
     @Published private(set) var busy = false
     @Published private(set) var busyMessage: String?
 
@@ -118,8 +118,8 @@ final class AppModel: ObservableObject {
         vault.refresh()
     }
 
-    /// Run blocking work (hdiutil, the Secure Enclave prompt, launchctl) off the main actor and
-    /// report its outcome — a recovery key, or the error — back on it.
+    /// Run blocking work (hdiutil, launchctl) off the main actor and report its outcome — a
+    /// freshly created owner key, or the error — back on it.
     private func perform(_ message: String, _ work: @escaping (_ publish: @escaping (String) -> Void) throws -> Void) {
         guard !busy else {
             showError("\(busyMessage ?? "Another action") is still running; wait for it to finish and try again.")
@@ -146,9 +146,8 @@ final class AppModel: ObservableObject {
         let folder = Paths.expand(path)
         let item = mode == .closedUntilHuman
             ? ProtectedFolder(path: folder, mode: mode,
-                              // The M2 vault's Secure Enclave presence check; the owner key replaces it
-                              // when Lane B's store lands. Password-capable so no fingerprint is ever required.
-                              vault: VaultConfig(image: VaultConfig.defaultImagePath(forFolder: folder), presence: .biometryOrPassword))
+                              // M8: the owner key opens the vault; there is no presence check to configure.
+                              vault: VaultConfig(image: VaultConfig.defaultImagePath(forFolder: folder)))
             : ProtectedFolder(path: folder)
         do { try onboarding.chooseFolder(item) }
         catch { showError("\(error)") }
@@ -165,8 +164,8 @@ final class AppModel: ObservableObject {
             let cli = bundledCLIPath()
             perform(folder.isVault ? "Creating the vault…" : "Protecting the folder…") { publish in
                 if folder.isVault {
-                    publish(try controller.createVault(path: folder.folder, image: folder.vault?.imagePath,
-                                                       presence: .biometryOrPassword))
+                    // The owner key, shown once, only when this vault had to create it.
+                    if let ownerKey = try controller.createVault(path: folder.folder, image: folder.vault?.imagePath) { publish(ownerKey) }
                     for tool in pending.tools where tool.mode != .block { try controller.setToolMode(id: tool.id, mode: tool.mode) }
                 } else {
                     try pending.save(path: controller.configPath)
@@ -196,7 +195,7 @@ final class AppModel: ObservableObject {
             let cli = bundledCLIPath()
             perform(mode == .closedUntilHuman ? "Creating the vault…" : "Protecting the folder…") { publish in
                 if mode == .closedUntilHuman {
-                    publish(try controller.createVault(path: path, presence: .biometryOrPassword))
+                    if let ownerKey = try controller.createVault(path: path) { publish(ownerKey) }
                 } else {
                     try controller.addFolder(path: path, mode: mode)
                 }
@@ -205,14 +204,21 @@ final class AppModel: ObservableObject {
         } catch { showError("\(error)") }
     }
 
-    func toggleVault(_ folder: ProtectedFolder) {
+    /// Close a folder vault, or open it with the owner key the human typed (M8: the key replaced
+    /// Touch ID, so opening without one is refused with the reason).
+    func toggleVault(_ folder: ProtectedFolder, ownerKey typed: String? = nil) {
         let controller = self.controller
         let path = folder.folder
         let closing = Vault.isMounted(path)
-        perform(closing ? "Closing the vault…" : "Waiting for the owner…") { _ in
-            if closing { try controller.closeVault(folder: path) }
-            else { _ = try controller.openVault(folder: path) }
+        if !closing {
+            guard let typed, let key = OwnerKey(typed) else {
+                showError("Opening \(folder.name) needs the owner key (25 characters in five groups). Type it in the vault screen, or run `ai-barrier vault open --folder \(folder.name)` in Terminal.")
+                return
+            }
+            perform("Opening the vault…") { _ in _ = try controller.openVault(folder: path, unlock: .ownerKey(key)) }
+            return
         }
+        perform("Closing the vault…") { _ in try controller.closeVault(folder: path) }
     }
 
     func launch(_ tool: ToolSpec) {
