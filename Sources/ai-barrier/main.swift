@@ -1458,8 +1458,11 @@ func cmdVaultItems(_ o: Options, sub: String) {
         } catch { fail("\(error)") }
     case "seal":
         if o.flags.contains("all") {
-            let sealed = store.sealAll(reason: "sealed on request (everything)")
-            print(sealed.isEmpty ? "nothing was open" : "sealed: " + sealed.map(\.name).joined(separator: ", ")); return
+            let r = store.sealAll(reason: "sealed on request (everything)")
+            if !r.sealed.isEmpty { print("sealed: " + r.sealed.map(\.name).joined(separator: ", ")) }
+            if !r.strayMounts.isEmpty { print("detached \(r.strayMounts.count) mount\(r.strayMounts.count == 1 ? "" : "s") the registry did not account for: " + r.strayMounts.map { store.openDir + "/" + $0 }.joined(separator: ", ") + (store.registryCorrupt ? " (the registry does not decode)" : "")) }
+            if r.isEmpty { print("nothing was open") }
+            return
         }
         guard let ref = o.positional.dropFirst(2).first else { fail("usage: ai-barrier vault seal <item>|--all") }
         do {

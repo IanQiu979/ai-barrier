@@ -360,7 +360,7 @@ final class VaultStoreOpenTests: VaultStoreTestCase {
         XCTAssertThrowsError(try store.open(viewOnly, mode: .edit, key: key)) { XCTAssertTrue("\($0)".contains("never opens for editing")) }
         let ro = try store.open(viewOnly, mode: .view, key: key)
         XCTAssertEqual(images.attaches.last?.readOnly, true)
-        XCTAssertEqual(store.sealAll(reason: "everything").map(\.name).sorted(), ["Edit", "View"])
+        XCTAssertEqual(store.sealAll(reason: "everything").sealed.map(\.name).sorted(), ["Edit", "View"])
         XCTAssertTrue(images.mounted.isEmpty)
         XCTAssertEqual(store.state(of: try store.item(ro.id)), .sealed)
     }
@@ -439,7 +439,8 @@ final class VaultStoreOpenTests: VaultStoreTestCase {
         try intact.write(to: URL(fileURLWithPath: store.registryPath))
         let c = try store.open(try store.item(a.id), key: key)
         try Data("{not json".utf8).write(to: URL(fileURLWithPath: store.registryPath))
-        XCTAssertEqual(store.sealAll(reason: "everything"), [])
+        let everything = store.sealAll(reason: "everything")
+        XCTAssertEqual(everything.sealed, []); XCTAssertEqual(everything.strayMounts, ["A"], "reported as detached, not \"nothing was open\"")
         XCTAssertNil(images.mounted[c.session!.mountpoint])
         try intact.write(to: URL(fileURLWithPath: store.registryPath))
         try FileManager.default.createDirectory(atPath: store.openDir + "/Ghost", withIntermediateDirectories: true)
@@ -635,6 +636,46 @@ final class VaultStoreWatcherTests: XCTestCase {
         XCTAssertEqual(seen.last, [])
     }
 
+    /// The watcher's default `vaultStoreTick` resolves the store through `liveIfPresent`; the
+    /// test mirrors it with a scratch dir so a deleted registry is exercised on the same path.
+    func testADeletedRegistryStillGetsItsOpenMountSealedByTheWatcher() throws {
+        let home = NSTemporaryDirectory() + "aib-vsw-gone-\(getpid())-\(UUID().uuidString.prefix(6))"
+        let folder = home + "/watched", storeDir = home + "/vault"
+        try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: home + "/src/Notes", withIntermediateDirectories: true)
+        try "n".write(toFile: home + "/src/Notes/n.txt", atomically: true, encoding: .utf8)
+        let images = FakeImages()
+        defer { for (mnt, _) in images.mounted { try? FileManager.default.removeItem(atPath: mnt) }; chmod(folder, 0o755); try? FileManager.default.removeItem(atPath: home) }
+        XCTAssertNil(VaultStore.liveIfPresent(dir: storeDir, keychain: MemoryKeychain(), images: images.backend), "no store directory yet")
+        let store = VaultStore(dir: storeDir, keychain: MemoryKeychain(), images: images.backend)
+        let key = try store.createOwnerKey()
+        let opened = try store.open(try store.moveIn(path: home + "/src/Notes", policy: VaultPolicy(ownerOnly: .edit)), key: key)
+        let mnt = opened.session!.mountpoint
+        try FileManager.default.removeItem(atPath: store.registryPath)
+        XCTAssertTrue(images.mounted[mnt] != nil)
+        let config = Config(protectedFolder: folder, tools: [])
+        let sink = EventSink(notify: false); sink.quiet = true
+        let watcher = Watcher(config: config, sink: sink)
+        watcher.ignoredPids = []
+        watcher.vaultStoreDir = storeDir
+        watcher.snapshot = { _ in [] }
+        watcher.vaultStoreTick = { offenders in
+            guard let live = VaultStore.liveIfPresent(dir: storeDir, keychain: MemoryKeychain(), images: images.backend) else { return VaultStore.TickOutcome() }
+            live.sink = sink
+            return live.tick(offenders: offenders)
+        }
+        var events: [Event] = []
+        sink.onEmit = { events.append($0) }
+        let r = watcher.tick()
+        XCTAssertEqual(r.vaultStore.resealed, ["Notes"])
+        XCTAssertNil(images.mounted[mnt], "the volume is detached on the next poll")
+        XCTAssertFalse(Paths.exists(mnt))
+        XCTAssertFalse(Paths.exists(store.registryPath), "nothing recreates the registry")
+        XCTAssertEqual(events.filter { $0.kind == "vault-tamper" }.count, 1, "a removed registry with images behind it is tampering")
+        _ = watcher.tick()
+        XCTAssertEqual(events.filter { $0.kind == "vault-tamper" }.count, 1, "latched")
+    }
+
     func testAnEmptyFolderListStillTicksTheVaultStore() throws {
         let probe = Config.vaultStoreExists
         defer { Config.vaultStoreExists = probe }
@@ -690,7 +731,7 @@ final class VaultStoreImageIntegrationTests: XCTestCase {
         let store = VaultStore(dir: root + "/vault", keychain: MemoryKeychain())
         store.imageSizeMB = 32
         defer {
-            store.sealAll(reason: "test teardown")
+            _ = store.sealAll(reason: "test teardown")
             try? FileManager.default.removeItem(atPath: root)
         }
         let key = try store.createOwnerKey()

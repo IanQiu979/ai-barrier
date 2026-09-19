@@ -362,10 +362,12 @@ public final class VaultStore {
         self.images = images
     }
 
-    /// The store of the current account, or nil when nothing has been set up (no registry).
-    public static func liveIfPresent() -> VaultStore? {
-        let s = VaultStore()
-        return Paths.exists(s.registryPath) ? s : nil
+    /// The store whose directory exists, or nil when nothing has ever been set up. The registry
+    /// is deliberately not the test: a store with a deleted or undecodable `registry.json` still
+    /// has images and possibly mounted volumes under `open/`, and the watcher must keep
+    /// sealing those and reporting the tampering rather than treating the store as absent.
+    public static func liveIfPresent(dir: String = Paths.vaultDir, keychain: VaultKeychain? = nil, images: VaultImageBackend = .live) -> VaultStore? {
+        Paths.isDirectory(dir) ? VaultStore(dir: dir, keychain: keychain, images: images) : nil
     }
 
     public var exists: Bool { Paths.exists(registryPath) }
@@ -749,18 +751,26 @@ public final class VaultStore {
         }
     }
 
+    public struct SealAllResult: Equatable {
+        /// Items sealed by their registry session.
+        public var sealed: [VaultItem] = []
+        /// Mount point names under `open/` detached without a session to account for them.
+        public var strayMounts: [String] = []
+        public var isEmpty: Bool { sealed.isEmpty && strayMounts.isEmpty }
+    }
+
     /// Seal every open item ("Seal everything", and the watcher's reaction to an unsandboxed
-    /// tool). Returns what was sealed; failures are recorded, never thrown, so one stuck volume
-    /// does not keep the others open.
+    /// tool), then every mount the registry does not account for. Failures are recorded, never
+    /// thrown, so one stuck volume does not keep the others open.
     @discardableResult
-    public func sealAll(reason: String, refusal: String? = nil) -> [VaultItem] {
-        var sealed: [VaultItem] = []
+    public func sealAll(reason: String, refusal: String? = nil) -> SealAllResult {
+        var result = SealAllResult()
         for item in items() where item.session != nil {
-            do { try seal(item, reason: reason, force: true, refusal: refusal); sealed.append(item) }
+            do { try seal(item, reason: reason, force: true, refusal: refusal); result.sealed.append(item) }
             catch { try? mutate { r in record(&r, item: item, kind: "error", detail: "sealing \(item.name) failed: \(error)") } }
         }
-        sealStrayMounts()
-        return sealed
+        result.strayMounts = sealStrayMounts()
+        return result
     }
 
     /// Every mounted entry under `open/` that no registered session accounts for — because the
@@ -874,7 +884,12 @@ public final class VaultStore {
     @discardableResult
     public func tick(offenders running: [String] = []) -> TickOutcome {
         var out = TickOutcome()
-        guard exists else { out.resealed += sealStrayMounts(); return out }
+        guard exists else {
+            out.resealed += sealStrayMounts()
+            let leftovers = [itemsDir, openDir].flatMap { d in ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).filter { $0 != ".DS_Store" }.map { d + "/" + $0 } }
+            if !leftovers.isEmpty { out.tampering.append("\(registryPath) is missing but the store is not empty (\(leftovers.count) entr\(leftovers.count == 1 ? "y" : "ies") under \(dir)); restore it from a backup") }
+            return out
+        }
         if registryCorrupt {
             out.tampering.append("\(registryPath) does not decode")
             out.resealed += sealStrayMounts()
