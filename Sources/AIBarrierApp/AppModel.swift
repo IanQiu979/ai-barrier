@@ -7,7 +7,17 @@ import AIBarrierKit
 final class AppModel: ObservableObject {
     @Published private(set) var config: Config?
     @Published private(set) var snapshot = DashboardSnapshot(folders: [], activity: [], launchTools: [], events: [], accent: .protected)
-    @Published var pane: Pane = .dashboard
+    /// Which sidebar section the content column shows.
+    @Published var section: AppSection = .vault
+    /// The floating sheet, if any. Set to nil to dismiss.
+    @Published var sheet: VaultSheet?
+    /// The vault row the inspector describes; defaults to the open item, then the first.
+    @Published var selectedItemID: VaultItem.ID?
+    /// The time-lock row the inspector describes.
+    @Published var selectedTimeLockID: VaultItem.ID?
+    /// The vault as the screens see it. Sample data until Lane B's store conforms to
+    /// `VaultStore`; see VaultPresentable.swift.
+    let vault = PreviewVaultStore()
     @Published var onboarding = OnboardingFlow()
     @Published private(set) var presentation = ActionPresentation()
     @Published private(set) var autostartEnabled = false
@@ -20,8 +30,6 @@ final class AppModel: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var busyMessage: String?
 
-    enum Pane { case dashboard, settings }
-
     let controller: BarrierController
     let userWatcher: UserWatcherController
     private let sampler: AppSampler
@@ -29,20 +37,50 @@ final class AppModel: ObservableObject {
     private var sampling = false
     private var currentLogPath: String = Paths.eventLogPath
 
-    init(controller: BarrierController = BarrierController(), userWatcher: UserWatcherController = UserWatcherController()) {
+    /// A canned sample for previews and headless design renders: nothing is probed, nothing ticks.
+    private let frozenSample: AppSample?
+
+    init(controller: BarrierController = BarrierController(), userWatcher: UserWatcherController = UserWatcherController(),
+         frozenSample: AppSample? = nil) {
         self.controller = controller
         self.userWatcher = userWatcher
+        self.frozenSample = frozenSample
         var probes = AppSampler.Probes(loadConfig: { try controller.loadConfig() },
                                        configPath: { controller.configPath })
         probes.userWatcherRunning = { userWatcher.isRunning }
         probes.userWatcherInstalled = { userWatcher.isInstalled }
         self.sampler = AppSampler(probes: probes)
+        if let frozenSample {
+            apply(frozenSample)
+            return
+        }
         // One synchronous sample so the first frame shows real state instead of an empty window.
         apply(sampler.sample())
         timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect().sink { [weak self] _ in self?.refresh() }
     }
 
     var needsOnboarding: Bool { config == nil && configLoadError == nil }
+    var needsOwnerKeySetup: Bool { vault.ownerKey == nil }
+
+    func select(_ section: AppSection) {
+        self.section = section
+        sheet = nil
+    }
+
+    /// Ask the vault for an intent and surface its error; the item's next state is the truth.
+    func vaultAction(_ message: String, _ work: @escaping () async throws -> Void) {
+        guard !busy else {
+            showError("\(busyMessage ?? "Another action") is still running; wait for it to finish and try again.")
+            return
+        }
+        busy = true
+        busyMessage = message
+        Task { [weak self] in
+            do { try await work() } catch { self?.showError(error.localizedDescription) }
+            self?.busy = false
+            self?.busyMessage = nil
+        }
+    }
     var errorMessage: String? { presentation.error }
     var recoveryKey: String? { presentation.recoveryKey }
 
@@ -59,7 +97,7 @@ final class AppModel: ObservableObject {
     }
 
     func refreshNow() async {
-        guard !sampling else { return }
+        guard !sampling, frozenSample == nil else { return }
         sampling = true
         defer { sampling = false }
         let sampler = self.sampler
@@ -124,7 +162,10 @@ final class AppModel: ObservableObject {
             perform(folder.isVault ? "Creating the vault…" : "Protecting the folder…") { publish in
                 if folder.isVault {
                     publish(try controller.createVault(path: folder.folder, image: folder.vault?.imagePath,
-                                                       presence: folder.vault?.presence ?? .biometry))
+                                                       // The M2 vault's Secure Enclave presence check; the owner key
+                                                       // replaces it when Lane B's store lands. Password-capable so no
+                                                       // fingerprint is ever required.
+                                                       presence: folder.vault?.presence ?? .biometryOrPassword))
                     for tool in pending.tools where tool.mode != .block { try controller.setToolMode(id: tool.id, mode: tool.mode) }
                 } else {
                     try pending.save(path: controller.configPath)
@@ -167,7 +208,7 @@ final class AppModel: ObservableObject {
         let controller = self.controller
         let path = folder.folder
         let closing = Vault.isMounted(path)
-        perform(closing ? "Closing the vault…" : "Waiting for Touch ID…") { _ in
+        perform(closing ? "Closing the vault…" : "Waiting for the owner…") { _ in
             if closing { try controller.closeVault(folder: path) }
             else { _ = try controller.openVault(folder: path) }
         }

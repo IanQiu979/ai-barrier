@@ -17,7 +17,9 @@ let package = Package(
         .target(name: "AIBarrierKit", dependencies: ["CSandbox"], path: "Sources/AIBarrierKit"),
         .executableTarget(name: "ai-barrier", dependencies: ["AIBarrierKit"], path: "Sources/ai-barrier"),
         .executableTarget(name: "AIBarrierLauncher", dependencies: ["AIBarrierKit"], path: "Sources/AIBarrierLauncher"),
-        .executableTarget(name: "AIBarrierApp", dependencies: ["AIBarrierKit"], path: "Sources/AIBarrierApp"),
+        .executableTarget(name: "AIBarrierApp", dependencies: ["AIBarrierKit"], path: "Sources/AIBarrierApp",
+                          resources: [.copy("Assets")]),
         .testTarget(name: "AIBarrierKitTests", dependencies: ["AIBarrierKit"], path: "Tests/AIBarrierKitTests"),
+        .testTarget(name: "AIBarrierAppTests", dependencies: ["AIBarrierApp"], path: "Tests/AIBarrierAppTests"),
     ]
 )
