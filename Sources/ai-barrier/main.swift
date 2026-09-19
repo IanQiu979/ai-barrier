@@ -1336,8 +1336,22 @@ func itemStore(_ o: Options) -> VaultStore {
         store.offenders = { VaultStore.liveOffenders(config: cfg) }
         let sink = EventSink(notify: cfg.watcher.notify); sink.quiet = true
         store.sink = sink
+        let controller = BarrierController(configPath: o.configPath ?? Config.defaultPath)
+        store.barrier = VaultBarrierLink(watchedFolder: { try controller.releasableFolder(at: $0) },
+                                         removeWatch: { try controller.removeFolder(path: $0) })
     }
     return store
+}
+
+/// A running user watcher keeps the config it started with; after a move changed the folders it
+/// is restarted on the same LaunchAgent file so the new list takes effect.
+func reloadWatcherAfterFolderChange() {
+    guard Installers.isWatchAgentLoaded() else { return }
+    do {
+        _ = try Installers.bootoutWatchAgent()
+        try Installers.startWatchAgent()
+        print("watcher restarted with the new folder list")
+    } catch { FileHandle.standardError.write(Data("WARNING: the watcher could not be restarted (\(error)); `ai-barrier autostart start`\n".utf8)) }
 }
 
 func describe(_ item: VaultItem, store: VaultStore) -> String {
@@ -1407,6 +1421,7 @@ func cmdVaultItems(_ o: Options, sub: String) {
         do {
             let item = try store.moveIn(path: src, policy: policy)
             print("moved in: \(describe(item, store: store))")
+            if item.wasWatched { print("\(src) left the protected folders (it no longer exists); `vault move-out` puts the watch back"); reloadWatcherAfterFolderChange() }
             if let tl = item.policy.timeLock { print("opens \(VaultStore.clock(tl.opensAt)) whether or not you are here\(item.policy.ownerOnly != nil ? "; the owner key is required again after" : "")") }
         } catch { fail("\(error)") }
     case "move-out":
@@ -1424,6 +1439,7 @@ func cmdVaultItems(_ o: Options, sub: String) {
             let r = try store.moveOut(item, key: key, to: dest, keepBarrierWatch: keep, addWatch: addWatch)
             print("moved out: \(item.name) → \(r.restoredPath)\(r.watched ? " (barrier watch on)" : "")")
             if let n = r.note { print("note: \(n)") }
+            if r.watched { reloadWatcherAfterFolderChange() }
         } catch { fail("\(error)") }
     case "open":
         guard let ref = o.positional.dropFirst(2).first else { fail("usage: ai-barrier vault open <item> [--edit] [--idle 15m|0]") }

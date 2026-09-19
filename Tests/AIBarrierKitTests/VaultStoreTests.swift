@@ -217,6 +217,95 @@ final class VaultStoreMoveTests: VaultStoreTestCase {
         XCTAssertEqual(try String(contentsOfFile: root + "/elsewhere/f.txt", encoding: .utf8), "x")
         XCTAssertEqual(watched.count, 1)
     }
+
+    func testMoveInRefusesASymlinkAndNeverFollowsIt() throws {
+        _ = try store.createOwnerKey()
+        let target = try makeSource("Target")
+        let file = root + "/src/Target/a.txt"
+        let dirLink = root + "/src/link-dir", fileLink = root + "/src/link-file"
+        try FileManager.default.createSymbolicLink(atPath: dirLink, withDestinationPath: target)
+        try FileManager.default.createSymbolicLink(atPath: fileLink, withDestinationPath: file)
+        for link in [dirLink, fileLink] {
+            XCTAssertThrowsError(try store.moveIn(path: link, policy: VaultPolicy(ownerOnly: .edit))) {
+                XCTAssertTrue("\($0)".contains("is a symlink to"), "\($0)")
+                XCTAssertTrue("\($0)".contains(link == dirLink ? target : file), "names the target: \($0)")
+            }
+            XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: link), "the link is untouched")
+        }
+        XCTAssertEqual(try String(contentsOfFile: file, encoding: .utf8), "alpha", "the target is untouched")
+        XCTAssertTrue(store.items().isEmpty)
+        XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: store.itemsDir)) ?? [], [])
+    }
+
+    func testMoveInOfAWatchedFolderReleasesTheWatchAndMoveOutPutsItBack() throws {
+        let key = try store.createOwnerKey()
+        let src = try makeSource("Watched")
+        var configured = [ProtectedFolder(path: src), ProtectedFolder(path: root + "/src/Other")]
+        var removed: [String] = []
+        store.barrier = VaultBarrierLink(
+            watchedFolder: { path in configured.first { $0.folder == path || Paths.realpath($0.folder) == Paths.realpath(path) } },
+            removeWatch: { path in removed.append(path); configured.removeAll { $0.folder == path } })
+        // Through a symlinked spelling of the same folder (/tmp vs /private/tmp).
+        let alias = root + "/alias"
+        try FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: root + "/src")
+        let item = try store.moveIn(path: alias + "/Watched", policy: VaultPolicy(ownerOnly: .edit))
+        XCTAssertTrue(item.wasWatched)
+        XCTAssertTrue(try store.item(item.id).wasWatched, "persisted")
+        XCTAssertEqual(removed, [src], "the entry is removed by its configured spelling")
+        XCTAssertEqual(configured.map(\.folder), [root + "/src/Other"], "the config entry left with the folder")
+        XCTAssertFalse(Paths.exists(src))
+        XCTAssertTrue(store.activity(item: item.id).contains { $0.kind == "vault-watch-removed" })
+        // Default move-out re-adds the watch; --no-watch does not.
+        var added: [String] = []
+        let addWatch: (String) throws -> Void = { added.append($0); configured.append(ProtectedFolder(path: $0)) }
+        let back = try store.moveOut(item, key: key, addWatch: addWatch)
+        XCTAssertTrue(back.watched); XCTAssertEqual(added, [alias + "/Watched"])
+        XCTAssertEqual(configured.count, 2, "the watch is back in the config")
+        let again = try store.moveIn(path: src, policy: VaultPolicy(ownerOnly: .edit))
+        XCTAssertTrue(again.wasWatched); XCTAssertEqual(configured.count, 1)
+        let quiet = try store.moveOut(again, key: key, keepBarrierWatch: false, addWatch: addWatch)
+        XCTAssertFalse(quiet.watched); XCTAssertEqual(added.count, 1); XCTAssertEqual(configured.count, 1, "no watch without keepBarrierWatch")
+        // An unwatched folder records that it was not.
+        let plain = try store.moveIn(path: try makeSource("Plain"), policy: VaultPolicy(ownerOnly: .view))
+        XCTAssertFalse(plain.wasWatched); XCTAssertEqual(removed.count, 2)
+    }
+
+    func testMoveInRefusesAClosedFolderVaultAndAWatchThatCannotBeReleased() throws {
+        _ = try store.createOwnerKey()
+        let src = try makeSource("Private")
+        let vault = ProtectedFolder(path: src, mode: .closedUntilHuman, vault: VaultConfig(image: root + "/Private.sparsebundle"))
+        var removed = 0
+        store.barrier = VaultBarrierLink(watchedFolder: { _ in vault }, removeWatch: { _ in removed += 1 })
+        XCTAssertThrowsError(try store.moveIn(path: src, policy: VaultPolicy(ownerOnly: .edit))) {
+            XCTAssertTrue("\($0)".contains("closed-until-human folder vault"), "\($0)")
+            XCTAssertTrue("\($0)".contains("vault open --folder Private"), "tells the user to open it first: \($0)")
+        }
+        store.barrier = VaultBarrierLink(watchedFolder: { _ in throw BarrierError.message("only protected folder (test)") }, removeWatch: { _ in removed += 1 })
+        XCTAssertThrowsError(try store.moveIn(path: src, policy: VaultPolicy(ownerOnly: .edit))) { XCTAssertTrue("\($0)".contains("only protected folder")) }
+        XCTAssertTrue(Paths.exists(src + "/a.txt"), "refused before anything was copied")
+        XCTAssertTrue(store.items().isEmpty); XCTAssertEqual(removed, 0)
+        XCTAssertEqual((try? FileManager.default.contentsOfDirectory(atPath: store.itemsDir)) ?? [], [])
+    }
+
+    func testBarrierControllerReleasesAWatchedFolderFromTheConfigButNeverTheLastOne() throws {
+        _ = try store.createOwnerKey()
+        let one = try makeSource("One"), two = try makeSource("Two")
+        let configPath = root + "/config.json"
+        try Config(folders: [ProtectedFolder(path: one), ProtectedFolder(path: two)], tools: []).save(path: configPath)
+        let controller = BarrierController(configPath: configPath)
+        store.barrier = VaultBarrierLink(watchedFolder: { try controller.releasableFolder(at: $0) }, removeWatch: { try controller.removeFolder(path: $0) })
+        XCTAssertNil(try controller.releasableFolder(at: root + "/src/Elsewhere"))
+        let item = try store.moveIn(path: one, policy: VaultPolicy(ownerOnly: .edit))
+        XCTAssertTrue(item.wasWatched)
+        XCTAssertEqual(try Config.load(path: configPath).folders.map(\.folder), [two], "the entry is gone from the saved config")
+        XCTAssertFalse(Paths.exists(one))
+        XCTAssertThrowsError(try store.moveIn(path: two, policy: VaultPolicy(ownerOnly: .edit))) { XCTAssertTrue("\($0)".contains("only protected folder"), "\($0)") }
+        XCTAssertTrue(Paths.exists(two + "/a.txt"))
+        XCTAssertEqual(try Config.load(path: configPath).folders.map(\.folder), [two])
+        // Without a config nothing is watched.
+        try FileManager.default.removeItem(atPath: configPath)
+        XCTAssertNil(try controller.releasableFolder(at: two))
+    }
 }
 
 // MARK: Open / seal
@@ -292,7 +381,9 @@ final class VaultStoreOpenTests: VaultStoreTestCase {
         clock = clock.addingTimeInterval(50); XCTAssertEqual(store.tick().resealed, [])
         try store.extend(again, minutes: 2)
         XCTAssertEqual(try store.item(item.id).session?.resealsAt, clock.addingTimeInterval(10 + 120))
-        clock = clock.addingTimeInterval(20); XCTAssertEqual(store.tick().resealed, [])
+        clock = clock.addingTimeInterval(5); store.touch(again)
+        XCTAssertEqual(try store.item(item.id).session?.resealsAt, clock.addingTimeInterval(5 + 120), "activity never shortens an extension")
+        clock = clock.addingTimeInterval(15); XCTAssertEqual(store.tick().resealed, [])
         clock = clock.addingTimeInterval(120); XCTAssertEqual(store.tick().resealed, ["Idle"])
         XCTAssertThrowsError(try store.extend(again, minutes: 5), "not open")
         let forever = try store.open(item, mode: .view, idleMinutes: 0, key: key)
@@ -301,6 +392,38 @@ final class VaultStoreOpenTests: VaultStoreTestCase {
         XCTAssertEqual(store.tick().resealed, ["Idle"])
         XCTAssertNil(try store.item(item.id).session)
         XCTAssertNil(store.nextDeadline())
+    }
+
+    func testACorruptRegistryStillGetsEveryOpenMountSealed() throws {
+        let key = try store.createOwnerKey()
+        let a = try store.open(try store.moveIn(path: try makeSource("A"), policy: VaultPolicy(ownerOnly: .edit)), key: key)
+        let b = try store.open(try store.moveIn(path: try makeSource("B"), policy: VaultPolicy(ownerOnly: .view)), key: key)
+        let mounts = [a.session!.mountpoint, b.session!.mountpoint]
+        XCTAssertEqual(images.mounted.count, 2)
+        let intact = FileManager.default.contents(atPath: store.registryPath)!
+        try Data("{not json".utf8).write(to: URL(fileURLWithPath: store.registryPath))
+        XCTAssertTrue(store.registryCorrupt)
+        let out = store.tick()
+        XCTAssertEqual(out.tampering, ["\(store.registryPath) does not decode"], "still reported")
+        XCTAssertEqual(Set(out.resealed), ["A", "B"])
+        XCTAssertTrue(images.mounted.isEmpty, "nothing stays open behind a broken registry")
+        for m in mounts { XCTAssertFalse(Paths.exists(m)) }
+        XCTAssertEqual(Data("{not json".utf8), FileManager.default.contents(atPath: store.registryPath), "never overwritten")
+        XCTAssertEqual(store.tick().resealed, [], "one pass was enough")
+        // `seal --all` seals by the directory contract too, and a mount the registry does not
+        // account for is sealed (and reported) even when it decodes.
+        try intact.write(to: URL(fileURLWithPath: store.registryPath))
+        let c = try store.open(try store.item(a.id), key: key)
+        try Data("{not json".utf8).write(to: URL(fileURLWithPath: store.registryPath))
+        XCTAssertEqual(store.sealAll(reason: "everything"), [])
+        XCTAssertNil(images.mounted[c.session!.mountpoint])
+        try intact.write(to: URL(fileURLWithPath: store.registryPath))
+        try FileManager.default.createDirectory(atPath: store.openDir + "/Ghost", withIntermediateDirectories: true)
+        images.mounted[store.openDir + "/Ghost"] = (a.image, true)
+        let ghost = store.tick()
+        XCTAssertTrue(ghost.resealed.contains("Ghost"))
+        XCTAssertTrue(ghost.tampering.contains { $0.contains("Ghost") })
+        XCTAssertNil(images.mounted[store.openDir + "/Ghost"])
     }
 
     func testOffendersDuringATickEjectEverythingOpenAndMarkItRefused() throws {

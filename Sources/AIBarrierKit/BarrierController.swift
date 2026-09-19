@@ -225,6 +225,32 @@ public final class BarrierController {
         }
     }
 
+    /// The configured entry for `path`, compared literally and symlink-resolved; nil when it is
+    /// not protected. Throws when it is the only protected folder: the config cannot be left
+    /// empty, so it cannot be released by `vault move-in`.
+    public func releasableFolder(at path: String) throws -> ProtectedFolder? {
+        guard Paths.exists(configPath) else { return nil }
+        let config = try loadConfig()
+        let folder = Paths.expand(path), real = Paths.realpath(folder)
+        guard let match = config.folders.first(where: { $0.folder == folder || Paths.realpath($0.folder) == real }) else { return nil }
+        if config.folders.count == 1 {
+            throw BarrierError.message("\(match.folder) is the only protected folder and the config cannot be empty; protect another folder first (`ai-barrier init --folder <path>`), then move this one in")
+        }
+        return match
+    }
+
+    /// Drop a folder from the config (the mirror of `addFolder`, used when it moves into the
+    /// vault). A watcher lock on it is lifted first so no lock record outlives the folder.
+    public func removeFolder(path: String) throws {
+        guard let match = try releasableFolder(at: path) else { throw BarrierError.message("\(Paths.expand(path)) is not a protected folder") }
+        guard !match.isVault else { throw BarrierError.message("\(match.folder) is a folder vault, not a watched folder; it stays in the config") }
+        var config = try loadConfig()
+        if Paths.isDirectory(match.folder), FolderLock.isLocked(match.folder) { _ = try FolderLock.unlock(match.folder) }
+        config.folders.removeAll { $0.folder == match.folder }
+        try config.validate()
+        try config.save(path: configPath)
+    }
+
     /// Returns the owner key's formatted text if this created it (the first vault on this Mac);
     /// the caller must show it once. Nil when an owner key already existed.
     @discardableResult

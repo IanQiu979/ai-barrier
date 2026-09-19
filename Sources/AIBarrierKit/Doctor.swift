@@ -263,6 +263,7 @@ public enum Doctor {
         guard !vaultFolders.isEmpty else { return [] }
         var out: [Check] = []
         if !ownerKeyExists { out.append(Check(.fail, "owner key", "no owner key exists; folder vaults cannot be opened until `ai-barrier vault key create` (then `vault rewrap` each one)")) }
+        let legacy = Set(VaultStore.legacyFolderVaults(config: config).map(\.folder))
         for item in vaultFolders {
         let v = item.vault!
         let suffix = vaultFolders.count == 1 ? "" : " (\(item.name))"
@@ -273,9 +274,10 @@ public enum Doctor {
             out.append(tmExcluded(image) ? Check(.pass, named("vault backups"), "image excluded from Time Machine (back it up by copying the bundle while closed)")
                                          : Check(.warn, named("vault backups"), "image is NOT excluded from Time Machine: `tmutil addexclusion \(image)` (or accept ciphertext bands in backups)"))
         }
-        if let key = try? VaultKey.load(v.keyPath) {
-            out.append(key.isLegacy ? Check(.fail, named("vault key"), "\(v.keyPath) is the M2 Touch ID wrap; `ai-barrier vault rewrap --folder \(item.name)` with its recovery key once")
-                                    : Check(.pass, named("vault key"), "\(v.keyPath) (wrapped to the owner key, \(key.createdAt))"))
+        if legacy.contains(item.folder) {
+            out.append(Check(.fail, named("vault key"), "\(v.keyPath) is the M2 Touch ID wrap; `ai-barrier vault rewrap --folder \(item.name)` with its recovery key once"))
+        } else if let key = try? VaultKey.load(v.keyPath) {
+            out.append(Check(.pass, named("vault key"), "\(v.keyPath) (wrapped to the owner key, \(key.createdAt))"))
         } else {
             out.append(Check(.fail, named("vault key"), "missing or unreadable: \(v.keyPath); `vault rewrap` with the recovery key"))
         }

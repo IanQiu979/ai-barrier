@@ -99,13 +99,34 @@ public struct VaultItem: Codable, Equatable, Identifiable {
     public var entries: Int
     public var bytes: Int64
     public var lastOpenedAt: Date?
+    /// True when `originalPath` was one of the M1–M7 watched folders at move-in: its config entry
+    /// left with it, and `moveOut` (with `keepBarrierWatch`) puts the watch back.
+    public var wasWatched: Bool
 
     public init(id: String = UUID().uuidString, name: String, kind: VaultItemKind, originalPath: String, image: String, createdAt: Date,
                 policy: VaultPolicy, session: VaultOpenSession? = nil, refusal: VaultRefusal? = nil, entries: Int = 0, bytes: Int64 = 0,
-                lastOpenedAt: Date? = nil) {
+                lastOpenedAt: Date? = nil, wasWatched: Bool = false) {
         self.id = id; self.name = name; self.kind = kind; self.originalPath = originalPath; self.image = image; self.createdAt = createdAt
         self.policy = policy; self.session = session; self.refusal = refusal; self.entries = entries; self.bytes = bytes
-        self.lastOpenedAt = lastOpenedAt
+        self.lastOpenedAt = lastOpenedAt; self.wasWatched = wasWatched
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, kind, originalPath, image, createdAt, policy, session, refusal, entries, bytes, lastOpenedAt, wasWatched }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        kind = try c.decode(VaultItemKind.self, forKey: .kind)
+        originalPath = try c.decode(String.self, forKey: .originalPath)
+        image = try c.decode(String.self, forKey: .image)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        policy = try c.decode(VaultPolicy.self, forKey: .policy)
+        session = try c.decodeIfPresent(VaultOpenSession.self, forKey: .session)
+        refusal = try c.decodeIfPresent(VaultRefusal.self, forKey: .refusal)
+        entries = try c.decodeIfPresent(Int.self, forKey: .entries) ?? 0
+        bytes = try c.decodeIfPresent(Int64.self, forKey: .bytes) ?? 0
+        lastOpenedAt = try c.decodeIfPresent(Date.self, forKey: .lastOpenedAt)
+        wasWatched = try c.decodeIfPresent(Bool.self, forKey: .wasWatched) ?? false
     }
 
     public func isTimeLocked(at now: Date) -> Bool { policy.timeLock.map { now < $0.opensAt } ?? false }
@@ -293,6 +314,18 @@ public struct VaultImageBackend {
         newestModification: { Vault.newestModification(under: $0) })
 }
 
+/// The M1–M7 barrier's side of a move: `moveIn` mirrors `moveOut`'s `addWatch`. `watchedFolder`
+/// answers with the config entry for a path (literal or symlink-resolved) or nil, and throws when
+/// the entry exists but cannot be released (the only protected folder); `removeWatch` drops the
+/// entry and saves the config. The CLI/app pass `BarrierController`; tests inject closures.
+public struct VaultBarrierLink {
+    public var watchedFolder: (String) throws -> ProtectedFolder?
+    public var removeWatch: (String) throws -> Void
+    public init(watchedFolder: @escaping (String) throws -> ProtectedFolder?, removeWatch: @escaping (String) throws -> Void) {
+        self.watchedFolder = watchedFolder; self.removeWatch = removeWatch
+    }
+}
+
 // MARK: - Store
 
 /// The M8 vault: one encrypted image per item, an owner key instead of Touch ID, per-item policy
@@ -309,6 +342,8 @@ public final class VaultStore {
     /// Tools running outside the barrier that could read the open item the moment it mounts; an
     /// open is refused while any exist. Injected from the CLI/app with `VaultStore.liveOffenders`.
     public var offenders: () -> [String] = { [] }
+    /// The barrier config, when there is one, so a watched folder's entry leaves with it.
+    public var barrier: VaultBarrierLink?
     /// Sparse ceiling for new item images; sparse bundles allocate on use.
     public var imageSizeMB = Vault.defaultSizeMB
     /// Random source for the owner key and the store secret; injectable for deterministic tests only.
@@ -497,10 +532,17 @@ public final class VaultStore {
         let source = Paths.expand(path)
         guard !policy.isEmpty else { throw BarrierError.message("choose a policy: owner-only (view or edit) and/or a time-lock") }
         if let tl = policy.timeLock, tl.opensAt <= now() { throw BarrierError.message("the time-lock date must be in the future") }
+        if let target = try? FileManager.default.destinationOfSymbolicLink(atPath: source) {
+            throw BarrierError.message("\(source) is a symlink to \(target); move in the target itself, or the plaintext would stay behind")
+        }
         guard Paths.exists(source) else { throw BarrierError.message("nothing at \(source)") }
         let real = Paths.realpath(source)
         guard !Paths.isInside(real, folder: Paths.realpath(dir)) else { throw BarrierError.message("\(source) is inside the vault store itself") }
         guard real != Paths.realpath(Paths.home), real != "/" else { throw BarrierError.message("refusing to move the whole home directory into the vault") }
+        let watched = try barrier?.watchedFolder(source)
+        if let w = watched, w.isVault {
+            throw BarrierError.message("\(source) is a closed-until-human folder vault (a mount point; its files are in \(w.vault?.imagePath ?? "its image")); `ai-barrier vault open --folder \(w.name)` (or `vault rewrap`) and move in what is on it")
+        }
         if Paths.isDirectory(source), Vault.isMounted(source) { throw BarrierError.message("\(source) is a mount point; move in what is on it, not the mount") }
         guard hasOwnerKey else { throw BarrierError.message("no owner key exists yet; `ai-barrier vault key create`") }
 
@@ -530,7 +572,8 @@ public final class VaultStore {
             throw BarrierError.message("move in failed, nothing was removed from \(source): \(error)")
         }
         let bytes = VaultStore.size(of: source)
-        var item = VaultItem(id: id, name: name, kind: kind, originalPath: source, image: image, createdAt: now(), policy: policy, entries: entries, bytes: bytes)
+        var item = VaultItem(id: id, name: name, kind: kind, originalPath: source, image: image, createdAt: now(), policy: policy, entries: entries, bytes: bytes,
+                             wasWatched: watched != nil)
         do {
             try mutate { r in
                 r.secrets[id] = try wrapPassword(password, policy: policy, in: r)
@@ -544,7 +587,17 @@ public final class VaultStore {
             try? FileManager.default.removeItem(atPath: image)
             throw BarrierError.message("move in failed, nothing was removed from \(source): \(error)")
         }
-        // Only now, with the verified copy registered, does the original go.
+        // Only now, with the verified copy registered, does the original go — its barrier watch first,
+        // so no lock record outlives the folder.
+        if let w = watched {
+            do {
+                try barrier?.removeWatch(w.folder)
+                try? mutate { r in record(&r, item: item, kind: "vault-watch-removed", detail: "\(source) left the protected folders; `move out` puts the watch back") }
+            } catch {
+                try? mutate { r in record(&r, item: item, kind: "vault-original-remains", detail: "the barrier watch on \(source) could NOT be removed: \(error)") }
+                throw BarrierError.message("\(name) is in the vault, but \(source) is still a protected folder in the config and its plaintext is still there: \(error). Remove the entry and the folder by hand.")
+            }
+        }
         do {
             try VaultStore.removeTree(source)
         } catch {
@@ -706,6 +759,34 @@ public final class VaultStore {
             do { try seal(item, reason: reason, force: true, refusal: refusal); sealed.append(item) }
             catch { try? mutate { r in record(&r, item: item, kind: "error", detail: "sealing \(item.name) failed: \(error)") } }
         }
+        sealStrayMounts()
+        return sealed
+    }
+
+    /// Every mounted entry under `open/` that no registered session accounts for — because the
+    /// registry no longer decodes, was edited, or is gone. The mount points are the store's own
+    /// directory contract, so sealing never depends on the registry; a volume that stays up
+    /// while the record of it is broken is exactly what tampering would want.
+    @discardableResult
+    public func sealStrayMounts() -> [String] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: openDir) else { return [] }
+        let sealed: [String] = (try? StateLock.withFileLock(lockPath) {
+            let known = Set(registry().items.compactMap { $0.session?.mountpoint })
+            var sealed: [String] = []
+            for e in entries where e != ".DS_Store" {
+                let mnt = openDir + "/" + e
+                guard !known.contains(mnt), images.isMounted(mnt) else { continue }
+                do {
+                    try images.detach(mnt, true)
+                    VaultStore.removeMountDir(mnt)
+                    sealed.append(e)
+                    sink?.emit(Event(kind: "vault-sealed", path: e, detail: "\(mnt) was mounted with no session recorded for it; detached"))
+                } catch {
+                    sink?.emit(Event(kind: "error", path: e, detail: "detaching the unrecorded mount \(mnt) failed: \(error)"))
+                }
+            }
+            return sealed
+        }) ?? []
         return sealed
     }
 
@@ -728,7 +809,7 @@ public final class VaultStore {
     public func touch(_ item: VaultItem) {
         try? mutate { r in
             guard let i = r.items.firstIndex(where: { $0.id == item.id }), r.items[i].session != nil else { return }
-            r.items[i].session!.lastActivityAt = now()
+            r.items[i].session!.lastActivityAt = max(now(), r.items[i].session!.lastActivityAt)
         }
     }
 
@@ -793,9 +874,10 @@ public final class VaultStore {
     @discardableResult
     public func tick(offenders running: [String] = []) -> TickOutcome {
         var out = TickOutcome()
-        guard exists else { return out }
+        guard exists else { out.resealed += sealStrayMounts(); return out }
         if registryCorrupt {
             out.tampering.append("\(registryPath) does not decode")
+            out.resealed += sealStrayMounts()
             return out
         }
         let at = now()
@@ -852,6 +934,10 @@ public final class VaultStore {
             let known = Set(current.map { ($0.image as NSString).lastPathComponent })
             for e in entries where e != ".DS_Store" && !known.contains(e) { out.tampering.append("unregistered entry in \(itemsDir): \(e)") }
         }
+        for stray in sealStrayMounts() {
+            out.resealed.append(stray)
+            out.tampering.append("\(openDir)/\(stray) was mounted with no session recorded for it; detached")
+        }
         out.open = items().filter { $0.session != nil }.count
         return out
     }
@@ -895,11 +981,12 @@ public final class VaultStore {
         try mutate { r in record(&r, item: nil, kind: "vault-rewrapped", detail: "\(folder.folder): image password rewrapped from the M2 Touch ID wrap to the owner key") }
     }
 
-    /// Configured folder vaults whose key file is still the M2 Secure Enclave wrap (or missing).
+    /// Configured folder vaults whose key file decodes as the M2 Secure Enclave wrap — the ones
+    /// `vault rewrap` can fix. A missing or unreadable key file is a different failure and is
+    /// not reported here.
     public static func legacyFolderVaults(config: Config) -> [ProtectedFolder] {
         config.folders.filter { f in
-            guard f.isVault, let v = f.vault else { return false }
-            guard let w = try? VaultKey.load(v.keyPath) else { return true }
+            guard f.isVault, let v = f.vault, let w = try? VaultKey.load(v.keyPath) else { return false }
             return w.isLegacy
         }
     }
