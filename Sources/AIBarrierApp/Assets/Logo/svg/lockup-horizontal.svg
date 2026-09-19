@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 120" width="1060" height="120" role="img" aria-label="AI Barrier">
+  <title>AI Barrier</title>
+  <path fill="#AEE3FF" fill-rule="evenodd" d="M28 0H92 A28 28 0 0 1 120 28 V92 A28 28 0 0 1 92 120 H28 A28 28 0 0 1 0 92 V28 A28 28 0 0 1 28 0 Z M79 -0 V67 H55 V120 H41 V53 H65 V-0 H79 Z"/>
+  <text x="153.6" y="120" fill="#AEE3FF" font-family="SF Pro Display, -apple-system, BlinkMacSystemFont, Helvetica Neue, Helvetica, sans-serif" font-size="168.067" font-weight="600" letter-spacing="-3.361">AI Barrier</text>
+</svg>

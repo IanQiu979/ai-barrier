@@ -48,6 +48,20 @@ install -m 755 "$BIN_DIR/AIBarrierApp" "$OUTPUT/Contents/MacOS/AI Barrier"
 install -m 755 "$BIN_DIR/ai-barrier" "$OUTPUT/Contents/MacOS/ai-barrier"
 install -m 755 "$BIN_DIR/ai-barrier-launcher" "$OUTPUT/Contents/MacOS/ai-barrier-launcher"
 
+# The app's design assets (the mark, the menu-bar templates) travel in SwiftPM's resource
+# bundle, which the app looks up beside its Resources; without it the mark is drawn from
+# geometry instead, so a missing bundle degrades rather than crashes.
+RESOURCE_BUNDLE="$BIN_DIR/ai-barrier_AIBarrierApp.bundle"
+if [ -d "$RESOURCE_BUNDLE" ]; then
+  cp -R "$RESOURCE_BUNDLE" "$OUTPUT/Contents/Resources/"
+fi
+ICONSET="$ROOT/Sources/AIBarrierApp/Assets/AppIcon.iconset"
+ICON_KEY=""
+if [ -d "$ICONSET" ] && command -v iconutil >/dev/null 2>&1; then
+  iconutil -c icns "$ICONSET" -o "$OUTPUT/Contents/Resources/AppIcon.icns"
+  ICON_KEY="  <key>CFBundleIconFile</key><string>AppIcon</string>"
+fi
+
 cat > "$OUTPUT/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -56,6 +70,7 @@ cat > "$OUTPUT/Contents/Info.plist" <<PLIST
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleDisplayName</key><string>AI Barrier</string>
   <key>CFBundleExecutable</key><string>AI Barrier</string>
+$ICON_KEY
   <key>CFBundleIdentifier</key><string>dev.ai-barrier.app</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>AI Barrier</string>
