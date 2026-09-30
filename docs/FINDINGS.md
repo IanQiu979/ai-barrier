@@ -1309,8 +1309,9 @@ From a shell Claude Code started, on a scratch store standing in for the real on
 `--prove-vault open Secret --clock-offset 700000` opened an item time-locked for 7 days with no
 key and its plaintext was readable, while `ai-barrier vault open` refused the same caller. That is
 a full bypass of both the time-lock and this guard for anything the binary could reach. It now
-refuses before reading any store unless `AI_BARRIER_HOME` (not the account's `~/.ai-barrier`,
-compared literally and symlink-resolved), `AI_BARRIER_VAULT_KEYCHAIN_FILE` and `AI_BARRIER_CONFIG`
+refuses before reading any store unless `AI_BARRIER_HOME` (a state dir whose own path, `vault`
+dir and every entry directly under that stay out of the account's `~/.ai-barrier`, compared
+literally and symlink-resolved), `AI_BARRIER_VAULT_KEYCHAIN_FILE` and `AI_BARRIER_CONFIG`
 (not `~/.config/ai-barrier/config.json`, whose watch list `move-in` edits) are all set; against the
 real store it also refuses an AI lineage and any `--clock-offset`, each checked on its own. A
 copied store gains nothing on scratch: time-lock-only passwords are sealed by the store secret in
