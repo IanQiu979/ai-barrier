@@ -230,9 +230,10 @@ final class VaultAgentTests: VaultStoreTestCase {
         usleep(500_000)   // let any pass the first one's own writes woke land first
         let before = agent.passes
         agent.signal("change under \(store.dir)")
-        while agent.passes < before + 1 && Date() < deadline { usleep(10_000) }
-        XCTAssertEqual(agent.passes, before + 1)
+        // `pass` counts itself first and writes the status file last: wait for the file.
+        while VaultAgent.Status.load(path: statusPath)?.lastReason != "change under \(store.dir)" && Date() < deadline { usleep(10_000) }
         XCTAssertEqual(VaultAgent.Status.load(path: statusPath)?.lastReason, "change under \(store.dir)")
+        XCTAssertEqual(agent.passes, before + 1)
         agent.requestStop()
         XCTAssertEqual(done.wait(timeout: .now() + 5), .success, "stops promptly instead of sleeping out the timer")
         XCTAssertEqual(kinds("vault-agent-start").count, 1); XCTAssertEqual(kinds("vault-agent-stop").count, 1)
