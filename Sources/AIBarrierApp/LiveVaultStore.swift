@@ -37,7 +37,8 @@ final class LiveVaultStore: VaultPresentable {
     static let recentLimit = 8
 
     private var pendingKey: OwnerKey?
-    private var untilQuit: Set<String> = []
+    private var untilQuit: Set<String> = [] { didSet { untilQuitGeneration &+= 1 } }
+    private var untilQuitGeneration = 0
     private var wrongAttempts = 0
     private var pausedUntil: Date?
     private var quitObserver: NSObjectProtocol?
@@ -58,7 +59,7 @@ final class LiveVaultStore: VaultPresentable {
                                              removeWatch: { try controller.removeFolder(path: $0) })
             addWatch = { try controller.addFolder(path: $0, mode: .openUntilAI) }
         }
-        apply(store.registry(), problem: LiveVaultStore.problem(of: store))
+        apply(Snapshot(registry: store.registry(), problem: LiveVaultStore.problem(of: store), untilQuitGeneration: untilQuitGeneration))
         quitObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.sealUntilQuitSessions() }
         }
@@ -84,12 +85,24 @@ final class LiveVaultStore: VaultPresentable {
     /// idle session) the store ticks first, so the app fires and reseals on its own even when
     /// no watcher runs; the watcher does the same under the same lock.
     func refresh() async {
-        let store = self.store, now = clock()
+        apply(await readSnapshot())
+    }
+
+    /// One registry read, stamped with the "until this app quits" set it was started under: a
+    /// read that began before an open recorded its session must not un-own that session.
+    struct Snapshot {
+        var registry: VaultRegistry
+        var problem: String?
+        var untilQuitGeneration: Int
+    }
+
+    func readSnapshot() async -> Snapshot {
+        let store = self.store, now = clock(), generation = untilQuitGeneration
         let (registry, problem) = await Task.detached(priority: .utility) { () -> (VaultRegistry, String?) in
             if let due = store.nextDeadline(), due <= now { _ = store.tick() }
             return (store.registry(), LiveVaultStore.problem(of: store))
         }.value
-        apply(registry, problem: problem)
+        return Snapshot(registry: registry, problem: problem, untilQuitGeneration: generation)
     }
 
     /// The same two tampering readings `tick` and `doctor` report, in the same words.
@@ -98,8 +111,12 @@ final class LiveVaultStore: VaultPresentable {
         return store.missingRegistryTampering
     }
 
-    private func apply(_ registry: VaultRegistry, problem: String?) {
-        untilQuit.formIntersection(registry.items.filter { $0.session?.idleMinutes == 0 }.map(\.id))
+    func apply(_ snapshot: Snapshot) {
+        let registry = snapshot.registry, problem = snapshot.problem
+        if snapshot.untilQuitGeneration == untilQuitGeneration {
+            let owned = untilQuit.intersection(registry.items.filter { $0.session?.idleMinutes == 0 }.map(\.id))
+            if owned != untilQuit { untilQuit = owned }
+        }
         let now = clock()
         let trail = Array(registry.activity.reversed())
         let key = registry.ownerKey.map { OwnerKeyStatus(setAt: $0.createdAt) }

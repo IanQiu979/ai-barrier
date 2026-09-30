@@ -181,6 +181,40 @@ final class LiveVaultStoreTests: XCTestCase {
         XCTAssertEqual(store.item(id)?.sealsWhenAppQuits, false, "sealed elsewhere, so the claim is dropped")
     }
 
+    func testARegistryReadStartedBeforeAnUntilQuitOpenDoesNotUnownIt() async throws {
+        let key = try await createKey()
+        try await store.moveIn(sourcePath: try makeSource("Journal"), policy: .ownerOnly(.edit))
+        let id = try XCTUnwrap(store.items.first { $0.name == "Journal" }).id
+        let stale = await store.readSnapshot()
+        try await store.open(id: id, mode: .edit, window: .untilQuit, ownerKey: key)
+        store.apply(stale)
+        await store.refresh()
+        XCTAssertEqual(store.item(id)?.state, .open(mode: .edit, resealsAt: nil))
+        XCTAssertEqual(store.item(id)?.sealsWhenAppQuits, true, "the sampler's older read must not drop the claim")
+        store.sealUntilQuitSessions()
+        await store.refresh()
+        XCTAssertEqual(store.item(id)?.state, .sealed)
+        XCTAssertTrue(images.mounted.isEmpty)
+    }
+
+    func testAStoreProblemLightsTheMenuBarRedAndSealEverythingSweepsWhatIsStillMounted() async throws {
+        let key = try await createKey()
+        try await store.moveIn(sourcePath: try makeSource("Ledger"), policy: .ownerOnly(.edit))
+        let id = try XCTUnwrap(store.items.first { $0.name == "Ledger" }).id
+        try await store.open(id: id, mode: .edit, window: .idle15, ownerKey: key)
+        XCTAssertFalse(images.mounted.isEmpty)
+        try Data("{ not json".utf8).write(to: URL(fileURLWithPath: kit.registryPath))
+        await store.refresh()
+        let model = AppModel(frozenSample: LiveVaultStoreTests.emptySample, vault: store)
+        XCTAssertTrue(store.openItems.isEmpty, "nothing reads as open without a registry")
+        XCTAssertNotNil(model.vaultStoreProblem)
+        XCTAssertEqual(model.menuLight, .alert, "never the sealed glyph while the store cannot be trusted")
+        XCTAssertTrue(model.canSealEverything)
+        try await store.sealEverything()
+        XCTAssertTrue(images.mounted.isEmpty, "the stray mount was detached without a registry")
+        XCTAssertEqual(try String(contentsOfFile: kit.registryPath), "{ not json")
+    }
+
     func testAnUndecodableRegistryIsLitRedAndNeverOfferedANewOwnerKey() async throws {
         try FileManager.default.createDirectory(atPath: kit.dir, withIntermediateDirectories: true)
         try Data("{ not json".utf8).write(to: URL(fileURLWithPath: kit.registryPath))

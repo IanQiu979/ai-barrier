@@ -86,20 +86,10 @@ struct AIBarrierMenuBarApp: App {
         .menuBarExtraStyle(.window)
     }
 
-    /// White (a template glyph) while everything is sealed, amber while something is open, red
-    /// after a refusal: the mark and the status light are the same object. A refusal wins over an
-    /// open item because it is the one that needs the human.
-    private var menuTint: StateLight? {
-        if model.vault.items.contains(where: { if case .refused = $0.state { true } else { false } }) { return .alert }
-        if !model.vault.openItems.isEmpty { return .open }
-        switch model.snapshot.accent {
-        case .protected: return nil
-        case .open: return .open
-        case .alert: return .alert
-        }
-    }
+    private var menuTint: StateLight? { model.menuLight }
 
     private var menuStatus: String {
+        if model.vaultStoreProblem != nil { return "The vault needs attention" }
         if let tint = menuTint { return tint == .alert ? "Recent denial or alert" : "Something is open" }
         return "Everything sealed"
     }
@@ -132,7 +122,7 @@ struct MenuBarPopover<Store: VaultPresentable>: View {
             everythingElse
             HStack(spacing: Theme.Space.x8) {
                 Button("Seal everything") { model.vaultAction("Sealing everything…") { try await store.sealEverything() } }
-                    .buttonStyle(.primaryFill).disabled(store.openItems.isEmpty || model.busy)
+                    .buttonStyle(.primaryFill).disabled(!model.canSealEverything)
                 Button(Brand.openCommand, action: openApp).buttonStyle(.secondaryFill)
             }
             .padding(.top, Theme.Space.x12)

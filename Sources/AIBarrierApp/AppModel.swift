@@ -81,6 +81,25 @@ final class AppModel: ObservableObject {
     /// the window shows it lit red instead of offering to start over with a new owner key.
     var vaultStoreProblem: String? { vault.storeProblem }
 
+    /// The menu-bar light. White (a template glyph, nil) while everything is sealed, amber while
+    /// something is open, red after a refusal or while the store itself cannot be trusted: with
+    /// no readable registry nothing proves that no image is still mounted under `open/`. A
+    /// refusal wins over an open item because it is the one that needs the human.
+    var menuLight: StateLight? {
+        if vault.storeProblem != nil { return .alert }
+        if vault.items.contains(where: { if case .refused = $0.state { true } else { false } }) { return .alert }
+        if !vault.openItems.isEmpty { return .open }
+        switch snapshot.accent {
+        case .protected: return nil
+        case .open: return .open
+        case .alert: return .alert
+        }
+    }
+
+    /// Seal everything also sweeps mounts no recorded session accounts for, so it stays
+    /// available whenever the store has a problem, not only when an item reads as open.
+    var canSealEverything: Bool { !busy && (!vault.openItems.isEmpty || vault.storeProblem != nil) }
+
     func select(_ section: AppSection) {
         self.section = section
         sheet = nil
