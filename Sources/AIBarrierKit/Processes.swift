@@ -129,6 +129,7 @@ public enum ToolMatcher {
     public struct Hit: Equatable {
         public let process: ProcessRecord
         public let tool: ToolSpec
+        public init(process: ProcessRecord, tool: ToolSpec) { self.process = process; self.tool = tool }
     }
 
     public static func hits(in procs: [ProcessRecord], tools: [ToolSpec], ignoring: Set<pid_t> = [],

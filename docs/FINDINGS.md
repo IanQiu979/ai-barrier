@@ -1300,3 +1300,21 @@ agent that does both on purpose is not confused, it is hostile, and no same-user
 can tell it from the captain. The owner key is still the thing it does not have: the guard keeps
 an agent from *sealing, moving, time-locking or listing the trail* on its own initiative, and
 the key keeps it from opening anything owner-only.
+
+**A second door, found 2026-10-01 and closed.** The app binary carries a headless proof harness,
+`AI Barrier --prove-vault <command>` (VaultProof.swift, from the M8 integration, #12), and it was on
+`main` without the guard: it drove whatever store the environment named — the real one by
+default — through the same adapter the screens use, and its `--clock-offset` moved the Kit's clock.
+From a shell Claude Code started, on a scratch store standing in for the real one,
+`--prove-vault open Secret --clock-offset 700000` opened an item time-locked for 7 days with no
+key and its plaintext was readable, while `ai-barrier vault open` refused the same caller. That is
+a full bypass of both the time-lock and this guard for anything the binary could reach. It now
+refuses before reading any store unless `AI_BARRIER_HOME` (not the account's `~/.ai-barrier`,
+compared literally and symlink-resolved), `AI_BARRIER_VAULT_KEYCHAIN_FILE` and `AI_BARRIER_CONFIG`
+(not `~/.config/ai-barrier/config.json`, whose watch list `move-in` edits) are all set; against the
+real store it also refuses an AI lineage and any `--clock-offset`, each checked on its own. A
+copied store gains nothing on scratch: time-lock-only passwords are sealed by the store secret in
+the login keychain, which a scratch keychain file does not hold. `VaultProofGuardTests` runs the
+demonstrated command against the built binary and fails without the check. Compiling the harness
+out of release builds is the stronger answer and is tracked separately, because the packaging
+gate's bundle proof drives the shipped binary.
