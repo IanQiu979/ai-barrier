@@ -173,6 +173,23 @@ final class VaultAgentTests: VaultStoreTestCase {
         XCTAssertTrue(missing.storeExists, "leftovers still count as a store to guard")
     }
 
+    /// A move-in wakes the agent (its image is being written under the store) long before the item
+    /// is registered; the half-built image is staged outside `items/`, so it is never tampering.
+    func testAMoveInInProgressIsNotTampering() throws {
+        let key = try store.createOwnerKey()
+        var during: VaultAgent.Plan?
+        images.duringCopy = { [unowned self] in during = agent.pass(reason: "change under \(store.dir)") }
+        let item = try store.moveIn(path: try makeSource("Fresh"), policy: VaultPolicy(ownerOnly: .edit))
+        images.duringCopy = nil
+        XCTAssertEqual(during?.outcome.tampering, [], "the staged image is not an unregistered entry")
+        XCTAssertTrue(item.image.hasPrefix(store.itemsDir + "/"))
+        XCTAssertTrue(Paths.isDirectory(item.image))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: store.stagingDir), [], "staging is emptied by the registration")
+        XCTAssertTrue(agent.pass(reason: "timer").outcome.tampering.isEmpty)
+        XCTAssertTrue(kinds("vault-tamper").isEmpty)
+        XCTAssertNotNil(try store.open(item, key: key).session, "the renamed image still opens with its password")
+    }
+
     func testTheDirectoryWatchWakesOnAChangeAndDropsAVanishedDirectory() throws {
         let dir = root + "/watched"
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)

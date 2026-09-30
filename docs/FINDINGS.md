@@ -1258,7 +1258,11 @@ once (`vault-tamper` event with a banner, and a `vault-tamper` activity record w
 still decodes — a missing or corrupt registry is never written, so those go to the event log
 alone) and wakes on a directory change rather than waiting for the next cadence. The item behind a
 missing image refuses to open because there is nothing to attach; the registry's rule of never
-overwriting a corrupt file is unchanged.
+overwriting a corrupt file is unchanged. Validation (2026-10-01) found the watch reporting every
+`move-in` as tampering: the image was built in `items/` a minute before its registry record, and
+the kqueue wake saw it there first. `moveIn` now builds and verifies under `staging/` and renames
+into `items/` inside the registry write that records it, and `tick` compares `items/` against a
+registry read under the same lock, so `items/` never holds an unregistered image except by hand.
 
 **Doctor.** `Doctor.vaultAgentChecks` reads the plist, `launchctl print`, and
 `~/.ai-barrier/vault-agent.json` — the agent's status record (pid, version, last run and reason,

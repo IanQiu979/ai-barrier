@@ -16,12 +16,17 @@
 #         refused and recorded, `list` and `status` still answer.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LABEL="dev.ai-barrier.vault.harness"
+# One run at a time: the harness label is per user, so a second run would boot the first one's
+# agent out from under it (and its cleanup would do it again). Checked before the trap is set.
+if launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1; then
+  echo "$LABEL is already loaded: another acceptance-m8 run is in progress (or a crashed one left it; \`launchctl bootout gui/$(id -u)/$LABEL\`)."; exit 2
+fi
 SCRATCH="$(mktemp -d /tmp/aib-m8.XXXXXX)"
 export AI_BARRIER_HOME="$SCRATCH/home" AI_BARRIER_VAULT_KEYCHAIN_FILE="$SCRATCH/home/keychain.bin"
 export AI_BARRIER_CONFIG="$SCRATCH/config.json" AI_BARRIER_SYSTEM_ROOT="$SCRATCH/sys"
 unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT AI_AGENT
 G=/usr/bin/grep
-LABEL="dev.ai-barrier.vault.harness"
 PLIST="$SCRATCH/sys/LaunchAgents/$LABEL.plist"
 LOG="$SCRATCH/sys/Logs/vault-agent.log"
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
@@ -83,6 +88,7 @@ say "2. Two one-minute time-locks fire unattended (nobody runs open; no app; no 
 check "originals are gone" '[ ! -e "$SCRATCH/src/Clock" ] && [ ! -e "$SCRATCH/src/Both" ]'
 check "both time-locked" '"$B" vault list | $G -c "time-locked until" | $G -q 2'
 check "the agent picked up the deadline within a few seconds (directory watch)" 'until_true 10 "$G -q nextDeadline \"$AI_BARRIER_HOME/vault-agent.json\""'
+check "a move-in the agent watched is not tampering (images are staged, then registered)" '! "$B" vault activity --n 100 | $G -q "unregistered entry" && ! $G -q "vault-tamper" "$LOG"'
 echo "  waiting up to 90 s for the clock …"
 check "Clock opened automatically — nobody was asked" 'until_true 90 "\"$B\" vault activity Clock | $G -q \"opened automatically — nobody was asked\""'
 check "Both opened automatically too" 'until_true 30 "\"$B\" vault activity Both | $G -q \"opened automatically — nobody was asked\""'

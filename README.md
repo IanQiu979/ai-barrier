@@ -308,7 +308,8 @@ started ([FINDINGS §21.2](docs/FINDINGS.md) records what that does and does not
 `--config <path>` or `AI_BARRIER_CONFIG` overrides the config location; `AI_BARRIER_HOME`
 overrides the state dir (`~/.ai-barrier`: shims, lock state, `events.log`, the launcher/takeover
 install records `launcher restore` needs, and the `vault/` store: `registry.json`, one
-`items/<id>.sparsebundle` per item, `open/<name>` mount points). The vault's *store secret* — what
+`items/<id>.sparsebundle` per item, built under `staging/` during a move-in, `open/<name>` mount
+points). The vault's *store secret* — what
 lets a time-lock-only item open without a human once its date has passed — is one generic-password
 item in the login keychain (`dev.ai-barrier.vault`); `AI_BARRIER_VAULT_KEYCHAIN_FILE=<path>` puts
 it in a mode-600 file instead, for scratch runs and acceptance scripts only. Back up
