@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import AIBarrierKit
 
@@ -6,7 +7,7 @@ import AIBarrierKit
 
 // MARK: - 02 · Move into the vault
 
-struct MoveInSheet<Store: VaultStore>: View {
+struct MoveInSheet<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
     var sourcePath: String
@@ -102,8 +103,8 @@ struct MoveInSheet<Store: VaultStore>: View {
 
     private func moveIn() {
         let policy = timeLock
-            ? VaultPolicy(access: nil, timeLock: VaultTimeLock(opensAt: opensAt, sealedAt: Date()))
-            : VaultPolicy.ownerOnly(mode)
+            ? VaultEntryPolicy(access: nil, timeLock: VaultEntryTimeLock(opensAt: opensAt, sealedAt: Date()))
+            : VaultEntryPolicy.ownerOnly(mode)
         let path = sourcePath
         model.vaultAction("Moving \(name) into the vault…") {
             try await store.moveIn(sourcePath: path, policy: policy)
@@ -170,16 +171,23 @@ struct ChoiceCard<Control: View>: View {
 
 // MARK: - 03 · Move out of the vault
 
-struct MoveOutSheet<Store: VaultStore>: View {
+struct MoveOutSheet<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
-    var item: VaultItem
+    var item: VaultEntry
     @State private var keepBarrier = true
     @State private var removeFromManifest = false
     @State private var key = ""
+    /// The folder it goes back into: where it came from unless the human chooses another.
+    @State private var destinationDir: String?
     @Environment(\.referenceDate) private var now
 
-    private var destination: String { "~/Documents" }
+    private var defaultDir: String {
+        let original = item.originalPath.isEmpty ? NSHomeDirectory() + "/Documents/" + item.name : item.originalPath
+        return (original as NSString).deletingLastPathComponent
+    }
+    private var destination: String { PathDisplay.abbreviate(destinationDir ?? defaultDir) }
+    private var isOpen: Bool { if case .open = item.state { true } else { false } }
 
     var body: some View {
         SheetChrome(title: "Move out of the vault",
@@ -187,22 +195,30 @@ struct MoveOutSheet<Store: VaultStore>: View {
             SheetItemCard(symbol: item.kind.symbol, name: item.name, meta: meta,
                           arrowTitle: "→ \(destination)", arrowDetail: "plain files")
                 .padding(.top, 20)
+            HStack {
+                Text(destinationDir == nil ? "Back where it came from." : "Into the folder you chose.")
+                    .font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink3)
+                Spacer()
+                Button("Choose a folder…") { chooseDestination() }.buttonStyle(.secondary)
+            }
+            .padding(.top, 10)
             ToggleRow(title: "Keep the barrier on the folder after it leaves",
                       detail: "Watched folder: locked while any unsandboxed AI tool runs, and excluded from Spotlight and browser uploads.",
                       isOn: $keepBarrier)
                 .padding(.top, 14)
-            ToggleRow(title: "Also remove it from the vault's browser manifest",
-                      detail: "Off keeps the content hashes, so a copy dragged into chatgpt.com is still refused.",
+                .disabled(item.kind != .folder)
+            ToggleRow(title: "Also refresh the browser manifest now",
+                      detail: "The manifest hashes what the watched folders hold. On, it is recomputed now; off, the hashes it already has stay refused in the browser until the watcher's next refresh.",
                       isOn: $removeFromManifest)
             VStack(alignment: .leading, spacing: 6) {
                 Text("Owner key").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Ink.ink2)
                 OwnerKeyEntry(text: $key)
             }
             .padding(.top, 16)
-            SheetFooter(note: "Nothing moves until the key is accepted", cancel: { model.sheet = nil }) {
+            SheetFooter(note: isOpen ? "It is open — seal it first" : "Nothing moves until the key is accepted", cancel: { model.sheet = nil }) {
                 Button("Move out") { moveOut() }
                     .buttonStyle(.primary).keyboardShortcut(.defaultAction)
-                    .disabled(!OwnerKeyFormat.isComplete(key) || model.busy)
+                    .disabled(!OwnerKeyFormat.isComplete(key) || model.busy || isOpen)
             }
         }
     }
@@ -216,10 +232,22 @@ struct MoveOutSheet<Store: VaultStore>: View {
         return parts.joined(separator: " · ")
     }
 
+    private func chooseDestination() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose the folder \(item.name) goes back into"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: defaultDir)
+        if panel.runModal() == .OK, let path = panel.url?.path { destinationDir = path }
+    }
+
     private func moveOut() {
         let id = item.id, keep = keepBarrier, remove = removeFromManifest, typed = OwnerKeyFormat.clean(key)
+        let dir = destinationDir ?? defaultDir
         model.vaultAction("Moving \(item.name) out…") {
-            try await store.moveOut(id: id, destinationPath: Paths.expand("~/Documents"), keepBarrier: keep,
+            try await store.moveOut(id: id, destinationPath: dir, keepBarrier: keep,
                                     removeFromBrowserManifest: remove, ownerKey: typed)
             model.sheet = nil
         }
@@ -228,19 +256,24 @@ struct MoveOutSheet<Store: VaultStore>: View {
 
 // MARK: - 05 · Open with the owner key
 
-struct UnlockSheet<Store: VaultStore>: View {
+struct UnlockSheet<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
-    var item: VaultItem
+    var item: VaultEntry
     @State private var key = ""
     /// Read-only by default: the captain's call.
     @State private var mode: VaultAccessMode = .view
     @State private var window: OpenWindow = .idle15
 
+    /// A time-lock-only item whose date has passed opens without a key: nobody is asked.
+    private var needsKey: Bool { item.policy.access != nil }
+
     var body: some View {
         SheetChrome(title: "Open \(item.name)",
-                    lead: "Enter your owner key. The vault opens for a window and reseals on its own.", width: 520) {
-            OwnerKeyEntry(text: $key).padding(.top, 22)
+                    lead: needsKey ? "Enter your owner key. The vault opens for a window and reseals on its own."
+                                   : "Its time-lock has ended and it carries no owner-only half: it opens without a key, for a window, and reseals on its own.",
+                    width: 520) {
+            if needsKey { OwnerKeyEntry(text: $key).padding(.top, 22) }
             HStack(alignment: .top, spacing: Theme.Space.x12) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Open as").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Ink.ink2)
@@ -257,12 +290,12 @@ struct UnlockSheet<Store: VaultStore>: View {
             .padding(.top, 20)
             Statement(state: .open,
                       text: Text("While it is open, plain files exist at ") + Text(item.mountPath).fontWeight(.medium) + Text("."),
-                      detail: "The barrier keeps \(store.barrier.blockedToolCount) AI tools out of that path; a tool that appears anyway ejects the vault. The window closes on idle, on quit, or when you press Seal.")
+                      detail: "The barrier keeps \(store.barrier.blockedToolCount) AI tool\(store.barrier.blockedToolCount == 1 ? "" : "s") out of that path; a tool that appears anyway ejects the vault. The window closes on idle, on quit, or when you press Seal.")
                 .padding(.top, 20)
-            SheetFooter(note: "Paste a key with ⌘V", cancel: { model.sheet = nil }) {
+            SheetFooter(note: needsKey ? "Paste a key with ⌘V" : "No key required · time-lock ended", cancel: { model.sheet = nil }) {
                 Button(mode == .edit ? "Open for editing" : "Open read-only") { open() }
                     .buttonStyle(.primary).keyboardShortcut(.defaultAction)
-                    .disabled(!OwnerKeyFormat.isComplete(key) || model.busy)
+                    .disabled((needsKey && !OwnerKeyFormat.isComplete(key)) || model.busy)
             }
         }
         .onAppear { if item.policy.access == .view { mode = .view } }
@@ -280,15 +313,23 @@ struct UnlockSheet<Store: VaultStore>: View {
 
 // MARK: - 06 · Create a time-lock
 
-struct TimeLockCreateSheet<Store: VaultStore>: View {
+struct TimeLockCreateSheet<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
-    var item: VaultItem
+    var item: VaultEntry
     @State private var preset: Preset = .month
     @State private var opensAt: Date
     @State private var requireKeyAfter = true
+    /// Typed only when the item is owner-only now and the lock drops that half (the password is
+    /// then resealed for the unattended opening, which the key alone permits).
+    @State private var key = ""
     @Environment(\.referenceDate) private var now
     @Environment(\.staticRender) private var staticRender
+
+    /// The captain's audit line (2026-09-19): a time-lock alone is not owner-only.
+    static var clockNotKey: String { "Sealed by the clock, not by your key — add Owner-only if this must be unreadable until then." }
+
+    private var needsKey: Bool { !requireKeyAfter && item.policy.access != nil }
 
     enum Preset: CaseIterable, Hashable {
         case week, month, quarter, year, date
@@ -314,12 +355,13 @@ struct TimeLockCreateSheet<Store: VaultStore>: View {
         }
     }
 
-    init(model: AppModel, store: Store, item: VaultItem, initialDate: Date? = nil) {
+    init(model: AppModel, store: Store, item: VaultEntry, initialDate: Date? = nil) {
         self.model = model
         self.store = store
         self.item = item
-        // An item that already carries a lock shows that date; otherwise a month from now.
-        if let initialDate = initialDate ?? item.policy.timeLock?.opensAt {
+        // An item that already carries an armed lock shows that date (it can only move later);
+        // an ended lock, or none, starts a month from now.
+        if let initialDate = initialDate ?? item.policy.timeLock.flatMap({ $0.isArmed ? $0.opensAt : nil }) {
             _opensAt = State(initialValue: initialDate)
             _preset = State(initialValue: .date)
         } else {
@@ -378,14 +420,29 @@ struct TimeLockCreateSheet<Store: VaultStore>: View {
                       text: Text("Opens ") + Text("\(Formatters.fullDate(opensAt)) at \(Formatters.time(opensAt))").fontWeight(.medium) + Text(" whether or not you are here."),
                       detail: "Not even your owner key opens it sooner. Until then it is ciphertext on disk; the background agent holds the timer and opens it on time even when this app is closed.")
                 .padding(.top, 20)
-            ToggleRow(title: "After it opens, require the owner key again",
-                      detail: "It comes back as owner-only · view. Off means it opens plainly, into a watched folder.",
+            ToggleRow(title: "Owner-only: require the owner key again after it opens",
+                      detail: requireKeyAfter
+                        ? "Until the date nothing opens it, not even your key; then it is owner-only · \((item.policy.access ?? .view).label.lowercased())."
+                        : "It opens plainly, into a watched folder.\(item.policy.access == nil ? "" : " Dropping owner-only needs the key now.")",
                       isOn: $requireKeyAfter)
                 .padding(.top, 14)
+            HStack(alignment: .top, spacing: Theme.Space.x8) {
+                StatusLight(state: requireKeyAfter ? .sealed : .timed).padding(.top, 4)
+                Text(TimeLockCreateSheet.clockNotKey).font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.top, 4)
+            if needsKey {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Owner key").font(Theme.Typography.metaMedium).foregroundStyle(Theme.Ink.ink2)
+                    OwnerKeyEntry(text: $key, autofocus: false)
+                }
+                .padding(.top, 14)
+            }
             SheetFooter(note: "\(Formatters.daysUntil(opensAt, now: now)) days · timer held by the agent", cancel: { model.sheet = nil }) {
                 Button("Seal until \(Formatters.shortDate(opensAt))") { create() }
                     .buttonStyle(.primary).keyboardShortcut(.defaultAction)
-                    .disabled(opensAt <= now || model.busy)
+                    .disabled(opensAt <= now || model.busy || (needsKey && !OwnerKeyFormat.isComplete(key)))
             }
         }
     }
@@ -400,8 +457,9 @@ struct TimeLockCreateSheet<Store: VaultStore>: View {
 
     private func create() {
         let id = item.id, date = opensAt, require = requireKeyAfter
+        let typed: String? = needsKey ? OwnerKeyFormat.clean(key) : nil
         model.vaultAction("Sealing \(item.name) until \(Formatters.shortDate(date))…") {
-            try await store.createTimeLock(id: id, opensAt: date, requireOwnerKeyAfter: require)
+            try await store.createTimeLock(id: id, opensAt: date, requireOwnerKeyAfter: require, ownerKey: typed)
             model.sheet = nil
             model.section = .timeLocks
             model.selectedTimeLockID = id

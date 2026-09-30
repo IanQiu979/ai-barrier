@@ -2,14 +2,14 @@ import SwiftUI
 
 /// Mockup 07: what the clock holds. Rings drain toward the date; a lock that fired unattended is
 /// announced in a banner and its ring fills with a tick. "Opens regardless" is the headline.
-struct TimeLocksScreen<Store: VaultStore>: View {
+struct TimeLocksScreen<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
     var showInspector: Bool
     @Environment(\.referenceDate) private var now
 
     /// Armed locks soonest first, then the ones that already fired, most recent first.
-    private var locks: [VaultItem] {
+    private var locks: [VaultEntry] {
         store.timeLockedItems.sorted { a, b in
             switch (a.policy.timeLock?.openedAt, b.policy.timeLock?.openedAt) {
             case (nil, nil): return (a.policy.timeLock?.opensAt ?? .distantFuture) < (b.policy.timeLock?.opensAt ?? .distantFuture)
@@ -19,9 +19,9 @@ struct TimeLocksScreen<Store: VaultStore>: View {
             }
         }
     }
-    private var selected: VaultItem? { store.item(model.selectedTimeLockID) ?? locks.first }
-    private var armed: [VaultItem] { locks.filter { $0.policy.timeLock?.isArmed == true } }
-    private var openedThisWeek: [VaultItem] {
+    private var selected: VaultEntry? { store.item(model.selectedTimeLockID) ?? locks.first }
+    private var armed: [VaultEntry] { locks.filter { $0.policy.timeLock?.isArmed == true } }
+    private var openedThisWeek: [VaultEntry] {
         locks.filter { lock in
             guard let openedAt = lock.policy.timeLock?.openedAt else { return false }
             return now.timeIntervalSince(openedAt) < 7 * 86_400
@@ -53,9 +53,9 @@ struct TimeLocksScreen<Store: VaultStore>: View {
         }
     }
 
-    /// Sealed items that could take a time-lock.
-    private var candidates: [VaultItem] {
-        store.items.filter { !$0.isOwnerKey && !$0.isTimeLocked && $0.state == .sealed }
+    /// Sealed items that could take a time-lock: no lock, or one that has already ended.
+    private var candidates: [VaultEntry] {
+        store.items.filter { !$0.isOwnerKey && $0.policy.timeLock?.isArmed != true && $0.state == .sealed }
     }
 
     private func newTimeLock() {
@@ -107,7 +107,7 @@ struct TimeLocksScreen<Store: VaultStore>: View {
 
 /// "Q3 goals review.md opened this morning at 09:00." — the unattended opening made visible.
 struct OpenedBanner: View {
-    var item: VaultItem
+    var item: VaultEntry
     var openedAt: Date
     var now: Date
     var open: () -> Void
@@ -118,7 +118,7 @@ struct OpenedBanner: View {
                 StatusLight(state: .sealed)
                 Text("\(item.name) opened \(when) at \(Formatters.time(openedAt)).")
                     .font(Theme.Typography.label).foregroundStyle(Theme.Ink.ink1)
-                Text("Its time-lock ended. Nobody was asked; it is now owner-only · \(item.policy.access?.label.lowercased() ?? "view").")
+                Text("Its time-lock ended. Nobody was asked; it \(item.policy.access.map { "is now owner-only · \($0.label.lowercased())" } ?? "now opens without a key").")
                     .font(Theme.Typography.labelRegular).foregroundStyle(Theme.Ink.ink2)
                 Spacer(minLength: Theme.Space.x8)
                 Button("Open it", action: open).buttonStyle(.secondary)
@@ -136,12 +136,12 @@ struct OpenedBanner: View {
 }
 
 struct TimeLockRow: View {
-    var item: VaultItem
+    var item: VaultEntry
     var selected: Bool
     var now: Date
     var select: () -> Void
 
-    private var lock: VaultTimeLock? { item.policy.timeLock }
+    private var lock: VaultEntryTimeLock? { item.policy.timeLock }
 
     var body: some View {
         Button(action: select) {
@@ -200,24 +200,24 @@ struct TimeLockRow: View {
 
     private var stateLabel: StateLabel {
         guard let lock else { return StateLabel(state: .sealed, text: "Sealed") }
-        if !lock.isArmed { return StateLabel(state: .sealed, text: "Sealed again", note: "owner-only") }
+        if !lock.isArmed { return StateLabel(state: .sealed, text: "Sealed again", note: lock.requireOwnerKeyAfter ? "owner-only" : "no key needed") }
         return StateLabel(state: .timed, text: "Sealed", note: Formatters.remaining(lock.opensAt, now: now, hours: true))
     }
 }
 
 /// The inspector for a time-lock: the big ring, "Opens regardless", the policy, and the two
 /// buttons — one of which is deliberately unavailable.
-struct TimeLockInspector<Store: VaultStore>: View {
+struct TimeLockInspector<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
-    var item: VaultItem
+    var item: VaultEntry
     @Environment(\.referenceDate) private var now
 
-    private var lock: VaultTimeLock? { item.policy.timeLock }
+    private var lock: VaultEntryTimeLock? { item.policy.timeLock }
 
     var body: some View {
         InspectorColumn {
-            InspectorHeader(title: item.name, path: lock?.isArmed == true ? "sealed · no plain copy exists" : "sealed again · owner-only")
+            InspectorHeader(title: item.name, path: lock?.isArmed == true ? "sealed · no plain copy exists" : (item.policy.access == nil ? "sealed again · opens without a key" : "sealed again · owner-only"))
             if let lock {
                 HStack {
                     Spacer()
@@ -251,7 +251,7 @@ struct TimeLockInspector<Store: VaultStore>: View {
                         .accessibilityHint("A time-lock cannot be opened early, not even with the owner key")
                 } else {
                     VStack(spacing: 10) {
-                        Button("Open with the owner key…") { model.sheet = .unlock(itemID: item.id) }.buttonStyle(.primaryFill)
+                        Button(item.policy.access == nil ? "Open…" : "Open with the owner key…") { model.sheet = .unlock(itemID: item.id) }.buttonStyle(.primaryFill)
                         Button("Move out…") { model.sheet = .moveOut(itemID: item.id) }.buttonStyle(.secondaryFill)
                     }
                 }

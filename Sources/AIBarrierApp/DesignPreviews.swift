@@ -19,7 +19,7 @@ struct PreviewHost: View {
     /// Window width; below `Theme.Space.inspectorThreshold` the inspector hides, as in the app.
     var width: CGFloat = PreviewHost.width
 
-    init(section: AppSection, sheet: VaultSheet? = nil, selected: VaultItem.ID? = nil, selectedTimeLock: VaultItem.ID? = nil,
+    init(section: AppSection, sheet: VaultSheet? = nil, selected: VaultEntry.ID? = nil, selectedTimeLock: VaultEntry.ID? = nil,
          store: PreviewVaultStore? = nil, width: CGFloat = PreviewHost.width) {
         self.store = store ?? PreviewVaultStore()
         self.width = width

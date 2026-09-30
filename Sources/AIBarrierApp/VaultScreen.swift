@@ -3,13 +3,13 @@ import SwiftUI
 
 /// Mockup 01: the list of what is protected, one light per row, and the inspector for the
 /// selected item.
-struct VaultScreen<Store: VaultStore>: View {
+struct VaultScreen<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
     var showInspector: Bool
     @Environment(\.referenceDate) private var now
 
-    private var selected: VaultItem? { store.item(model.selectedItemID) ?? store.openItems.first ?? store.items.dropFirst().first }
+    private var selected: VaultEntry? { store.item(model.selectedItemID) ?? store.openItems.first ?? store.items.dropFirst().first }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -66,7 +66,7 @@ struct VaultScreen<Store: VaultStore>: View {
         .accessibilityLabel("Vault items")
     }
 
-    private func openOrSeal(_ item: VaultItem) {
+    private func openOrSeal(_ item: VaultEntry) {
         guard !item.isOwnerKey else { return }
         switch item.state {
         case .open: model.vaultAction("Sealing…") { try await store.seal(id: item.id) }
@@ -92,7 +92,7 @@ struct VaultScreen<Store: VaultStore>: View {
 
 /// One row: icon tile, name and mono size, policy sentence, the light, last opened.
 struct VaultRow: View {
-    var item: VaultItem
+    var item: VaultEntry
     var selected: Bool
     var now: Date
     var select: () -> Void
@@ -139,11 +139,11 @@ struct VaultRow: View {
         switch item.state {
         case .sealed:
             if let lock = item.policy.timeLock, !lock.isArmed {
-                return StateLabel(state: .sealed, text: "Sealed again", note: "owner-only")
+                return StateLabel(state: .sealed, text: "Sealed again", note: lock.requireOwnerKeyAfter ? "owner-only" : "no key needed")
             }
             return StateLabel(state: .sealed, text: "Sealed")
         case .open(let mode, let resealsAt):
-            return StateLabel(state: .open, text: mode.openedLabel, note: "\(Formatters.remaining(resealsAt, now: now)) left")
+            return StateLabel(state: .open, text: mode.openedLabel, note: resealsAt.map { "\(Formatters.remaining($0, now: now)) left" } ?? (item.sealsWhenAppQuits ? "until quit" : "until sealed"))
         case .timeLocked(let opensAt):
             return StateLabel(state: .timed, text: "Sealed until \(Formatters.shortDay(opensAt))", note: Formatters.remaining(opensAt, now: now))
         case .refused(let reason):
@@ -154,10 +154,10 @@ struct VaultRow: View {
 
 /// The inspector for a vault item: the hero light, the one Ice action, policy, what the barrier
 /// is doing while it is open, and the recent log.
-struct VaultInspector<Store: VaultStore>: View {
+struct VaultInspector<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
-    var item: VaultItem
+    var item: VaultEntry
     @Environment(\.referenceDate) private var now
 
     var body: some View {
@@ -170,13 +170,13 @@ struct VaultInspector<Store: VaultStore>: View {
                     if item.isOwnerKey {
                         KeyValueRow(key: "Access", value: "Always sealed")
                         KeyValueRow(key: "Readable by", value: "Nobody, including AI")
-                        KeyValueRow(key: "Wrapped by", value: "Secure Enclave", mono: true)
+                        KeyValueRow(key: "On disk", value: "Public half only", mono: true)
                     } else {
                         KeyValueRow(key: "Access", value: item.policy.access.map { "Owner-only · \($0.label)" } ?? "Time-lock only")
                         KeyValueRow(key: "Reseal", value: "\(item.policy.idleMinutes) min idle or on close")
-                        KeyValueRow(key: "Time-lock", value: item.policy.timeLock.map { Formatters.longDate($0.opensAt) } ?? "None")
+                        KeyValueRow(key: "Time-lock", value: item.policy.timeLock.map { ($0.isArmed ? "" : "Ended ") + Formatters.longDate($0.opensAt) } ?? "None")
                         KeyValueRow(key: "Size", value: item.itemCount.map { "\(Formatters.bytes(item.sizeBytes)) · \($0) items" } ?? Formatters.bytes(item.sizeBytes), mono: true)
-                        KeyValueRow(key: "Encrypted", value: "AES-256 · APFS image", mono: true)
+                        KeyValueRow(key: "Encrypted", value: "AES-256 image", mono: true)
                     }
                 }
             }
@@ -203,7 +203,7 @@ struct VaultInspector<Store: VaultStore>: View {
     @ViewBuilder private var hero: some View {
         switch item.state {
         case .open(let mode, let resealsAt):
-            HeroLight(state: .open, title: mode.openedLabel, subtitle: "Reseals in \(Formatters.countdown(resealsAt, now: now)), or when you close it")
+            HeroLight(state: .open, title: mode.openedLabel, subtitle: resealsAt.map { "Reseals in \(Formatters.countdown($0, now: now)), or when you close it" } ?? (item.sealsWhenAppQuits ? "Reseals when this app quits, or when you close it" : "Stays open until you seal it"))
         case .sealed:
             HeroLight(state: .sealed, title: "Sealed", subtitle: item.isOwnerKey ? "AI can never read it" : "No plain copy exists")
         case .timeLocked(let opensAt):
@@ -222,7 +222,7 @@ struct VaultInspector<Store: VaultStore>: View {
                 Button("Extend by 15 minutes") { model.vaultAction("Extending…") { try await store.extend(id: item.id, minutes: 15) } }
                     .buttonStyle(.secondaryFill).disabled(model.busy)
             case .sealed where !item.isOwnerKey:
-                Button("Open with the owner key…") { model.sheet = .unlock(itemID: item.id) }
+                Button(item.policy.access == nil ? "Open…" : "Open with the owner key…") { model.sheet = .unlock(itemID: item.id) }
                     .buttonStyle(.primaryFill)
                 Button("Time-lock…") { model.sheet = .timeLock(itemID: item.id) }
                     .buttonStyle(.secondaryFill)

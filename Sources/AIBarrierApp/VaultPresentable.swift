@@ -1,15 +1,20 @@
 import Foundation
 import Combine
+import AIBarrierKit
 
-// The contract between the vault screens (this target) and the vault model (AIBarrierKit,
-// Lane B). Read this file, not the views.
+// The contract between the vault screens (this target) and the vault model (AIBarrierKit's
+// `VaultStore`). Read this file, not the views.
 //
-// The screens are generic over `VaultStore`. To plug the real vault in, write a class in the app
-// target (or make the Kit's store conform here via an extension) that:
+// The screens are generic over `VaultPresentable`. Two things conform: `LiveVaultStore`
+// (LiveVaultStore.swift), the adapter over the Kit's `VaultStore` that the running app uses, and
+// `PreviewVaultStore` below, the mockups' sample data behind every `#Preview`, the headless design
+// renders and the app-target tests. The value types here are the *presented* shapes and carry the
+// `VaultEntry…` prefix so they never collide with the Kit's `VaultItem`/`VaultPolicy`/
+// `VaultTimeLock`/`VaultItemState`, whose names are authoritative. A conformer:
 //
 //   1. is an `ObservableObject` and publishes `items` (and `ownerKey`) — the views redraw on
-//      `objectWillChange`, and the window's 1 s sampler may call `refresh()` to poll;
-//   2. maps every vault item to a `VaultItem` value (a plain struct — no reference to the model
+//      `objectWillChange`, and the window's 1 s sampler calls `refresh()` to poll;
+//   2. maps every vault item to a `VaultEntry` value (a plain struct — no reference to the model
 //      leaks into the views), with `state` derived from the mount/timer state and `policy` from
 //      the stored policy;
 //   3. implements the intents. Each intent is `async throws`: the views show the thrown error's
@@ -23,17 +28,16 @@ import Combine
 //
 // There is deliberately no "cancel time-lock" intent: nothing opens a time-lock sooner, and
 // the view renders "Open now — unavailable" disabled. There is also no biometric intent.
-//
-// Then replace `PreviewVaultStore()` in `AppModel` with the real store. `PreviewVaultStore`
-// stays as the sample data behind every `#Preview` and the headless design renders.
 
 /// One of the four states a light can show for an item.
-enum VaultItemState: Equatable {
+enum VaultEntryState: Equatable {
     /// Closed, encrypted, nothing readable. The resting state — also the state of an item whose
     /// time-lock has ended (its `policy.timeLock?.openedAt` is then set).
     case sealed
-    /// Unsealed for a window; plaintext exists right now at `VaultItem.mountPath`.
-    case open(mode: VaultAccessMode, resealsAt: Date)
+    /// Unsealed for a window; plaintext exists right now at `VaultEntry.mountPath`. `resealsAt`
+    /// is nil for a session with no idle window ("until this app quits" / `--idle 0`);
+    /// `VaultEntry.sealsWhenAppQuits` tells the two apart.
+    case open(mode: VaultAccessMode, resealsAt: Date?)
     /// Sealed by the clock: opens at `opensAt` whether or not anyone is here.
     case timeLocked(opensAt: Date)
     /// Something was refused (an agent, a wrong key) and needs the human; `reason` is shown.
@@ -57,7 +61,7 @@ enum VaultAccessMode: String, CaseIterable, Equatable {
     var openedLabel: String { self == .edit ? "Open for editing" : "Open read-only" }
 }
 
-enum VaultItemKind: Equatable {
+enum VaultEntryKind: Equatable {
     case folder, file
     /// The barrier's own first sealed thing: unmovable, never openable, always sealed.
     case ownerKey
@@ -71,7 +75,7 @@ enum VaultItemKind: Equatable {
     }
 }
 
-struct VaultTimeLock: Equatable {
+struct VaultEntryTimeLock: Equatable {
     var opensAt: Date
     /// When the lock fired unattended; nil while it is still armed.
     var openedAt: Date? = nil
@@ -85,14 +89,14 @@ struct VaultTimeLock: Equatable {
 
 /// What the owner decided for an item. Policy and state are different things: policy is a
 /// sentence in the Policy column, state is the light.
-struct VaultPolicy: Equatable {
+struct VaultEntryPolicy: Equatable {
     /// Owner-only access, or nil when the item is time-lock only.
     var access: VaultAccessMode?
-    var timeLock: VaultTimeLock?
+    var timeLock: VaultEntryTimeLock?
     /// Reseal after this many minutes idle while open.
     var idleMinutes = 15
 
-    static func ownerOnly(_ mode: VaultAccessMode) -> VaultPolicy { VaultPolicy(access: mode) }
+    static func ownerOnly(_ mode: VaultAccessMode) -> VaultEntryPolicy { VaultEntryPolicy(access: mode) }
 
     /// The bold first line of the Policy column.
     var title: String {
@@ -110,6 +114,7 @@ struct VaultPolicy: Equatable {
             return access == nil ? "Opens \(Formatters.longDate(lock.opensAt))" : "Opens \(Formatters.shortDate(lock.opensAt))"
         }
         if let access { return access.label }
+        if timeLock != nil { return "Ended · opens without a key" }
         return "AI can never read it"
     }
 }
@@ -125,20 +130,26 @@ struct VaultLogEntry: Identifiable, Equatable {
 }
 
 /// One row of the vault. A value: the views never hold the model.
-struct VaultItem: Identifiable, Equatable {
+struct VaultEntry: Identifiable, Equatable {
     var id: String
     var name: String
-    var kind: VaultItemKind
+    var kind: VaultEntryKind
     var sizeBytes: Int64
     /// Files inside a folder; nil for a single file.
     var itemCount: Int?
-    var policy: VaultPolicy
-    var state: VaultItemState
+    var policy: VaultEntryPolicy
+    var state: VaultEntryState
     var lastOpened: Date?
     /// Where plain files appear while it is open, e.g. `~/Vault/Tax 2025`.
     var mountPath: String
+    /// Where it came from, and where "Move out" restores it by default.
+    var originalPath: String = ""
     /// Most recent first.
     var recent: [VaultLogEntry] = []
+    /// This app process opened it "until this app quits" and seals it when it terminates. False
+    /// for any other session with no idle window (a CLI `--idle 0`, or one left behind by an app
+    /// that crashed): those stay open until someone seals them.
+    var sealsWhenAppQuits = false
 
     var isOwnerKey: Bool { kind == .ownerKey }
     var isTimeLocked: Bool { policy.timeLock != nil }
@@ -159,9 +170,29 @@ struct OwnerKeyStatus: Equatable {
 /// What the Barrier section beneath the vault reports into the inspector: the M1–M7 facts.
 struct BarrierFacts: Equatable {
     var blockedToolCount: Int
-    /// "Claude Code · denied by kernel" or nil when nothing catalogued is running.
-    var runningNow: String?
+    /// The catalogued tool with processes right now, or nil when none is running.
+    var runningTool: String? = nil
+    /// That tool's effective verdict on the protected folders.
+    var runningVerdict: KernelVerdict? = nil
     var browserBlockedFileCount: Int
+
+    /// "Claude Code · denied by kernel" or nil when nothing catalogued is running.
+    var runningNow: String? {
+        runningTool.map { "\($0) · \(runningVerdict.map(BarrierFacts.sentence) ?? "not running")" }
+    }
+
+    /// The menu bar's short form: "Claude Code denied", "Codex allowed", never a verdict it was not given.
+    var runningShort: String? {
+        runningTool.map { "\($0) \(runningVerdict == .denied ? "denied" : runningVerdict == .allowed ? "allowed" : "not running")" }
+    }
+
+    static func sentence(_ verdict: KernelVerdict) -> String {
+        switch verdict {
+        case .denied: "denied by kernel"
+        case .allowed: "allowed"
+        case .notRunning: "not running"
+        }
+    }
 }
 
 enum OpenWindow: Int, CaseIterable, Equatable {
@@ -179,16 +210,20 @@ enum OpenWindow: Int, CaseIterable, Equatable {
 
 /// The vault as the screens see it. See the file comment for how to conform.
 @MainActor
-protocol VaultStore: ObservableObject {
-    var items: [VaultItem] { get }
+protocol VaultPresentable: ObservableObject {
+    var items: [VaultEntry] { get }
     /// nil until the key has been generated: the app then shows the owner-key setup screen.
     var ownerKey: OwnerKeyStatus? { get }
     var barrier: BarrierFacts { get }
     /// True for sample data; the Vault screen says so in its subtitle.
     var isSampleData: Bool { get }
 
-    /// Pull fresh state; called from the window's sampler tick.
-    func refresh()
+    /// The whole vault's trail, newest first, item names included in the titles.
+    var activity: [VaultLogEntry] { get }
+
+    /// Pull fresh state; called from the window's sampler tick, off the main actor where the
+    /// conformer needs it (the live store also fires due time-locks and idle reseals here).
+    func refresh() async
 
     /// Generate a candidate owner key. Returns the 25 characters exactly once; nothing stores the
     /// string and nothing is persisted until `commitOwnerKey()`.
@@ -196,27 +231,31 @@ protocol VaultStore: ObservableObject {
     /// Persist the key from the last `generateOwnerKey()` and set `ownerKey`. Throws when nothing
     /// was generated.
     func commitOwnerKey() async throws
-    /// Verify a typed key without opening anything (Settings → "Show owner key").
-    func verifyOwnerKey(_ key: String) async throws -> Bool
+    /// Settings → "Show owner key": typing it is the price of seeing it. Returns the key as
+    /// shown (`XXXXX-XXXXX-…`) when `key` matches; throws otherwise.
+    func revealOwnerKey(_ key: String) async throws -> String
 
     /// Move a folder or file at `sourcePath` into the vault under `policy`. The original is
     /// removed once the vault copy is verified.
-    func moveIn(sourcePath: String, policy: VaultPolicy) async throws
+    func moveIn(sourcePath: String, policy: VaultEntryPolicy) async throws
     /// Move an item back out to `destinationPath` as plain files.
-    func moveOut(id: VaultItem.ID, destinationPath: String, keepBarrier: Bool,
+    func moveOut(id: VaultEntry.ID, destinationPath: String, keepBarrier: Bool,
                  removeFromBrowserManifest: Bool, ownerKey: String) async throws
     /// Open a sealed item for a window.
-    func open(id: VaultItem.ID, mode: VaultAccessMode, window: OpenWindow, ownerKey: String) async throws
-    func seal(id: VaultItem.ID) async throws
+    func open(id: VaultEntry.ID, mode: VaultAccessMode, window: OpenWindow, ownerKey: String) async throws
+    func seal(id: VaultEntry.ID) async throws
     func sealEverything() async throws
-    func extend(id: VaultItem.ID, minutes: Int) async throws
+    func extend(id: VaultEntry.ID, minutes: Int) async throws
     /// Seal an item until `opensAt`; `requireOwnerKeyAfter` decides what it comes back as.
-    func createTimeLock(id: VaultItem.ID, opensAt: Date, requireOwnerKeyAfter: Bool) async throws
+    /// Dropping the owner-only half of an owner-only item (`requireOwnerKeyAfter == false`) needs
+    /// `ownerKey`, because the password must then be resealed for the unattended opening;
+    /// strengthening never does.
+    func createTimeLock(id: VaultEntry.ID, opensAt: Date, requireOwnerKeyAfter: Bool, ownerKey: String?) async throws
 }
 
-extension VaultStore {
-    var openItems: [VaultItem] { items.filter { if case .open = $0.state { true } else { false } } }
-    var timeLockedItems: [VaultItem] { items.filter { $0.isTimeLocked } }
+extension VaultPresentable {
+    var openItems: [VaultEntry] { items.filter { if case .open = $0.state { true } else { false } } }
+    var timeLockedItems: [VaultEntry] { items.filter { $0.isTimeLocked } }
     var sealedCount: Int {
         items.filter { item in
             switch item.state {
@@ -226,7 +265,7 @@ extension VaultStore {
         }.count
     }
     var totalBytes: Int64 { items.reduce(0) { $0 + $1.sizeBytes } }
-    func item(_ id: VaultItem.ID?) -> VaultItem? { id.flatMap { id in items.first { $0.id == id } } }
+    func item(_ id: VaultEntry.ID?) -> VaultEntry? { id.flatMap { id in items.first { $0.id == id } } }
 }
 
 // MARK: - Sample data
@@ -234,8 +273,8 @@ extension VaultStore {
 /// The mockups' content, so every screen renders and is previewable today. Intents mutate the
 /// sample in place; nothing touches disk.
 @MainActor
-final class PreviewVaultStore: VaultStore {
-    @Published var items: [VaultItem]
+final class PreviewVaultStore: VaultPresentable {
+    @Published var items: [VaultEntry]
     @Published var ownerKey: OwnerKeyStatus?
     @Published var barrier: BarrierFacts
     let isSampleData = true
@@ -244,15 +283,15 @@ final class PreviewVaultStore: VaultStore {
     nonisolated static let now: Date = Formatters.date(2026, 9, 18, 22, 53)
     nonisolated static let sampleKey = "7KQ4M2XHNB9RTC6D3VWPL8JZF"
 
-    init(items: [VaultItem] = PreviewVaultStore.sampleItems(),
+    init(items: [VaultEntry] = PreviewVaultStore.sampleItems(),
          ownerKey: OwnerKeyStatus? = OwnerKeyStatus(setAt: Formatters.date(2026, 9, 4, 9, 0)),
-         barrier: BarrierFacts = BarrierFacts(blockedToolCount: 13, runningNow: "Claude Code · denied by kernel", browserBlockedFileCount: 6)) {
+         barrier: BarrierFacts = BarrierFacts(blockedToolCount: 13, runningTool: "Claude Code", runningVerdict: .denied, browserBlockedFileCount: 6)) {
         self.items = items
         self.ownerKey = ownerKey
         self.barrier = barrier
     }
 
-    nonisolated static func sampleItems(now: Date = PreviewVaultStore.now) -> [VaultItem] {
+    nonisolated static func sampleItems(now: Date = PreviewVaultStore.now) -> [VaultEntry] {
         let d = Formatters.date
         let runeRecent = [
             VaultLogEntry(time: d(2026, 9, 18, 22, 31), title: "Opened for editing", detail: "with the owner key"),
@@ -260,34 +299,39 @@ final class PreviewVaultStore: VaultStore {
             VaultLogEntry(time: d(2026, 9, 17, 21, 14), title: "Resealed", detail: "after 15 min idle"),
         ]
         return [
-            VaultItem(id: "owner-key", name: "Owner key", kind: .ownerKey, sizeBytes: 0, itemCount: nil,
-                      policy: VaultPolicy(access: nil, timeLock: nil), state: .sealed, lastOpened: nil, mountPath: ""),
-            VaultItem(id: "tax-2025", name: "Tax 2025", kind: .folder, sizeBytes: 214_000_000, itemCount: 38,
+            VaultEntry(id: "owner-key", name: "Owner key", kind: .ownerKey, sizeBytes: 0, itemCount: nil,
+                      policy: VaultEntryPolicy(access: nil, timeLock: nil), state: .sealed, lastOpened: nil, mountPath: ""),
+            VaultEntry(id: "tax-2025", name: "Tax 2025", kind: .folder, sizeBytes: 214_000_000, itemCount: 38,
                       policy: .ownerOnly(.edit), state: .sealed, lastOpened: d(2026, 9, 17, 21, 14), mountPath: "~/Vault/Tax 2025"),
-            VaultItem(id: "rune", name: "Rune — investor notes", kind: .folder, sizeBytes: 1_200_000, itemCount: 6,
+            VaultEntry(id: "rune", name: "Rune — investor notes", kind: .folder, sizeBytes: 1_200_000, itemCount: 6,
                       policy: .ownerOnly(.edit), state: .open(mode: .edit, resealsAt: now.addingTimeInterval(11 * 60 + 42)),
                       lastOpened: now, mountPath: "~/Vault/Rune — investor notes", recent: runeRecent),
-            VaultItem(id: "passport", name: "Passport & ID scans", kind: .folder, sizeBytes: 48_000_000, itemCount: 4,
+            VaultEntry(id: "passport", name: "Passport & ID scans", kind: .folder, sizeBytes: 48_000_000, itemCount: 4,
                       policy: .ownerOnly(.view), state: .sealed, lastOpened: d(2026, 9, 12, 10, 0), mountPath: "~/Vault/Passport & ID scans"),
-            VaultItem(id: "athletes", name: "Athlete records", kind: .folder, sizeBytes: 640_000_000, itemCount: 112,
+            VaultEntry(id: "athletes", name: "Athlete records", kind: .folder, sizeBytes: 640_000_000, itemCount: 112,
                       policy: .ownerOnly(.view), state: .sealed, lastOpened: d(2026, 9, 9, 10, 0), mountPath: "~/Vault/Athlete records"),
-            VaultItem(id: "journal", name: "Journal 2026", kind: .folder, sizeBytes: 96_000_000, itemCount: 260,
-                      policy: VaultPolicy(access: .edit, timeLock: VaultTimeLock(opensAt: d(2027, 1, 1, 9, 0), sealedAt: d(2026, 9, 18, 22, 51))),
+            VaultEntry(id: "journal", name: "Journal 2026", kind: .folder, sizeBytes: 96_000_000, itemCount: 260,
+                      policy: VaultEntryPolicy(access: .edit, timeLock: VaultEntryTimeLock(opensAt: d(2027, 1, 1, 9, 0), sealedAt: d(2026, 9, 18, 22, 51))),
                       state: .timeLocked(opensAt: d(2027, 1, 1, 9, 0)), lastOpened: d(2026, 9, 18, 10, 0), mountPath: "~/Vault/Journal 2026"),
-            VaultItem(id: "letter", name: "Letter to future me.md", kind: .file, sizeBytes: 14_000, itemCount: nil,
-                      policy: VaultPolicy(access: nil, timeLock: VaultTimeLock(opensAt: d(2026, 10, 24, 9, 0), sealedAt: d(2026, 9, 18, 22, 51))),
+            VaultEntry(id: "letter", name: "Letter to future me.md", kind: .file, sizeBytes: 14_000, itemCount: nil,
+                      policy: VaultEntryPolicy(access: nil, timeLock: VaultEntryTimeLock(opensAt: d(2026, 10, 24, 9, 0), sealedAt: d(2026, 9, 18, 22, 51))),
                       state: .timeLocked(opensAt: d(2026, 10, 24, 9, 0)), lastOpened: nil, mountPath: "~/Vault/Letter to future me.md"),
-            VaultItem(id: "recovery", name: "Recovery codes.txt", kind: .file, sizeBytes: 2_000, itemCount: nil,
+            VaultEntry(id: "recovery", name: "Recovery codes.txt", kind: .file, sizeBytes: 2_000, itemCount: nil,
                       policy: .ownerOnly(.view), state: .sealed, lastOpened: d(2026, 9, 2, 10, 0), mountPath: "~/Vault/Recovery codes.txt"),
-            VaultItem(id: "contracts", name: "Client contracts", kind: .folder, sizeBytes: 380_000_000, itemCount: 21,
+            VaultEntry(id: "contracts", name: "Client contracts", kind: .folder, sizeBytes: 380_000_000, itemCount: 21,
                       policy: .ownerOnly(.edit), state: .sealed, lastOpened: d(2026, 9, 6, 10, 0), mountPath: "~/Vault/Client contracts"),
-            VaultItem(id: "q3-goals", name: "Q3 goals review.md", kind: .file, sizeBytes: 31_000, itemCount: nil,
-                      policy: VaultPolicy(access: .view, timeLock: VaultTimeLock(opensAt: d(2026, 9, 12, 9, 0), openedAt: d(2026, 9, 12, 9, 0), sealedAt: d(2026, 6, 12, 9, 0))),
+            VaultEntry(id: "q3-goals", name: "Q3 goals review.md", kind: .file, sizeBytes: 31_000, itemCount: nil,
+                      policy: VaultEntryPolicy(access: .view, timeLock: VaultEntryTimeLock(opensAt: d(2026, 9, 12, 9, 0), openedAt: d(2026, 9, 12, 9, 0), sealedAt: d(2026, 6, 12, 9, 0))),
                       state: .sealed, lastOpened: d(2026, 9, 12, 9, 0), mountPath: "~/Vault/Q3 goals review.md"),
         ]
     }
 
-    func refresh() {}
+    var activity: [VaultLogEntry] {
+        items.flatMap { item in item.recent.map { VaultLogEntry(id: $0.id, time: $0.time, title: "\(item.name) · \($0.title)", detail: $0.detail, isAlert: $0.isAlert) } }
+            .sorted { $0.time > $1.time }
+    }
+
+    func refresh() async {}
 
     private var pendingOwnerKey: String?
 
@@ -302,36 +346,38 @@ final class PreviewVaultStore: VaultStore {
         ownerKey = OwnerKeyStatus(setAt: Date())
     }
 
-    func verifyOwnerKey(_ key: String) async throws -> Bool {
-        OwnerKeyFormat.clean(key) == PreviewVaultStore.sampleKey
+    func revealOwnerKey(_ key: String) async throws -> String {
+        try requireKey(key)
+        return OwnerKeyFormat.formatted(PreviewVaultStore.sampleKey)
     }
 
-    func moveIn(sourcePath: String, policy: VaultPolicy) async throws {
+    func moveIn(sourcePath: String, policy: VaultEntryPolicy) async throws {
         let name = (sourcePath as NSString).lastPathComponent
-        let state: VaultItemState = policy.timeLock.map { .timeLocked(opensAt: $0.opensAt) } ?? .sealed
-        items.append(VaultItem(id: UUID().uuidString, name: name, kind: .folder, sizeBytes: 0, itemCount: 0,
+        let state: VaultEntryState = policy.timeLock.map { .timeLocked(opensAt: $0.opensAt) } ?? .sealed
+        items.append(VaultEntry(id: UUID().uuidString, name: name, kind: .folder, sizeBytes: 0, itemCount: 0,
                                policy: policy, state: state, lastOpened: nil, mountPath: "~/Vault/\(name)"))
     }
 
-    func moveOut(id: VaultItem.ID, destinationPath: String, keepBarrier: Bool,
+    func moveOut(id: VaultEntry.ID, destinationPath: String, keepBarrier: Bool,
                  removeFromBrowserManifest: Bool, ownerKey: String) async throws {
         try requireKey(ownerKey)
         items.removeAll { $0.id == id }
     }
 
-    func open(id: VaultItem.ID, mode: VaultAccessMode, window: OpenWindow, ownerKey: String) async throws {
+    func open(id: VaultEntry.ID, mode: VaultAccessMode, window: OpenWindow, ownerKey: String) async throws {
         try requireKey(ownerKey)
         update(id) { item in
-            let minutes = window == .untilQuit ? 8 * 60 : window.rawValue
-            item.state = .open(mode: mode, resealsAt: Date().addingTimeInterval(TimeInterval(minutes * 60)))
+            item.state = .open(mode: mode, resealsAt: window == .untilQuit ? nil : Date().addingTimeInterval(TimeInterval(window.rawValue * 60)))
+            item.sealsWhenAppQuits = window == .untilQuit
             item.lastOpened = Date()
             item.recent.insert(VaultLogEntry(time: Date(), title: mode.openedLabel, detail: "with the owner key"), at: 0)
         }
     }
 
-    func seal(id: VaultItem.ID) async throws {
+    func seal(id: VaultEntry.ID) async throws {
         update(id) { item in
             item.state = item.policy.timeLock.flatMap { $0.isArmed ? .timeLocked(opensAt: $0.opensAt) : nil } ?? .sealed
+            item.sealsWhenAppQuits = false
             item.recent.insert(VaultLogEntry(time: Date(), title: "Sealed", detail: "by you"), at: 0)
         }
     }
@@ -340,17 +386,18 @@ final class PreviewVaultStore: VaultStore {
         for item in openItems { try await seal(id: item.id) }
     }
 
-    func extend(id: VaultItem.ID, minutes: Int) async throws {
+    func extend(id: VaultEntry.ID, minutes: Int) async throws {
         update(id) { item in
-            if case .open(let mode, let resealsAt) = item.state {
+            if case .open(let mode, let resealsAt?) = item.state {
                 item.state = .open(mode: mode, resealsAt: resealsAt.addingTimeInterval(TimeInterval(minutes * 60)))
             }
         }
     }
 
-    func createTimeLock(id: VaultItem.ID, opensAt: Date, requireOwnerKeyAfter: Bool) async throws {
+    func createTimeLock(id: VaultEntry.ID, opensAt: Date, requireOwnerKeyAfter: Bool, ownerKey: String?) async throws {
+        if !requireOwnerKeyAfter, item(id)?.policy.access != nil { try requireKey(ownerKey ?? "") }
         update(id) { item in
-            item.policy.timeLock = VaultTimeLock(opensAt: opensAt, requireOwnerKeyAfter: requireOwnerKeyAfter, sealedAt: Date())
+            item.policy.timeLock = VaultEntryTimeLock(opensAt: opensAt, requireOwnerKeyAfter: requireOwnerKeyAfter, sealedAt: Date())
             if !requireOwnerKeyAfter { item.policy.access = nil }
             item.state = .timeLocked(opensAt: opensAt)
         }
@@ -362,20 +409,27 @@ final class PreviewVaultStore: VaultStore {
         }
     }
 
-    private func update(_ id: VaultItem.ID, _ change: (inout VaultItem) -> Void) {
+    private func update(_ id: VaultEntry.ID, _ change: (inout VaultEntry) -> Void) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         change(&items[index])
     }
 }
 
-enum VaultUIError: LocalizedError {
+enum VaultUIError: LocalizedError, Equatable {
     case wrongKey(attemptsLeft: Int)
+    case paused(seconds: Int)
     case noKeyGenerated
+    case ownerKeyIsNotAnItem
+    /// The Kit's `BarrierError` text, which is a plain sentence already.
+    case failed(String)
 
     var errorDescription: String? {
         switch self {
-        case .wrongKey(let left): "Wrong owner key. \(left) attempts left before a 30 s pause."
+        case .failed(let message): message
+        case .wrongKey(let left): "Wrong owner key. \(left) attempt\(left == 1 ? "" : "s") left before a 30 s pause."
+        case .paused(let seconds): "Wrong owner key three times. Nothing is checked for \(seconds) s."
         case .noKeyGenerated: "No owner key has been generated yet."
+        case .ownerKeyIsNotAnItem: "The owner key is not an item: it cannot be opened or moved."
         }
     }
 }

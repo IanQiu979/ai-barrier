@@ -8,9 +8,11 @@ import AIBarrierKit
 
 // MARK: - Activity
 
-/// Two panes: the live feed of catalogued tools with the kernel's verdict, and the event log.
-struct ActivityScreen: View {
+/// Three panes: the vault's own trail (what opened, sealed, refused or fired, and who asked),
+/// the live feed of catalogued tools with the kernel's verdict, and the event log.
+struct ActivityScreen<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var store: Store
 
     var body: some View {
         ContentColumn(title: "Activity") {
@@ -22,11 +24,43 @@ struct ActivityScreen: View {
             ScrollColumn {
                 VStack(alignment: .leading, spacing: Theme.Space.x16) {
                     RootOutOfDateNotice(model: model)
+                    vaultTrail
                     liveFeed
                     eventLog
                 }
             }
         }
+    }
+
+    /// Newest first, the day on the left, the same bold-verb line the inspector uses.
+    private var vaultTrail: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionLabel(text: "Vault")
+            Card {
+                VStack(alignment: .leading, spacing: 0) {
+                    if store.activity.isEmpty {
+                        Text("Nothing has happened in the vault yet.").font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink2)
+                            .padding(Theme.Space.cardPadding)
+                    } else {
+                        ForEach(Array(store.activity.prefix(40).enumerated()), id: \.element.id) { index, entry in
+                            HStack(alignment: .top, spacing: 10) {
+                                Text(Formatters.dayTime(entry.time)).font(Theme.Typography.monoMicro).foregroundStyle(Theme.Ink.ink3)
+                                    .frame(width: 92, alignment: .leading).padding(.top, 1)
+                                (Text(entry.title).fontWeight(.medium).foregroundColor(entry.isAlert ? Theme.Light.alert : Theme.Ink.ink1)
+                                    + Text(" " + entry.detail).foregroundColor(Theme.Ink.ink2))
+                                    .font(Theme.Typography.meta)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.horizontal, Theme.Space.x16).padding(.vertical, Theme.Space.x8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            if index < min(store.activity.count, 40) - 1 { Hairline() }
+                        }
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Vault activity")
     }
 
     private var subtitle: String {
@@ -175,6 +209,7 @@ struct WatchedFoldersScreen: View {
         } content: {
             VStack(alignment: .leading, spacing: Theme.Space.x16) {
                 RootOutOfDateNotice(model: model)
+                LegacyVaultNotice(model: model)
                 list
                 Text("A watched folder locks while any unsandboxed AI tool runs and is excluded from Spotlight and browser uploads. Items in the vault above are encrypted instead.")
                     .font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink3)
@@ -260,6 +295,23 @@ struct BusyIndicator: View {
                 ProgressView().controlSize(.small)
                 Text(working).font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink2)
             }
+        }
+    }
+}
+
+/// A closed folder whose image password is still under the Touch-ID-era wrap: the owner key
+/// cannot open it until its recovery key is typed once in Terminal. There is no silent path — the
+/// old wrap opens only after a fingerprint, and the app has none (docs/FINDINGS.md §21).
+struct LegacyVaultNotice: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        if !model.legacyFolderVaults.isEmpty {
+            Statement(state: .alert,
+                      text: Text("\(model.legacyFolderVaults.count == 1 ? "One closed folder is" : "\(model.legacyFolderVaults.count) closed folders are") still wrapped the old way: ")
+                        + Text(model.legacyFolderVaults.map(\.name).joined(separator: ", ")).fontWeight(.medium) + Text("."),
+                      detail: "Run ai-barrier vault rewrap --folder <name> in Terminal and type the recovery key printed when it was created. Until then the owner key does not open it.",
+                      font: Theme.Typography.label)
         }
     }
 }

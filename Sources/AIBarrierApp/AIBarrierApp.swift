@@ -9,12 +9,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 /// `AIBarrierApp --render-design <dir> [--render-scale 1|2] [--render-width <px>]` writes the
-/// design screens as PNGs headlessly and exits without opening a window; anything else runs the
-/// app.
+/// design screens as PNGs headlessly and exits without opening a window; `--prove-vault …` drives
+/// the live vault from a script (VaultProof.swift); anything else runs the app.
 @main
 enum Entry {
     static func main() {
         let args = CommandLine.arguments
+        if let index = args.firstIndex(of: "--prove-vault") {
+            VaultProof.main(Array(args[(index + 1)...]))
+        }
         if let index = args.firstIndex(of: "--render-design"), index + 1 < args.count {
             let scale = args.firstIndex(of: "--render-scale").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 2
             let width = args.firstIndex(of: "--render-width").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil }
@@ -37,10 +40,13 @@ struct AIBarrierMenuBarApp: App {
             Group {
                 if let configError = model.configLoadError {
                     ConfigErrorView(message: configError)
+                } else if let problem = model.vaultStoreProblem {
+                    VaultStoreProblemView(model: model, message: problem)
+                } else if model.needsOwnerKeySetup {
+                    // Before anything else, including the folder onboarding: the key comes first.
+                    OwnerKeySetupView(model: model, store: model.vault) { model.select(.vault) }
                 } else if model.needsOnboarding {
                     OnboardingView(model: model)
-                } else if model.needsOwnerKeySetup {
-                    OwnerKeySetupView(model: model, store: model.vault) { model.select(.vault) }
                 } else {
                     AppShell(model: model, store: model.vault)
                 }
@@ -80,20 +86,10 @@ struct AIBarrierMenuBarApp: App {
         .menuBarExtraStyle(.window)
     }
 
-    /// White (a template glyph) while everything is sealed, amber while something is open, red
-    /// after a refusal: the mark and the status light are the same object. A refusal wins over an
-    /// open item because it is the one that needs the human.
-    private var menuTint: StateLight? {
-        if model.vault.items.contains(where: { if case .refused = $0.state { true } else { false } }) { return .alert }
-        if !model.vault.openItems.isEmpty { return .open }
-        switch model.snapshot.accent {
-        case .protected: return nil
-        case .open: return .open
-        case .alert: return .alert
-        }
-    }
+    private var menuTint: StateLight? { model.menuLight }
 
     private var menuStatus: String {
+        if model.vaultStoreProblem != nil { return "The vault needs attention" }
         if let tint = menuTint { return tint == .alert ? "Recent denial or alert" : "Something is open" }
         return "Everything sealed"
     }
@@ -107,7 +103,7 @@ struct AIBarrierMenuBarApp: App {
 // MARK: - 08 · The menu-bar popover
 
 /// One light per line, "Seal everything" as the only Ice button.
-struct MenuBarPopover<Store: VaultStore>: View {
+struct MenuBarPopover<Store: VaultPresentable>: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store: Store
     var openApp: () -> Void
@@ -126,7 +122,7 @@ struct MenuBarPopover<Store: VaultStore>: View {
             everythingElse
             HStack(spacing: Theme.Space.x8) {
                 Button("Seal everything") { model.vaultAction("Sealing everything…") { try await store.sealEverything() } }
-                    .buttonStyle(.primaryFill).disabled(store.openItems.isEmpty || model.busy)
+                    .buttonStyle(.primaryFill).disabled(!model.canSealEverything)
                 Button(Brand.openCommand, action: openApp).buttonStyle(.secondaryFill)
             }
             .padding(.top, Theme.Space.x12)
@@ -160,7 +156,7 @@ struct MenuBarPopover<Store: VaultStore>: View {
         }
     }
 
-    private func row(_ item: VaultItem) -> some View {
+    private func row(_ item: VaultEntry) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 StatusLight(state: item.state.light)
@@ -179,10 +175,10 @@ struct MenuBarPopover<Store: VaultStore>: View {
         }
     }
 
-    private func detail(_ item: VaultItem) -> String {
+    private func detail(_ item: VaultEntry) -> String {
         switch item.state {
         case .open(let mode, let resealsAt):
-            return "\(mode.openedLabel) · reseals in \(Formatters.countdown(resealsAt, now: now))"
+            return resealsAt.map { "\(mode.openedLabel) · reseals in \(Formatters.countdown($0, now: now))" } ?? "\(mode.openedLabel) · \(item.sealsWhenAppQuits ? "until this app quits" : "until sealed by hand")"
         case .timeLocked(let opensAt):
             let regardless = item.policy.access == nil ? " · regardless" : ""
             return "Opens \(Formatters.dayTime(opensAt)) · \(Formatters.remaining(opensAt, now: now))\(regardless)"
@@ -210,9 +206,9 @@ struct MenuBarPopover<Store: VaultStore>: View {
     }
 
     private var barrierLine: String {
-        var line = "\(store.barrier.blockedToolCount) AI tools blocked"
-        if let running = store.barrier.runningNow?.components(separatedBy: " · ").first {
-            line += " · \(running) denied"
+        var line = "\(store.barrier.blockedToolCount) AI tool\(store.barrier.blockedToolCount == 1 ? "" : "s") blocked"
+        if let running = store.barrier.runningShort {
+            line += " · \(running)"
         }
         return line
     }
@@ -230,6 +226,28 @@ private struct ConfigErrorView: View {
             Text(message).font(Theme.Typography.body).foregroundStyle(Theme.Ink.ink2).multilineTextAlignment(.center).textSelection(.enabled)
             Text("\(Brand.name) will not overwrite this file. Repair it in Terminal, then reopen or wait for the app to reload it.")
                 .font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink3).multilineTextAlignment(.center)
+        }
+        .padding(40).frame(maxWidth: 620)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.Surface.canvas).foregroundStyle(Theme.Ink.ink1)
+    }
+}
+
+/// The vault store cannot be read as it was left: never an invitation to create a new owner key,
+/// which would start over on top of the images the registry should account for.
+private struct VaultStoreProblemView: View {
+    @ObservedObject var model: AppModel
+    let message: String
+
+    var body: some View {
+        VStack(spacing: Theme.Space.x16) {
+            StatusLight(state: .alert, size: 14)
+            Text("The vault needs attention").font(Theme.Typography.heading).tracking(Theme.Typography.headingTracking)
+            Text(message).font(Theme.Typography.body).foregroundStyle(Theme.Ink.ink2).multilineTextAlignment(.center).textSelection(.enabled)
+            Text("\(Brand.name) will not create a new owner key over it. Anything still mounted can be sealed now; `ai-barrier doctor` reports the same problem.")
+                .font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink3).multilineTextAlignment(.center)
+            Button("Seal everything") { model.vaultAction("Sealing everything…") { try await model.vault.sealEverything() } }
+                .buttonStyle(.primaryFill).disabled(model.busy)
         }
         .padding(40).frame(maxWidth: 620)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
