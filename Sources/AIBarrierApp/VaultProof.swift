@@ -52,17 +52,27 @@ enum VaultProof {
     /// must all be set, the first and last away from the account defaults (a copied store is
     /// useless without the login keychain's store secret; a default config would let `move-in`
     /// drop a real folder's watch). The real store also gets the terminal guard and never a
-    /// moved clock, each checked on its own so no single condition carries the guarantee.
+    /// moved clock, each checked on its own so no single condition carries the guarantee. "The
+    /// real store" is decided by where the harness would read and write, not by how the home is
+    /// spelled: the state dir, its `vault` dir and every entry directly under that are resolved,
+    /// and any of them landing in the account's state dir makes it the real store.
     static func refusal(args: [String], environment: [String: String], accountHome: String,
                         aiTool: () -> ToolMatcher.Hit?) -> String? {
         func value(_ key: String) -> String? { environment[key].flatMap { $0.isEmpty ? nil : Paths.expand($0, home: accountHome) } }
-        func same(_ a: String, _ b: String) -> Bool {
-            (a as NSString).standardizingPath == (b as NSString).standardizingPath || Paths.realpath(a) == Paths.realpath(b)
-        }
+        func standard(_ p: String) -> String { (p as NSString).standardizingPath }
+        func same(_ a: String, _ b: String) -> Bool { standard(a) == standard(b) || Paths.realpath(a) == Paths.realpath(b) }
         let defaultHome = accountHome + "/.ai-barrier"
         let defaultConfig = accountHome + "/.config/ai-barrier/config.json"
         let home = value("AI_BARRIER_HOME")
-        let realStore = home.map { same($0, defaultHome) } ?? true
+        let intoRealStore: String? = home.flatMap { h -> String? in
+            let realHome = Paths.realpath(defaultHome)
+            let vaultDir = h + "/vault"
+            let entries = ((try? FileManager.default.contentsOfDirectory(atPath: vaultDir)) ?? []).sorted().map { vaultDir + "/" + $0 }
+            return ([h, vaultDir] + entries).first { p in
+                Paths.isInside(standard(p), folder: standard(defaultHome)) || Paths.isInside(Paths.realpath(p), folder: realHome)
+            }
+        }
+        let realStore = home == nil || intoRealStore != nil
         if realStore, let hit = aiTool() {
             let who = hit.process.pid == 0 ? "\(hit.tool.name) (environment marker)" : "\(hit.tool.name) (pid \(hit.process.pid))"
             return "refused — AI tool in caller lineage: \(who) started the shell that ran `--prove-vault` against the real vault store; the vault takes orders only from a terminal no AI tool started"
@@ -70,8 +80,11 @@ enum VaultProof {
         if realStore, args.contains("--clock-offset") {
             return "refused — `--clock-offset` against the real vault store would open a time-lock early; it is for scratch stores only"
         }
-        guard let h = home, !same(h, defaultHome) else {
+        guard home != nil else {
             return "refused — `--prove-vault` runs only against a scratch store: set AI_BARRIER_HOME to a state dir other than \(defaultHome)"
+        }
+        if let into = intoRealStore {
+            return "refused — `--prove-vault` runs only against a scratch store: \(into) resolves into \(defaultHome); set AI_BARRIER_HOME to a state dir other than \(defaultHome) with nothing linked into it"
         }
         guard value("AI_BARRIER_VAULT_KEYCHAIN_FILE") != nil else {
             return "refused — `--prove-vault` runs only against a scratch store: set AI_BARRIER_VAULT_KEYCHAIN_FILE so the login keychain is never used"

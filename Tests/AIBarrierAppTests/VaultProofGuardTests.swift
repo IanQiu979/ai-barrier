@@ -7,7 +7,9 @@ import AIBarrierKit
 /// default — with no terminal guard, and `--clock-offset` moved the Kit's clock, so from a shell
 /// an AI tool started, `AI Barrier --prove-vault open Secret --clock-offset 700000` opened a
 /// 7-day time-locked item with no key and its plaintext was readable, while
-/// `ai-barrier vault open` refused the same caller. These tests pin the refusal.
+/// `ai-barrier vault open` refused the same caller. These tests pin the refusal, including a
+/// scratch home that only *looks* scratch because its `vault` dir, or an entry in it, is a
+/// symlink into the account's real state dir.
 final class VaultProofGuardTests: XCTestCase {
     let home = "/Users/captain"
     let scratch: [String: String] = ["AI_BARRIER_HOME": "/tmp/aib-proof/home",
@@ -51,6 +53,39 @@ final class VaultProofGuardTests: XCTestCase {
         var env = scratch; env["AI_BARRIER_CONFIG"] = "/Users/captain/.config/ai-barrier/config.json"
         XCTAssertTrue(refusal(["move-in", "/Users/captain/Private"], env)?.contains("AI_BARRIER_CONFIG") ?? false,
                       "the real config would let move-in drop a real folder's watch")
+    }
+
+    /// A scratch-looking home whose `vault/`, or whose `vault/registry.json`, links into the
+    /// account's real store is the real store: the lineage and clock refusals apply, and the
+    /// scratch requirement refuses it outright. A plain scratch dir beside it still runs.
+    func testAScratchHomeLinkedIntoTheRealStoreIsTheRealStore() throws {
+        let fm = FileManager.default
+        let root = NSTemporaryDirectory() + "aib-proof-link-\(UUID().uuidString.prefix(8))"
+        defer { try? fm.removeItem(atPath: root) }
+        let account = root + "/account"
+        let realVault = account + "/.ai-barrier/vault"
+        try fm.createDirectory(atPath: realVault + "/items", withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: URL(fileURLWithPath: realVault + "/registry.json"))
+
+        let linkedDir = root + "/linked-dir"
+        try fm.createDirectory(atPath: linkedDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: linkedDir + "/vault", withDestinationPath: realVault)
+        let linkedRegistry = root + "/linked-registry"
+        try fm.createDirectory(atPath: linkedRegistry + "/vault", withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: linkedRegistry + "/vault/registry.json", withDestinationPath: realVault + "/registry.json")
+        let plain = root + "/plain"
+        try fm.createDirectory(atPath: plain + "/vault/items", withIntermediateDirectories: true)
+
+        func refusal(_ args: [String], home: String, ai: ToolMatcher.Hit? = nil) -> String? {
+            let env = ["AI_BARRIER_HOME": home, "AI_BARRIER_VAULT_KEYCHAIN_FILE": root + "/kc.bin", "AI_BARRIER_CONFIG": root + "/config.json"]
+            return VaultProof.refusal(args: args, environment: env, accountHome: account, aiTool: { ai })
+        }
+        for home in [linkedDir, linkedRegistry] {
+            XCTAssertTrue(refusal(demonstration, home: home, ai: claude)?.contains("AI tool in caller lineage") ?? false, home)
+            XCTAssertTrue(refusal(demonstration, home: home)?.contains("`--clock-offset` against the real vault store") ?? false, home)
+            XCTAssertTrue(refusal(["status"], home: home)?.contains("resolves into") ?? false, home)
+        }
+        XCTAssertNil(refusal(demonstration, home: plain, ai: claude), "a plain scratch store still runs, agent lane or not")
     }
 
     /// The real binary, with the exact command that demonstrated the bypass and no scratch
