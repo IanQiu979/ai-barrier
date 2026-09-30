@@ -83,7 +83,14 @@ prove key-create > "$SCRATCH/create.out" 2>&1 || { cat "$SCRATCH/create.out"; ex
 KEY=$($G -E '^key=' "$SCRATCH/create.out" | cut -d= -f2)
 check "the key is 25 characters of the owner-key alphabet" '[ ${#KEY} -eq 25 ] && printf "%s" "$KEY" | $G -qE "^[A-Z2-9]{25}$"'
 check "owner-key=set after Continue" '$G -q "^owner-key=set" "$SCRATCH/create.out"'
-check "the CLI sees the same key" 'echo "$KEY" | "$CLI" vault key verify >/dev/null 2>&1'
+# `vault key verify` is a guarded verb (M8.5 terminal guard, FINDINGS §21.2): under an AI tool the
+# CLI refuses it by design, so that is PENDING rather than a failure, never worked around.
+echo "$KEY" | "$CLI" vault key verify >"$SCRATCH/verify.out" 2>&1; VERIFY=$?
+if [ "$VERIFY" -ne 0 ] && $G -q "refused — AI tool in caller lineage" "$SCRATCH/verify.out"; then
+  mark_pending "the CLI sees the same key: \`vault key verify\` is refused under an AI tool (terminal guard); run from a plain terminal to prove it"
+else
+  check "the CLI sees the same key" '[ "$VERIFY" -eq 0 ]'
+fi
 check "the key is not on disk" '! $G -rq "$KEY" "$AI_BARRIER_HOME"'
 check "a wrong key is refused and counted" 'prove reveal --key AAAAAAAAAAAAAAAAAAAAAAAAA 2>&1 | $G -q "^error=Wrong owner key. 2 attempts left"'
 check "Settings -> Show owner key needs the key typed" 'prove reveal --key "$KEY" | $G -q "^revealed=$(printf "%s" "$KEY" | sed -E "s/(.{5})/\1-/g; s/-$//")"'

@@ -23,6 +23,9 @@ public enum Paths {
     /// guarded by the watcher (`VaultStore`).
     public static var vaultDir: String { stateDir + "/vault" }
     public static func vaultDir(home: String) -> String { stateDir(home: home) + "/vault" }
+    /// M8.5: the vault agent's last-run record, beside the store (never inside it, so the agent's
+    /// own write does not wake its directory watch).
+    public static func vaultAgentStatusPath(stateDir: String = Paths.stateDir) -> String { stateDir + "/vault-agent.json" }
     /// The manifest Chrome's native messaging host reads. Chrome launches that host as the login
     /// user with no `AI_BARRIER_HOME`, so a root daemon must write *this* path for the captain
     /// rather than its own `--system` state dir, which the host never looks at.

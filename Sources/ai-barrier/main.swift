@@ -635,6 +635,8 @@ func cmdInstall(_ o: Options) {
         SystemInstall.retireUserAgent(account: account, report: &report)
         let np = try SystemInstall.installNotifyAgent(layout: layout, account: account)
         report.note("notify   \(np) (\(account.name), LaunchAgent \(layout.notifyLabel))")
+        let vp = try SystemInstall.installVaultAgent(layout: layout, account: account)
+        report.note("vault    \(vp) (\(account.name), LaunchAgent \(layout.vaultAgentLabel); fires time-locks and reseals idle items while the app is closed)")
         try SystemInstall.activate(layout: layout, account: account, report: &report)
     } catch { fail("\(error)") }
     print("AI Barrier system install for \(account.name) (uid \(account.uid)), protecting \(cfg.folders.map(\.folder).joined(separator: ", "))")
@@ -1452,8 +1454,8 @@ func cmdVaultItems(_ o: Options, sub: String) {
             let opened = try store.open(item, mode: mode, idleMinutes: idle, key: key)
             print("open: \(opened.session!.mountpoint) \(mode == .edit ? "for editing" : "read-only")\(opened.session!.resealsAt.map { "; reseals \(clock($0)) if idle" } ?? "; until `vault seal`")")
             print("plain files exist at that path until it reseals; the barrier guards it and records every denial")
-            if Installers.watchAgentStatus().pid == nil && !systemLayout.isInstalled && idle > 0 {
-                print("note: no watcher LaunchAgent or daemon is running (`ai-barrier autostart start`); nothing reseals it when idle until one runs")
+            if idle > 0 && VaultAgent.livePid() == nil && Installers.watchAgentStatus().pid == nil {
+                print("note: neither the vault agent nor a watcher is running (`ai-barrier vault agent install`); nothing reseals it when idle until one does")
             }
         } catch { fail("\(error)") }
     case "seal":
@@ -1502,9 +1504,26 @@ func cmdVaultItems(_ o: Options, sub: String) {
     }
 }
 
+/// The terminal guard: a catalogued AI tool anywhere above this process gets one line and exit 1,
+/// and the store's activity trail records the attempt. Only `list`, `status` and the internal
+/// auto-closer are exempt (`CallerLineage.unguardedVaultVerbs`).
+func refuseVaultVerbIfAICaller(_ o: Options, verb: String) {
+    guard CallerLineage.isGuarded(vaultVerb: verb) else { return }
+    let cfg = try? Config.load(path: o.configPath)
+    let tools = CallerLineage.catalog(configTools: cfg?.tools ?? [])
+    guard let hit = CallerLineage.aiTool(tools: tools) else { return }
+    let store = VaultStore()
+    let sink = EventSink(notify: cfg?.watcher.notify ?? true); sink.quiet = true
+    store.sink = sink
+    store.recordCallerRefusal(hit: hit, verb: verb)
+    fail(CallerLineage.refusalMessage(hit: hit, verb: verb))
+}
+
 func cmdVault(_ o: Options) {
     let configPath = o.configPath ?? Config.defaultPath
     let sub = o.positional.dropFirst().first ?? ""
+    refuseVaultVerbIfAICaller(o, verb: sub)
+    if sub == "agent" { cmdVaultAgent(o); return }
     // M8 item vault: everything without --folder except the M2 folder-vault verbs.
     let itemVerbs: Set<String> = ["key", "list", "move-in", "move-out", "seal", "timelock", "activity", "tick"]
     if itemVerbs.contains(sub) || (sub == "open" && o.values["folder"] == nil && o.positional.count > 2) {
@@ -1731,6 +1750,75 @@ func cmdVault(_ o: Options) {
     }
 }
 
+/// `ai-barrier vault agent …`: the M8.5 LaunchAgent that fires time-locks (also after wake),
+/// reseals idle items and watches the store for tampering while the app is closed. `run` is
+/// what the plist executes; the rest manage the plist like `autostart` does for the watcher,
+/// except that `install` also loads it: nothing about the agent needs an explicit, visible
+/// first step the way a lock-mode watcher does.
+func cmdVaultAgent(_ o: Options) {
+    let layout = systemLayout
+    let plist = layout.vaultAgentPlistPath(home: Paths.home)
+    func summary() -> String {
+        let st = Installers.vaultAgentStatus(layout: layout)
+        guard Paths.exists(plist) else { return "not installed — `ai-barrier vault agent install`" }
+        if !st.loaded { return "installed, not loaded — `ai-barrier vault agent start`" }
+        guard let pid = st.pid else { return "loaded, not running (last exit \(st.lastExit.map(String.init) ?? "?")) — `ai-barrier vault agent start`" }
+        let last = VaultAgent.Status.load(path: Paths.vaultAgentStatusPath()).map { "; last run \(VaultStore.clock($0.lastRunAt)) (\($0.lastReason)), next look \(VaultStore.clock($0.nextWakeAt))" } ?? ""
+        return "running (pid \(pid), \(layout.vaultAgentLabel))\(last)"
+    }
+    switch o.positional.dropFirst(2).first ?? "" {
+    case "install":
+        warnIfEphemeralBinary()
+        do {
+            let written = try Installers.installVaultAgent(layout: layout)
+            print("wrote \(written)")
+            try Installers.startVaultAgent(layout: layout)
+            usleep(500_000)
+            print("vault agent \(summary())")
+            print("log at \(layout.vaultAgentLogPath(home: Paths.home))")
+        } catch { fail("\(error)") }
+    case "start":
+        do {
+            try Installers.startVaultAgent(layout: layout)
+            usleep(500_000)
+            print("vault agent \(summary())")
+        } catch { fail("\(error)") }
+    case "stop":
+        guard Installers.vaultAgentStatus(layout: layout).loaded else { print("not loaded"); return }
+        print(Installers.bootoutVaultAgent(layout: layout) ? "stopped (unloaded until next login; `vault agent remove` to delete)" : "launchctl bootout failed")
+    case "remove":
+        do {
+            let wasLoaded = Installers.vaultAgentStatus(layout: layout).loaded
+            if try Installers.removeVaultAgent(layout: layout) { print("removed \(plist)\(wasLoaded ? " (was loaded; stopped it)" : "")") }
+            else { print("no vault agent installed") }
+        } catch { fail("\(error)") }
+    case "status":
+        print("vault agent \(summary())")
+        if Paths.exists(plist) {
+            print("plist      \(plist)")
+            print("log        \(layout.vaultAgentLogPath(home: Paths.home))")
+            Installers.watchLogTail(3, path: layout.vaultAgentLogPath(home: Paths.home)).forEach { print("             \($0)") }
+        }
+    case "run":
+        // What the LaunchAgent runs. `--launchd` only changes how it says goodbye: launchd's
+        // KeepAlive respawns a non-zero exit, and stopping on request is exit 0 either way.
+        // No config is needed and an empty `folders` list is not a reason to park: the store is
+        // the agent's whole job, and it waits for one when none exists yet.
+        let cfg = try? Config.load(path: o.configPath)
+        let sink = EventSink(notify: cfg?.watcher.notify ?? true)
+        let agent = VaultAgent(sink: sink)
+        if let cfg { agent.offenders = { VaultStore.liveOffenders(config: cfg) } }
+        if o.flags.contains("once") {
+            let plan = agent.pass(reason: "once")
+            print(agent.summary(of: plan, reason: "once"))
+            return
+        }
+        agent.run()
+    default:
+        fail("usage: ai-barrier vault agent install|start|stop|remove|status|run [--once]")
+    }
+}
+
 let vaultUsage = """
 usage: ai-barrier vault <verb> …
 
@@ -1745,6 +1833,9 @@ usage: ai-barrier vault <verb> …
     timelock <item> --until <date|30d> [--no-key-after]
                                                    one-way: not even the owner key opens it early
     activity [<item>] [--n 50]
+    agent install|start|stop|remove|status         the LaunchAgent that fires time-locks (also after wake), reseals
+                                                   idle items and watches the store while the app is closed
+    Every verb but `list` and `status` is refused when an AI tool started the shell that runs it.
 
   Folder vaults (M2: the image mounts at the folder path) — pass --folder <path-or-name>
     create  [--image <path>] [--size <GB>]         empty folder → vault
@@ -1788,9 +1879,10 @@ func usage(exitCode: Int32 = 2) -> Never {
       lock | unlock [--folder <path-or-name>]
                                        manually apply / clear one watcher lock; selector required with multiple folders
       tcc reset [tool-id]              revoke Documents/Desktop/Downloads grants (folder must live there)
-      vault key|list|move-in|move-out|open|seal|timelock|activity
+      vault key|list|move-in|move-out|open|seal|timelock|activity|agent
                                        the vault (M8): one encrypted image per item, opened with the owner key;
-                                       `ai-barrier vault` alone lists every verb
+                                       `agent install` keeps its clock while the app is closed; every verb but
+                                       `list`/`status` is refused under an AI tool; `ai-barrier vault` lists them
       vault create|migrate|open|close|status|rewrap [--folder <path-or-name>]
                                        closed-until-human folders (M2): the folder becomes an encrypted sparse
                                        bundle, unmounted by default; `open` takes the owner key and mounts it

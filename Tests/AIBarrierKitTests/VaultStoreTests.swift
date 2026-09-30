@@ -3,9 +3,12 @@ import XCTest
 
 /// Image backend for the policy/state tests: an "image" is a plain directory (the stash) and an
 /// "attach" is a symlink from the mount point to it, so `ditto`/`diff` and the idle clock work on
-/// real files while nothing touches hdiutil. Records every attach's read-only flag.
+/// real files while nothing touches hdiutil. Records every attach's read-only flag. Passwords are
+/// keyed by the image's file name, which `moveIn`'s staging-to-`items/` rename keeps.
 final class FakeImages {
     var passwords: [String: String] = [:]
+    /// Runs in the middle of `copyAndVerify`, while a move-in's image is staged but unregistered.
+    var duringCopy: (() -> Void)?
     var mounted: [String: (image: String, readOnly: Bool)] = [:]
     var attaches: [(image: String, readOnly: Bool)] = []
     var failCopy = false
@@ -16,10 +19,10 @@ final class FakeImages {
             create: { [self] image, _, _, pw in
                 if failCreate { throw BarrierError.message("create failed (test)") }
                 try FileManager.default.createDirectory(atPath: image, withIntermediateDirectories: true)
-                passwords[image] = pw
+                passwords[(image as NSString).lastPathComponent] = pw
             },
             attach: { [self] image, mnt, pw, ro in
-                guard passwords[image] == pw else { throw BarrierError.message("wrong password for \(image)") }
+                guard passwords[(image as NSString).lastPathComponent] == pw else { throw BarrierError.message("wrong password for \(image)") }
                 guard mounted[mnt] == nil else { throw BarrierError.message("already mounted at \(mnt)") }
                 try? FileManager.default.removeItem(atPath: mnt)
                 try FileManager.default.createSymbolicLink(atPath: mnt, withDestinationPath: image)
@@ -35,6 +38,7 @@ final class FakeImages {
             isMounted: { [self] mnt in mounted[mnt] != nil },
             copyAndVerify: { [self] src, dst in
                 if failCopy { throw BarrierError.message("copy verification failed (test)") }
+                duringCopy?()
                 return try Vault.copyAndVerify(from: src, to: dst)
             },
             newestModification: { Vault.newestModification(under: $0) })

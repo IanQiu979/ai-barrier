@@ -72,6 +72,7 @@ cleanup() {
   sudo "$B" uninstall --system --system-root "$SYSROOT" --user "$ME"
   if launchctl print "system/$LABEL" >/dev/null 2>&1; then bad "harness daemon still loaded after uninstall"; else ok "harness daemon gone from the system domain"; fi
   if launchctl print "gui/$MYUID/dev.ai-barrier.notify.harness" >/dev/null 2>&1; then bad "harness notify agent still loaded"; else ok "harness notify agent gone"; fi
+  if launchctl print "gui/$MYUID/dev.ai-barrier.vault.harness" >/dev/null 2>&1; then bad "harness vault agent still loaded"; else ok "harness vault agent gone"; fi
   [ -d "$FOLDER" ] && echo "  folder after: owner $(stat -f %Su "$FOLDER") mode $(stat -f %Lp "$FOLDER")"
   if [ $KEEP -eq 1 ]; then echo "  kept $SCRATCH and $SYSROOT"; else sudo rm -rf "$SYSROOT"; rm -rf "$SCRATCH"; fi
   say "Result: $PASS passed, $FAIL failed"

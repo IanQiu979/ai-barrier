@@ -40,6 +40,11 @@ The enforcement question is answered and both answers are shipped.
   auto-reseal), a **time-lock** that not even the owner key opens early and that opens on its date
   whether or not anyone is here, or both stacked ("not even me until the date"). `move in` copies,
   verifies, then removes the original; `move out` restores and keeps the M1–M7 watch on the folder.
+  A per-user LaunchAgent (`vault agent install`) keeps the clock while the app is closed: it
+  fires time-locks on their date — also after the Mac wakes from a sleep that spanned it — reseals
+  idle items, and reports tampering with the store. The CLI is guarded: every `vault` verb except
+  `list` and `status` is refused, and the refusal recorded, when an AI tool started the shell
+  that runs it ([FINDINGS §21](docs/FINDINGS.md)).
 * **Linux enforcement** (M7): block-mode `ai-barrier run` applies an unprivileged Landlock policy
   before `execve`, inherited by descendants. The separate-user model is ported with mode-700
   protected folders and explicit POSIX ACL grants; `/proc` supplies process attribution. Root
@@ -271,9 +276,9 @@ against the folder, expecting `EACCES`, and against the project, expecting a rea
 | `launcher install [--takeover] [id…]` | Wrapper `.app` bundles in `~/Applications`; `--takeover` registers them under each real app name for Spotlight, `open -a`, and Open With |
 | `launcher remove [id…]` / `launcher restore [id…]` | Remove ordinary Dock wrappers / undo takeover and restore original LaunchServices registration |
 | `autostart install\|start\|stop\|remove\|status` | LaunchAgent (`~/Library/LaunchAgents/dev.ai-barrier.watch.plist`) that runs `watch` at login and on volume mount; log in `~/Library/Logs/ai-barrier/watch.log` |
-| `install --system [--config <p>] [--user <login>]` | (sudo) Root LaunchDaemon `/Library/LaunchDaemons/dev.ai-barrier.watch.plist`, root-owned binary/config/state, `fs_usage` read attribution, per-user notify agent; supersedes `autostart` |
+| `install --system [--config <p>] [--user <login>]` | (sudo) Root LaunchDaemon `/Library/LaunchDaemons/dev.ai-barrier.watch.plist`, root-owned binary/config/state, `fs_usage` read attribution, per-user notify agent and per-user vault agent (both on the root-owned binary); supersedes `autostart` |
 | `uninstall --system` | (sudo) Stop and remove the system install, restoring the folder's owner/mode if locked |
-| `doctor` | Ownership of every root-owned piece, daemon state, shim order on PATH, catalogued tools installed but not shimmed, launcher wrappers that cannot be proven ours or can no longer reach `ai-barrier`, PATH-vs-app CLI version drift; exit 1 on any FAIL |
+| `doctor` | Ownership of every root-owned piece, daemon state, the vault store and the vault agent's install state and last run, shim order on PATH, catalogued tools installed but not shimmed, launcher wrappers that cannot be proven ours or can no longer reach `ai-barrier`, PATH-vs-app CLI version drift; exit 1 on any FAIL |
 | `version` | Print the version this binary reports (also `--version`) |
 | `notify-agent [--log <p>]` | What the per-user LaunchAgent runs: tails the daemon's `events.log` and posts its banners |
 | `watch [--once] [--action lock\|kill] [--ignore-pid N] [--no-notify] [--launchd]` | The fallback watcher (`--launchd`: exit 0 and park when the config/folder is missing) |
@@ -285,7 +290,8 @@ against the folder, expecting `EACCES`, and against the project, expecting a rea
 | `vault open <item> [--edit] [--idle 15m\|0]` | Mount an item at `~/.ai-barrier/vault/open/<name>`, read-only unless `--edit` (and the policy allows it); owner key for owner-only items; reseals when idle |
 | `vault seal <item>\|--all` | Eject now |
 | `vault timelock <item> --until <date\|30d> [--no-key-after]` | One-way: the date only moves later, not even the owner key opens it early; it opens on the date whether or not the app is running; `--no-key-after` (owner key required) drops the owner-only half for after |
-| `vault activity [<item>] [--n 50]` | The vault's own trail, including `opened automatically — nobody was asked` |
+| `vault activity [<item>] [--n 50]` | The vault's own trail, including `opened automatically — nobody was asked` and every refused `vault` command |
+| `vault agent install\|start\|stop\|remove\|status` | LaunchAgent (`~/Library/LaunchAgents/dev.ai-barrier.vault.plist`, log in `~/Library/Logs/ai-barrier/vault-agent.log`) that fires time-locks on their date (and on wake, when the Mac slept through it), reseals idle items and reports tampering with the store while the app is closed; `install` writes and loads it, both idempotent; `status` shows its last run. It reads no config, needs no keychain, never sees the owner key and never mounts anything |
 | `vault create\|migrate\|open\|close\|status\|rewrap [--folder <path-or-name>]` | The M2 `closed-until-human` folder (image mounted at the folder path): create / move contents in, open it with the owner key for a window, close, report; `rewrap` moves an M2 Touch ID-wrapped image to the owner key by typing its recovery key once |
 | `tcc reset [tool-id]` | Revoke Documents/Desktop/Downloads grants so GUI apps re-prompt (folder must live there) |
 | `user create [--name ai] [-y]` | (sudo) Hidden standard macOS user for CLI agents + `/etc/sudoers.d/ai-barrier-<name>` + config mirror into its home + `chmod 700` the folder + `agentUser` in your config |
@@ -294,10 +300,16 @@ against the folder, expecting `EACCES`, and against the project, expecting a rea
 | `user status` | Account, sudoers scope, folder sealed, every grant's ACL and reachability, what the agent can see in your home |
 | `grant <dir> …` / `revoke <dir> … \| --all` | ACL entries giving the agent user a project tree (inherited by new files; you keep write on what it creates), recorded in `~/.ai-barrier/grants.json` |
 
+Every `vault` verb except `list` and `status` is refused — one line, exit 1, a `vault-refused`
+record in the trail — when a catalogued AI tool is in the caller's process tree or its
+environment carries an AI marker (`CLAUDECODE`, `AI_AGENT`); the vault takes orders only from a
+terminal no AI tool started ([FINDINGS §21.2](docs/FINDINGS.md) records what that does and does not catch).
+
 `--config <path>` or `AI_BARRIER_CONFIG` overrides the config location; `AI_BARRIER_HOME`
 overrides the state dir (`~/.ai-barrier`: shims, lock state, `events.log`, the launcher/takeover
 install records `launcher restore` needs, and the `vault/` store: `registry.json`, one
-`items/<id>.sparsebundle` per item, `open/<name>` mount points). The vault's *store secret* — what
+`items/<id>.sparsebundle` per item, built under `staging/` during a move-in, `open/<name>` mount
+points). The vault's *store secret* — what
 lets a time-lock-only item open without a human once its date has passed — is one generic-password
 item in the login keychain (`dev.ai-barrier.vault`); `AI_BARRIER_VAULT_KEYCHAIN_FILE=<path>` puts
 it in a mode-600 file instead, for scratch runs and acceptance scripts only. Back up
@@ -381,11 +393,17 @@ passed there. Physical Ubuntu hardware has not been exercised; that row stays op
   the folder match is reliable and the file name may be cut).
 * Protect a folder hard-linked elsewhere, the whole home/disk, OS-level AI (Spotlight, Apple
   Intelligence), or browser/cloud AI. Those broader surfaces remain out of scope.
-* Keep a vault item closed *from you*. A time-lock is enforced by AI Barrier's own policy (and,
-  once M8.5's agent ships, by its daemon), not by cryptography: the owner key still wraps the
-  image password, so the owner with custom code could open it early. Agents are the threat model,
-  not the owner. While an item is open for editing, anything running as you can read the mount
-  point until it reseals; the M1–M7 barrier guards it and the activity trail records every eject.
+* Keep a vault item closed *from you*. A time-lock is enforced by AI Barrier's own policy (the
+  app, the watcher and the vault agent all derive it from the date), not by cryptography: the
+  owner key still wraps the image password, so the owner with custom code could open it early.
+  Agents are the threat model, not the owner. A time-lock *alone* is sealed by the clock, not by
+  your key: after its date it opens with nobody present, so stack Owner-only on it if it must be
+  unreadable to anything running as you until then. While an item is open for editing, anything
+  running as you can read the mount point until it reseals; the M1–M7 barrier guards it and the
+  activity trail records every eject.
+* Tell a deliberately hostile agent from you at the `vault` CLI. The terminal guard is lineage
+  plus environment markers; a child orphaned to launchd with a scrubbed environment shows neither
+  ([FINDINGS §21.2](docs/FINDINGS.md)). The owner key, which no agent has, is the line that holds.
 * Catalogue **VS Code Copilot**. It has no process of its own — it runs inside
   `Code Helper (Plugin).app`, the one extension host VS Code shares with every installed extension
   — so no path match names Copilot without also treating an ESLint or Python workspace as an AI

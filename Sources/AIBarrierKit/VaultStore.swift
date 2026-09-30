@@ -355,6 +355,10 @@ public final class VaultStore {
     var lockPath: String { dir + "/registry.lock" }
     public var itemsDir: String { dir + "/items" }
     public var openDir: String { dir + "/open" }
+    /// Where `moveIn` builds and verifies a new image before it is registered. `items/` only ever
+    /// holds registered images, so an entry the registry does not name there is tampering, never
+    /// a move-in in progress.
+    public var stagingDir: String { dir + "/staging" }
 
     public init(dir: String = Paths.vaultDir, keychain: VaultKeychain? = nil, images: VaultImageBackend = .live) {
         self.dir = dir
@@ -443,6 +447,42 @@ public final class VaultStore {
     public func activity(limit: Int = 100, item: String? = nil) -> [VaultActivity] {
         let all = registry().activity.filter { item == nil || $0.itemID == item }
         return Array(all.suffix(limit).reversed())
+    }
+
+    /// The terminal guard's trail: a catalogued AI tool in the CLI's ancestry asked for a
+    /// guarded verb and was refused (`CallerLineage`). Recorded only when a registry exists and
+    /// decodes; nothing is created for a store that does not exist, and the refusal itself never
+    /// depends on the record landing.
+    ///
+    /// The same refusal repeated within a minute is one record: the trail is capped, and an
+    /// agent retrying in a loop must not push a tampering line out of it (the event log keeps
+    /// every attempt regardless).
+    public func recordCallerRefusal(hit: ToolMatcher.Hit, verb: String) {
+        guard exists else { return }
+        let detail = CallerLineage.refusalMessage(hit: hit, verb: verb)
+        let at = now()
+        try? mutate { r in
+            if let last = r.activity.last(where: { $0.kind == "vault-refused" }), last.detail == detail, at.timeIntervalSince(last.at) < 60 { return }
+            record(&r, item: nil, kind: "vault-refused", detail: detail,
+                   banner: "\(hit.tool.name) tried `ai-barrier vault \(verb)` — refused")
+        }
+    }
+
+    /// The agent's trail for tampering `tick` found (a missing image, an unregistered entry):
+    /// one `vault-tamper` event with a banner per line, recorded in the registry's activity when
+    /// it still decodes and through the event log alone when it is corrupt or missing, since
+    /// that registry is never overwritten.
+    public func reportTampering(_ lines: [String]) {
+        guard !lines.isEmpty else { return }
+        let banner = { (line: String) in "Vault store tampering: \(line)" }
+        if exists && !registryCorrupt {
+            let recorded: Bool? = try? mutate { r in
+                for line in lines { record(&r, item: nil, kind: "vault-tamper", detail: line, banner: banner(line)) }
+                return true
+            }
+            if recorded == true { return }
+        }
+        for line in lines { sink?.emit(Event(kind: "vault-tamper", detail: line), banner: banner(line)) }
     }
 
     // MARK: Owner key
@@ -582,16 +622,19 @@ public final class VaultStore {
         let name = (source as NSString).lastPathComponent
         let id = UUID().uuidString
         let image = itemsDir + "/\(id).sparsebundle"
+        let staged = stagingDir + "/\(id).sparsebundle"
         let password = Vault.generatePassword()
         let mnt = tempMount("in")
         var entries = 0
         var mounted = false
         do {
-            try FileManager.default.createDirectory(atPath: itemsDir, withIntermediateDirectories: true)
-            chmod(itemsDir, 0o700)
-            try images.create(image, name, imageSizeMB, password)
+            for d in [itemsDir, stagingDir] {
+                try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
+                chmod(d, 0o700)
+            }
+            try images.create(staged, name, imageSizeMB, password)
             try FileManager.default.createDirectory(atPath: mnt, withIntermediateDirectories: true)
-            try images.attach(image, mnt, password, false)
+            try images.attach(staged, mnt, password, false)
             mounted = true
             entries = try images.copyAndVerify(source, kind == .folder ? mnt : mnt + "/" + name)
             try images.detach(mnt, false)
@@ -600,15 +643,18 @@ public final class VaultStore {
         } catch {
             if mounted { try? images.detach(mnt, true) }
             VaultStore.removeMountDir(mnt)
-            try? FileManager.default.removeItem(atPath: image)
+            try? FileManager.default.removeItem(atPath: staged)
             throw BarrierError.message("move in failed, nothing was removed from \(source): \(error)")
         }
         let bytes = VaultStore.size(of: source)
         var item = VaultItem(id: id, name: name, kind: kind, originalPath: source, image: image, createdAt: now(), policy: policy, entries: entries, bytes: bytes,
                              wasWatched: watched != nil)
         do {
+            // The image enters `items/` under the same lock as its registry record, so `tick` and
+            // `doctor` never see it there unregistered.
             try mutate { r in
                 r.secrets[id] = try wrapPassword(password, policy: policy, in: r)
+                try FileManager.default.moveItem(atPath: staged, toPath: image)
                 r.items.append(item)
                 record(&r, item: item, kind: "vault-moved-in", detail: "\(source) → vault (\(policy.summary)); copy verified, \(entries) entr\(entries == 1 ? "y" : "ies")")
                 if let tl = policy.timeLock {
@@ -616,6 +662,7 @@ public final class VaultStore {
                 }
             }
         } catch {
+            try? FileManager.default.removeItem(atPath: staged)
             try? FileManager.default.removeItem(atPath: image)
             throw BarrierError.message("move in failed, nothing was removed from \(source): \(error)")
         }
@@ -974,10 +1021,13 @@ public final class VaultStore {
             }
             if !Paths.isDirectory(item.image) { out.tampering.append("\(item.name): image missing at \(item.image)") }
         }
-        if let entries = try? FileManager.default.contentsOfDirectory(atPath: itemsDir) {
-            let known = Set(current.map { ($0.image as NSString).lastPathComponent })
-            for e in entries where e != ".DS_Store" && !known.contains(e) { out.tampering.append("unregistered entry in \(itemsDir): \(e)") }
-        }
+        // Listed and compared under the registry lock: an image `moveIn` registers after `current`
+        // was read is in the registry by the time it is in `items/`.
+        let unregistered: [String] = (try? StateLock.withFileLock(lockPath) {
+            let known = Set(registry().items.map { ($0.image as NSString).lastPathComponent })
+            return ((try? FileManager.default.contentsOfDirectory(atPath: itemsDir)) ?? []).filter { $0 != ".DS_Store" && !known.contains($0) }.sorted()
+        }) ?? []
+        for e in unregistered { out.tampering.append("unregistered entry in \(itemsDir): \(e)") }
         for stray in sealStrayMounts() {
             out.resealed.append(stray)
             out.tampering.append("\(openDir)/\(stray) was mounted with no session recorded for it; detached")

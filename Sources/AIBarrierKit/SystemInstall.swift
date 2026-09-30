@@ -36,6 +36,9 @@ public struct SystemLayout: Equatable {
 
     public var daemonLabel: String { "dev.ai-barrier.watch" + labelSuffix }
     public var notifyLabel: String { "dev.ai-barrier.notify" + labelSuffix }
+    /// M8.5: the per-user vault agent. Same label under a user-only install and a root install
+    /// (it is the captain's job either way); the harness suffix keeps a scratch one apart.
+    public var vaultAgentLabel: String { "dev.ai-barrier.vault" + labelSuffix }
     public var daemonPlistPath: String { root + "/Library/LaunchDaemons/\(daemonLabel).plist" }
     public var helperDir: String { root + "/Library/PrivilegedHelperTools" }
     public var binaryPath: String { helperDir + "/ai-barrier" }
@@ -52,6 +55,12 @@ public struct SystemLayout: Equatable {
     }
     public func notifyLogPath(home: String) -> String {
         (isHarness ? root + "/Logs" : home + "/Library/Logs/ai-barrier") + "/notify.log"
+    }
+    public func vaultAgentPlistPath(home: String) -> String {
+        (isHarness ? root + "/LaunchAgents" : home + "/Library/LaunchAgents") + "/\(vaultAgentLabel).plist"
+    }
+    public func vaultAgentLogPath(home: String) -> String {
+        (isHarness ? root + "/Logs" : home + "/Library/Logs/ai-barrier") + "/vault-agent.log"
     }
     /// True once the daemon plist exists: the user-side commands then describe the system install.
     public var isInstalled: Bool { Paths.exists(daemonPlistPath) }
@@ -234,6 +243,25 @@ public enum SystemInstall {
         return path
     }
 
+    /// Write the per-user vault agent plist for the captain, pointing at the root-owned binary
+    /// like the notify agent. It is written whether or not a store exists yet: the agent waits
+    /// for one, and a `move-in` made later must not depend on anyone re-running the install.
+    @discardableResult
+    public static func installVaultAgent(layout: SystemLayout, account: Account) throws -> String {
+        let path = layout.vaultAgentPlistPath(home: account.home)
+        try ensureDir((path as NSString).deletingLastPathComponent, owner: (account.uid, account.gid), mode: 0o755)
+        try ensureDir((layout.vaultAgentLogPath(home: account.home) as NSString).deletingLastPathComponent, owner: (account.uid, account.gid), mode: 0o755)
+        // Root's environment is not the captain's: no `AI_BARRIER_HOME` here, or the agent would
+        // tick the daemon's (empty) state dir instead of the captain's store. The harness keeps
+        // its scratch agent away from the real store the same way.
+        let env: [String: String] = layout.isHarness ? ["AI_BARRIER_HOME": layout.root + "/captain-state"] : [:]
+        try Installers.vaultAgentPlist(layout: layout, barrier: layout.binaryPath, home: account.home, environment: env)
+            .write(toFile: path, atomically: true, encoding: .utf8)
+        guard chown(path, account.uid, account.gid) == 0 else { throw BarrierError.message("chown \(path): \(String(cString: strerror(errno)))") }
+        chmod(path, 0o644)
+        return path
+    }
+
     // MARK: launchd
 
     public static func daemonStatus(layout: SystemLayout) -> Installers.AgentStatus {
@@ -266,6 +294,17 @@ public enum SystemInstall {
             report.note("notify   " + (ns.pid.map { "running (pid \($0), as \(account.name))" } ?? "loaded, not running; see \(layout.notifyLogPath(home: account.home))"))
         } else {
             report.note("notify   not started (\(n.output.trimmingCharacters(in: .whitespacesAndNewlines))); it starts at \(account.name)'s next login")
+        }
+        let vaultPlist = layout.vaultAgentPlistPath(home: account.home)
+        if Paths.exists(vaultPlist) {
+            let v = Installers.reloadVaultAgent(layout: layout, uid: account.uid, plist: vaultPlist)
+            if v.status == 0 {
+                usleep(300_000)
+                let vs = Installers.vaultAgentStatus(layout: layout, uid: account.uid)
+                report.note("vault    " + (vs.pid.map { "agent running (pid \($0), as \(account.name), \(layout.vaultAgentLabel))" } ?? "agent loaded, not running; see \(layout.vaultAgentLogPath(home: account.home))"))
+            } else {
+                report.note("vault    agent not started (\(v.output.trimmingCharacters(in: .whitespacesAndNewlines))); it starts at \(account.name)'s next login")
+            }
         }
     }
 
@@ -306,6 +345,14 @@ public enum SystemInstall {
             if notifyStatus(layout: layout, uid: a.uid).loaded { _ = Installers.launchctl(["bootout", "gui/\(a.uid)/\(layout.notifyLabel)"]) }
             let np = layout.notifyPlistPath(home: a.home)
             if Paths.exists(np) { try? FileManager.default.removeItem(atPath: np); r.note("removed  \(np)") }
+            // The vault agent plist names the root-owned binary this teardown deletes; left in
+            // place it would respawn into "no such file" every ten seconds.
+            let vp = layout.vaultAgentPlistPath(home: a.home)
+            if Paths.exists(vp) {
+                if Installers.vaultAgentStatus(layout: layout, uid: a.uid).loaded { _ = Installers.launchctl(["bootout", "gui/\(a.uid)/\(layout.vaultAgentLabel)"]) }
+                try? FileManager.default.removeItem(atPath: vp)
+                r.note("removed  \(vp) — `ai-barrier vault agent install` (as \(a.name)) puts the vault agent back on your own binary")
+            }
         }
         for p in [layout.daemonPlistPath, layout.binaryPath, layout.configPath] where Paths.exists(p) {
             try FileManager.default.removeItem(atPath: p); r.note("removed  \(p)")

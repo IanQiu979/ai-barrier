@@ -548,9 +548,51 @@ public enum Doctor {
         return out
     }
 
+    /// M8.5: the vault agent's install state and last run, pure so tests drive every verdict.
+    /// The agent is the only thing that fires a time-lock or reseals an idle item while the app
+    /// and the watcher are both closed, so a store without one is a warning, never silence.
+    public static func vaultAgentChecks(plistPath: String, plistExists: Bool, agent: Installers.AgentStatus,
+                                        status: VaultAgent.Status?, storeExists: Bool, label: String, now: Date = Date(),
+                                        logTail: [String] = []) -> [Check] {
+        let name = "vault agent"
+        guard plistExists else {
+            return [storeExists
+                ? Check(.warn, name, "not installed; time-locks fire and idle items reseal only while the app or the watcher runs — `ai-barrier vault agent install`")
+                : Check(.info, name, "not installed (no vault store yet; `ai-barrier vault agent install` at any time)")]
+        }
+        guard agent.loaded else {
+            return [Check(.warn, name, "installed at \(plistPath) but not loaded; `ai-barrier vault agent start`")]
+        }
+        guard let pid = agent.pid else {
+            let tail = logTail.isEmpty ? "" : "; tail: " + logTail.joined(separator: " | ")
+            return [Check(.warn, name, "loaded (\(label)) but not running (last exit \(agent.lastExit.map(String.init) ?? "?"))\(tail); `ai-barrier vault agent start`")]
+        }
+        guard let st = status else {
+            return [Check(.warn, name, "running (pid \(pid)) but it has not recorded a pass yet")]
+        }
+        let last = "last run \(VaultStore.clock(st.lastRunAt)) (\(st.lastReason)); next look \(VaultStore.clock(st.nextWakeAt))"
+        if now.timeIntervalSince(st.nextWakeAt) > 120 {
+            return [Check(.warn, name, "running (pid \(pid)) but its \(last) is \(Int(now.timeIntervalSince(st.nextWakeAt) / 60)) min overdue; `ai-barrier vault agent start` restarts it")]
+        }
+        let next = st.nextDeadline.map { "; next deadline \(VaultStore.clock($0))" } ?? ""
+        return [Check(.pass, name, "running (pid \(pid), \(label), ai-barrier \(st.version)); \(last)\(next); \(st.open) open")]
+    }
+
+    public static func vaultAgentChecks(layout: SystemLayout, account: Account, now: Date = Date()) -> [Check] {
+        let plist = layout.vaultAgentPlistPath(home: account.home)
+        let stateDir = Paths.stateDir(home: account.home)
+        return vaultAgentChecks(plistPath: plist, plistExists: Paths.exists(plist),
+                                agent: Installers.vaultAgentStatus(layout: layout, uid: account.uid),
+                                status: VaultAgent.Status.load(path: Paths.vaultAgentStatusPath(stateDir: stateDir)),
+                                storeExists: VaultStore.storeExists(dir: Paths.vaultDir(home: account.home)),
+                                label: layout.vaultAgentLabel, now: now,
+                                logTail: Installers.watchLogTail(2, path: layout.vaultAgentLogPath(home: account.home)))
+    }
+
     public static func run(config: Config?, layout: SystemLayout, account: Account) -> [Check] {
         var out = systemChecks(layout: layout, account: account, config: config)
         out += vaultStoreChecks(store: VaultStore(dir: Paths.vaultDir(home: account.home)))
+        out += vaultAgentChecks(layout: layout, account: account)
         if let c = config {
             if c.folders.isEmpty {
                 out.append(Check(.info, "protected folders", "none configured; the watcher guards only the vault store. `ai-barrier init --folder <path>` (or `vault move-out`) adds one"))

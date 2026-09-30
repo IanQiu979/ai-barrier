@@ -806,4 +806,102 @@ public enum Installers {
         let lines = String(decoding: d, as: UTF8.self).split(separator: "\n").map(String.init)
         return Array(lines.suffix(n))
     }
+
+    // MARK: launchd vault agent (M8.5)
+
+    /// The plist for the per-user vault agent: `ai-barrier vault agent run --launchd`. Same
+    /// launchd shape as the watcher (RunAtLoad, KeepAlive only on a crash, Background) but no
+    /// StartOnMount and no `--config`: the agent needs only the state dir, which it is told about
+    /// through `AI_BARRIER_HOME` exactly when the installing shell had one (a scratch install),
+    /// together with the config and file-keychain overrides the same shell had — never otherwise.
+    public static func vaultAgentPlist(layout: SystemLayout, barrier: String, home: String,
+                                       environment: [String: String] = Installers.vaultAgentEnvironment()) -> String {
+        var env = ""
+        if !environment.isEmpty {
+            env = "    <key>EnvironmentVariables</key>\n    <dict>" + environment.keys.sorted().map { "<key>\($0)</key><string>\(xmlEscape(environment[$0]!))</string>" }.joined() + "</dict>\n"
+        }
+        let log = xmlEscape(layout.vaultAgentLogPath(home: home))
+        return """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key><string>\(layout.vaultAgentLabel)</string>
+            <key>ProgramArguments</key>
+            <array>
+                <string>\(xmlEscape(barrier))</string>
+                <string>vault</string>
+                <string>agent</string>
+                <string>run</string>
+                <string>--launchd</string>
+            </array>
+        \(env)    <key>RunAtLoad</key><true/>
+            <key>KeepAlive</key>
+            <dict><key>SuccessfulExit</key><false/></dict>
+            <key>ProcessType</key><string>Background</string>
+            <key>StandardOutPath</key><string>\(log)</string>
+            <key>StandardErrorPath</key><string>\(log)</string>
+        </dict>
+        </plist>
+
+        """
+    }
+
+    /// The overrides worth carrying into the agent's environment, when set: the state dir and
+    /// the file keychain of a scratch run, and the config whose catalog names the offenders the
+    /// agent seals open items against (the watcher bakes the same path in as `--config`).
+    public static func vaultAgentEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        var out: [String: String] = [:]
+        for key in ["AI_BARRIER_HOME", "AI_BARRIER_CONFIG", "AI_BARRIER_VAULT_KEYCHAIN_FILE"] {
+            if let v = env[key], !v.isEmpty { out[key] = v }
+        }
+        return out
+    }
+
+    /// Write the plist (idempotent: an existing one is rewritten). Loading is `startVaultAgent`.
+    @discardableResult
+    public static func installVaultAgent(layout: SystemLayout = .current, home: String = Paths.home, barrier: String = selfPath()) throws -> String {
+        let path = layout.vaultAgentPlistPath(home: home)
+        try FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: (layout.vaultAgentLogPath(home: home) as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try vaultAgentPlist(layout: layout, barrier: barrier, home: home).write(toFile: path, atomically: true, encoding: .utf8)
+        return path
+    }
+
+    /// Unload (best-effort) and delete. False when nothing was installed — the second `remove` is
+    /// not an error.
+    @discardableResult
+    public static func removeVaultAgent(layout: SystemLayout = .current, home: String = Paths.home, uid: uid_t = getuid()) throws -> Bool {
+        let path = layout.vaultAgentPlistPath(home: home)
+        guard Paths.exists(path) else { return false }
+        if vaultAgentStatus(layout: layout, uid: uid).loaded { _ = launchctl(["bootout", "gui/\(uid)/\(layout.vaultAgentLabel)"]) }
+        try FileManager.default.removeItem(atPath: path)
+        return true
+    }
+
+    public static func vaultAgentStatus(layout: SystemLayout = .current, uid: uid_t = getuid()) -> AgentStatus {
+        let r = launchctl(["print", "gui/\(uid)/\(layout.vaultAgentLabel)"])
+        return parseAgentStatus(exitStatus: r.status, output: r.output)
+    }
+
+    /// Bootstrap the plist, or make launchd re-read it when it is already loaded (a changed
+    /// binary path or environment takes effect only after a bootout).
+    public static func reloadVaultAgent(layout: SystemLayout, uid: uid_t, plist: String) -> (status: Int32, output: String) {
+        if vaultAgentStatus(layout: layout, uid: uid).loaded { _ = launchctl(["bootout", "gui/\(uid)/\(layout.vaultAgentLabel)"]) }
+        return launchctl(["bootstrap", "gui/\(uid)", plist])
+    }
+
+    /// Load the plist into the user's GUI domain; already loaded means reload so a rewritten
+    /// plist takes effect.
+    public static func startVaultAgent(layout: SystemLayout = .current, home: String = Paths.home, uid: uid_t = getuid()) throws {
+        let path = layout.vaultAgentPlistPath(home: home)
+        guard Paths.exists(path) else { throw BarrierError.message("no vault agent at \(path); run `ai-barrier vault agent install` first") }
+        let r = reloadVaultAgent(layout: layout, uid: uid, plist: path)
+        if r.status != 0 { throw BarrierError.message("launchctl failed (\(r.status)): \(r.output.trimmingCharacters(in: .whitespacesAndNewlines))") }
+    }
+
+    @discardableResult
+    public static func bootoutVaultAgent(layout: SystemLayout = .current, uid: uid_t = getuid()) -> Bool {
+        launchctl(["bootout", "gui/\(uid)/\(layout.vaultAgentLabel)"]).status == 0
+    }
 }
