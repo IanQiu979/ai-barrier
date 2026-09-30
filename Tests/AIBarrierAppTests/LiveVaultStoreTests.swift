@@ -4,6 +4,7 @@ import AIBarrierKit
 
 /// Image backend for the adapter tests, the same shape as the Kit suite's: an "image" is a plain
 /// directory and an "attach" a symlink to it, so nothing here touches hdiutil or the keychain.
+/// Passwords are keyed by the image's file name, which `moveIn`'s staging-to-`items/` rename keeps.
 private final class FakeImages {
     var passwords: [String: String] = [:]
     var mounted: [String: (image: String, readOnly: Bool)] = [:]
@@ -13,10 +14,10 @@ private final class FakeImages {
         VaultImageBackend(
             create: { [self] image, _, _, pw in
                 try FileManager.default.createDirectory(atPath: image, withIntermediateDirectories: true)
-                passwords[image] = pw
+                passwords[(image as NSString).lastPathComponent] = pw
             },
             attach: { [self] image, mnt, pw, ro in
-                guard passwords[image] == pw else { throw BarrierError.message("wrong password for \(image)") }
+                guard passwords[(image as NSString).lastPathComponent] == pw else { throw BarrierError.message("wrong password for \(image)") }
                 try? FileManager.default.removeItem(atPath: mnt)
                 try FileManager.default.createSymbolicLink(atPath: mnt, withDestinationPath: image)
                 mounted[mnt] = (image, ro)
