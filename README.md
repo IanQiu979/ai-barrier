@@ -131,7 +131,8 @@ Publishing is a separate, deliberate act:
 
 ## Quick start
 
-The app's first run asks for a folder first, then shows all catalogued tools set to **Block** so
+The app's first run creates your owner key when none exists yet (nothing is saved until you
+confirm you have written it down), then asks for a folder, then shows all catalogued tools set to **Block** so
 only exceptions need changing. Choose **Closed until you** for a folder that stays encrypted and
 unmounted until you type the owner key, or **Watched** for a normal folder that the watcher locks
 while an outside AI tool runs. The window's **Barrier** section then holds today's features: **Activity**
@@ -142,9 +143,10 @@ action. That verdict is *effective* access — the Seatbelt profile, a closed va
 lock combined — so a row can read `Allowed` next to a folder shown `Closed` when the process could
 lift the lock itself; the row says why. The mark in the menu bar carries the same live state
 (white with a stepped seam while everything is sealed, amber with a straight seam while something
-is open, red after a refusal or alert), and its popover reopens the window. The Vault and
-Time-locks sections show sample data until the vault core lands
-([docs/design/vault-design-round-1.md](docs/design/vault-design-round-1.md)).
+is open, red after a refusal or alert), and its popover reopens the window. The **Vault** and
+**Time-locks** sections work on the real vault store under `~/.ai-barrier/vault/` (move in, open,
+seal, time-lock, move out); the design and its deliberate deviations are in
+[docs/design/vault-design-round-1.md](docs/design/vault-design-round-1.md).
 
 The equivalent CLI path is:
 
