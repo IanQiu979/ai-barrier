@@ -302,8 +302,8 @@ against the folder, expecting `EACCES`, and against the project, expecting a rea
 
 Every `vault` verb except `list` and `status` is refused — one line, exit 1, a `vault-refused`
 record in the trail — when a catalogued AI tool is in the caller's process tree or its
-environment marker (`CLAUDECODE`) is set; the vault takes orders only from a terminal no AI tool
-started ([FINDINGS §21.2](docs/FINDINGS.md) records what that does and does not catch).
+environment carries an AI marker (`CLAUDECODE`, `AI_AGENT`); the vault takes orders only from a
+terminal no AI tool started ([FINDINGS §21.2](docs/FINDINGS.md) records what that does and does not catch).
 
 `--config <path>` or `AI_BARRIER_CONFIG` overrides the config location; `AI_BARRIER_HOME`
 overrides the state dir (`~/.ai-barrier`: shims, lock state, `events.log`, the launcher/takeover
