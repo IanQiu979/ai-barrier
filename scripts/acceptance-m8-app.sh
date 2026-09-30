@@ -8,7 +8,8 @@
 #
 # The sequence is the one the captain asked for: create the key -> move a folder in -> open
 # read-only (a write fails) -> seal -> open for editing -> the idle reseal fires (the app's clock
-# is offset, no waiting) -> time-lock two minutes ahead -> quit -> the agent fires -> relaunch ->
+# is offset, no waiting) -> time-lock two minutes ahead -> quit (sealing an item opened "until this
+# app quits" in that launch) -> the agent fires -> relaunch ->
 # the item is open and Activity shows "opened automatically — nobody was asked".
 #
 # The launchd agent that fires time-locks while no app runs belongs to the daemon lane. That one
@@ -123,9 +124,14 @@ prove timelock "Tax 2025" --seconds 120 --no-key-after --key "$KEY" > "$SCRATCH/
 check "state is time-locked" '$G -q "^item name=Tax 2025 kind=folder policy=Time-lock state=timelocked" "$SCRATCH/timelock.out"'
 check "not even the key opens it early" 'prove open "Tax 2025" --key "$KEY" 2>&1 | $G -q "^error=.*time-locked until"'
 
-say "8. Quit the app; the agent fires while nothing runs"
-prove quit > "$SCRATCH/quit.out" 2>&1
-check "quit leaves the lock armed" '$G -q "state=timelocked" "$SCRATCH/quit.out"'
+say "8. Quit the app: an item opened \"until this app quits\" in the same launch is sealed; the agent fires while nothing runs"
+mkdir -p "$SCRATCH/src/Scratchpad"; printf 'draft\n' > "$SCRATCH/src/Scratchpad/draft.md"
+prove move-in "$SCRATCH/src/Scratchpad" --mode edit > "$SCRATCH/scratchpad.out" 2>&1 || { cat "$SCRATCH/scratchpad.out"; exit 1; }
+prove quit --open Scratchpad --mode edit --key "$KEY" > "$SCRATCH/quit.out" 2>&1 || { cat "$SCRATCH/quit.out"; exit 1; }
+check "before quitting, it was open until this app quits" '$G -q "^before-quit name=Scratchpad open=true seals-on-quit=true" "$SCRATCH/quit.out"'
+check "quitting sealed it, nothing mounted" '$G -q "^item name=Scratchpad .* state=sealed" "$SCRATCH/quit.out" && ! hdiutil info | $G -q "$AI_BARRIER_HOME/vault/open"'
+check "Activity: resealed when the app quit" '$G -q "Scratchpad · Resealed — when the app quit" "$SCRATCH/quit.out"'
+check "quit leaves the lock armed" '$G -q "^item name=Tax 2025 .* state=timelocked" "$SCRATCH/quit.out"'
 if launchctl print "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1; then
   if [ "$WAIT_AGENT" = 1 ]; then
     echo "  agent $AGENT_LABEL is loaded; waiting for the date to pass"

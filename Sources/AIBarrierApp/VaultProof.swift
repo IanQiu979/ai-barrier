@@ -136,8 +136,15 @@ enum VaultProof {
             await vault.refresh()
             status()
         case "quit":
-            // What `applicationWillTerminate` does for "until this app quits" sessions.
-            vault.sealUntilQuitSessions()
+            // One launch: optionally open an item "until this app quits", then terminate the way
+            // AppKit does, by posting `willTerminateNotification` to the adapter's observer.
+            if let name = o.values["open"] {
+                try await vault.open(id: try item(name).id, mode: o.values["mode"] == "view" ? .view : .edit, window: .untilQuit,
+                                     ownerKey: o.values["key"].map(OwnerKeyFormat.clean) ?? "")
+                let entry = try item(name)
+                print("before-quit name=\(entry.name) open=\(entry.state.light == .open) seals-on-quit=\(entry.sealsWhenAppQuits)")
+            }
+            NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApplication.shared)
             await vault.refresh()
             status()
         case "render":
@@ -163,7 +170,7 @@ enum LiveRenderer {
         let sample = AppSample(config: config, configLoadError: nil, snapshot: snapshot, rootInstalled: false, rootRunning: false,
                                userWatcherRunning: false, rootConfigOutOfDate: false, autostartEnabled: false, logPath: Paths.eventLogPath)
         let model = AppModel(controller: controller, frozenSample: sample, vault: vault)
-        vault.barrier = AppModel.barrierFacts(sample)
+        vault.barrier = AppModel.barrierFacts(sample, browserBlockedFileCount: AppModel.browserBlockedFileCount())
         let selected = select.flatMap { name in vault.items.first { $0.name == name } } ?? vault.items.dropFirst().first
         let timeLocked = vault.timeLockedItems.first
         model.selectedItemID = selected?.id

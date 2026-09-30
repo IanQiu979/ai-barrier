@@ -160,6 +160,85 @@ final class LiveVaultStoreTests: XCTestCase {
         XCTAssertEqual(store.item(id)?.recent.first?.detail, "when the app quit")
     }
 
+    func testOnlyThisProcessesUntilQuitSessionClaimsToSealOnQuit() async throws {
+        let key = try await createKey()
+        try await store.moveIn(sourcePath: try makeSource("Drafts"), policy: .ownerOnly(.edit))
+        let id = try XCTUnwrap(store.items.first { $0.name == "Drafts" }).id
+        try await store.open(id: id, mode: .edit, window: .untilQuit, ownerKey: key)
+        XCTAssertEqual(store.item(id)?.sealsWhenAppQuits, true)
+
+        // A relaunch after a crash: the session is still open, but this process never opened it.
+        let relaunched = LiveVaultStore(store: kit, controller: nil) { [unowned self] in clock }
+        await relaunched.refresh()
+        XCTAssertEqual(relaunched.item(id)?.state, .open(mode: .edit, resealsAt: nil))
+        XCTAssertEqual(relaunched.item(id)?.sealsWhenAppQuits, false)
+        relaunched.sealUntilQuitSessions()
+        await relaunched.refresh()
+        XCTAssertEqual(relaunched.item(id)?.state, .open(mode: .edit, resealsAt: nil), "quitting a process that does not own it seals nothing")
+
+        try await relaunched.seal(id: id)
+        await store.refresh()
+        XCTAssertEqual(store.item(id)?.sealsWhenAppQuits, false, "sealed elsewhere, so the claim is dropped")
+    }
+
+    func testAnUndecodableRegistryIsLitRedAndNeverOfferedANewOwnerKey() async throws {
+        try FileManager.default.createDirectory(atPath: kit.dir, withIntermediateDirectories: true)
+        try Data("{ not json".utf8).write(to: URL(fileURLWithPath: kit.registryPath))
+        let live = LiveVaultStore(store: kit, controller: nil) { [unowned self] in clock }
+        let model = AppModel(frozenSample: LiveVaultStoreTests.emptySample, vault: live)
+        XCTAssertNil(live.ownerKey)
+        XCTAssertFalse(model.needsOwnerKeySetup)
+        XCTAssertTrue(try XCTUnwrap(model.vaultStoreProblem).contains("does not decode"))
+        await XCTAssertThrowsErrorAsync(_ = try await live.generateOwnerKey()) {
+            XCTAssertTrue($0.localizedDescription.contains("does not decode"), $0.localizedDescription)
+        }
+        await XCTAssertThrowsErrorAsync(try await live.commitOwnerKey())
+        XCTAssertEqual(try String(contentsOfFile: kit.registryPath), "{ not json", "nothing is overwritten")
+    }
+
+    func testAMissingRegistryWithImagesBehindItKeepsReportingTamperingAndNeverStartsOver() async throws {
+        let candidate = try await store.generateOwnerKey()
+        XCTAssertTrue(OwnerKeyFormat.isComplete(candidate))
+        try FileManager.default.createDirectory(atPath: kit.dir + "/items/left-behind.sparsebundle", withIntermediateDirectories: true)
+        await store.refresh()
+        let model = AppModel(frozenSample: LiveVaultStoreTests.emptySample, vault: store)
+        XCTAssertNil(store.ownerKey)
+        XCTAssertFalse(model.needsOwnerKeySetup)
+        XCTAssertTrue(try XCTUnwrap(model.vaultStoreProblem).contains("is missing but the store is not empty"))
+        await XCTAssertThrowsErrorAsync(try await store.commitOwnerKey()) {
+            XCTAssertTrue($0.localizedDescription.contains("is missing"), $0.localizedDescription)
+        }
+        XCTAssertFalse(kit.exists, "the candidate from before the images appeared is not committed over them")
+        XCTAssertNotNil(kit.missingRegistryTampering)
+        await XCTAssertThrowsErrorAsync(_ = try await store.generateOwnerKey())
+    }
+
+    func testTheMenuBarNamesTheRunningToolsOwnVerdict() {
+        let codex = ToolSpec(id: "codex", name: "Codex", mode: .alert, executables: ["codex"])
+        let claude = ToolSpec(id: "claude-code", name: "Claude Code", mode: .block, executables: ["claude"])
+        let process = ProcessRecord(pid: 4242, ppid: 1, uid: 501, name: "codex", path: "/opt/homebrew/bin/codex")
+        func facts(_ activity: [ToolActivity]) -> BarrierFacts {
+            let sample = AppSample(config: nil, configLoadError: nil,
+                                   snapshot: DashboardSnapshot(folders: [], activity: activity, launchTools: [], events: [], accent: .protected),
+                                   rootInstalled: false, rootRunning: false, userWatcherRunning: false, rootConfigOutOfDate: false,
+                                   autostartEnabled: false, logPath: "")
+            return AppModel.barrierFacts(sample, browserBlockedFileCount: 0)
+        }
+        let allowed = facts([ToolActivity(tool: codex, processes: [process], verdict: .allowed)])
+        XCTAssertEqual(allowed.runningShort, "Codex allowed")
+        XCTAssertEqual(allowed.runningNow, "Codex · allowed")
+        let both = facts([ToolActivity(tool: codex, processes: [process], verdict: .allowed),
+                          ToolActivity(tool: claude, processes: [process], verdict: .denied)])
+        XCTAssertEqual(both.runningShort, "Claude Code denied", "a denied tool is named first")
+        XCTAssertEqual(both.runningNow, "Claude Code · denied by kernel")
+        XCTAssertNil(facts([ToolActivity(tool: claude, processes: [], verdict: .notRunning)]).runningShort)
+    }
+
+    private static let emptySample = AppSample(config: nil, configLoadError: nil,
+                                               snapshot: DashboardSnapshot(folders: [], activity: [], launchTools: [], events: [], accent: .protected),
+                                               rootInstalled: false, rootRunning: false, userWatcherRunning: false, rootConfigOutOfDate: false,
+                                               autostartEnabled: false, logPath: "")
+
     func testTimeLockFiresOnRelaunchAndReadsAsOpenedAutomatically() async throws {
         let key = try await createKey()
         try await store.moveIn(sourcePath: try makeSource("Letter"), policy: .ownerOnly(.edit))

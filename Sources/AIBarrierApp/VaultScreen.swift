@@ -143,7 +143,7 @@ struct VaultRow: View {
             }
             return StateLabel(state: .sealed, text: "Sealed")
         case .open(let mode, let resealsAt):
-            return StateLabel(state: .open, text: mode.openedLabel, note: resealsAt.map { "\(Formatters.remaining($0, now: now)) left" } ?? "until quit")
+            return StateLabel(state: .open, text: mode.openedLabel, note: resealsAt.map { "\(Formatters.remaining($0, now: now)) left" } ?? (item.sealsWhenAppQuits ? "until quit" : "until sealed"))
         case .timeLocked(let opensAt):
             return StateLabel(state: .timed, text: "Sealed until \(Formatters.shortDay(opensAt))", note: Formatters.remaining(opensAt, now: now))
         case .refused(let reason):
@@ -203,7 +203,7 @@ struct VaultInspector<Store: VaultPresentable>: View {
     @ViewBuilder private var hero: some View {
         switch item.state {
         case .open(let mode, let resealsAt):
-            HeroLight(state: .open, title: mode.openedLabel, subtitle: resealsAt.map { "Reseals in \(Formatters.countdown($0, now: now)), or when you close it" } ?? "Reseals when this app quits, or when you close it")
+            HeroLight(state: .open, title: mode.openedLabel, subtitle: resealsAt.map { "Reseals in \(Formatters.countdown($0, now: now)), or when you close it" } ?? (item.sealsWhenAppQuits ? "Reseals when this app quits, or when you close it" : "Stays open until you seal it"))
         case .sealed:
             HeroLight(state: .sealed, title: "Sealed", subtitle: item.isOwnerKey ? "AI can never read it" : "No plain copy exists")
         case .timeLocked(let opensAt):

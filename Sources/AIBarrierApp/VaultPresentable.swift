@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import AIBarrierKit
 
 // The contract between the vault screens (this target) and the vault model (AIBarrierKit's
 // `VaultStore`). Read this file, not the views.
@@ -34,7 +35,8 @@ enum VaultEntryState: Equatable {
     /// time-lock has ended (its `policy.timeLock?.openedAt` is then set).
     case sealed
     /// Unsealed for a window; plaintext exists right now at `VaultEntry.mountPath`. `resealsAt`
-    /// is nil for a session with no idle window ("until this app quits" / `--idle 0`).
+    /// is nil for a session with no idle window ("until this app quits" / `--idle 0`);
+    /// `VaultEntry.sealsWhenAppQuits` tells the two apart.
     case open(mode: VaultAccessMode, resealsAt: Date?)
     /// Sealed by the clock: opens at `opensAt` whether or not anyone is here.
     case timeLocked(opensAt: Date)
@@ -144,6 +146,10 @@ struct VaultEntry: Identifiable, Equatable {
     var originalPath: String = ""
     /// Most recent first.
     var recent: [VaultLogEntry] = []
+    /// This app process opened it "until this app quits" and seals it when it terminates. False
+    /// for any other session with no idle window (a CLI `--idle 0`, or one left behind by an app
+    /// that crashed): those stay open until someone seals them.
+    var sealsWhenAppQuits = false
 
     var isOwnerKey: Bool { kind == .ownerKey }
     var isTimeLocked: Bool { policy.timeLock != nil }
@@ -164,9 +170,29 @@ struct OwnerKeyStatus: Equatable {
 /// What the Barrier section beneath the vault reports into the inspector: the M1–M7 facts.
 struct BarrierFacts: Equatable {
     var blockedToolCount: Int
-    /// "Claude Code · denied by kernel" or nil when nothing catalogued is running.
-    var runningNow: String?
+    /// The catalogued tool with processes right now, or nil when none is running.
+    var runningTool: String? = nil
+    /// That tool's effective verdict on the protected folders.
+    var runningVerdict: KernelVerdict? = nil
     var browserBlockedFileCount: Int
+
+    /// "Claude Code · denied by kernel" or nil when nothing catalogued is running.
+    var runningNow: String? {
+        runningTool.map { "\($0) · \(runningVerdict.map(BarrierFacts.sentence) ?? "not running")" }
+    }
+
+    /// The menu bar's short form: "Claude Code denied", "Codex allowed", never a verdict it was not given.
+    var runningShort: String? {
+        runningTool.map { "\($0) \(runningVerdict == .denied ? "denied" : runningVerdict == .allowed ? "allowed" : "not running")" }
+    }
+
+    static func sentence(_ verdict: KernelVerdict) -> String {
+        switch verdict {
+        case .denied: "denied by kernel"
+        case .allowed: "allowed"
+        case .notRunning: "not running"
+        }
+    }
 }
 
 enum OpenWindow: Int, CaseIterable, Equatable {
@@ -259,7 +285,7 @@ final class PreviewVaultStore: VaultPresentable {
 
     init(items: [VaultEntry] = PreviewVaultStore.sampleItems(),
          ownerKey: OwnerKeyStatus? = OwnerKeyStatus(setAt: Formatters.date(2026, 9, 4, 9, 0)),
-         barrier: BarrierFacts = BarrierFacts(blockedToolCount: 13, runningNow: "Claude Code · denied by kernel", browserBlockedFileCount: 6)) {
+         barrier: BarrierFacts = BarrierFacts(blockedToolCount: 13, runningTool: "Claude Code", runningVerdict: .denied, browserBlockedFileCount: 6)) {
         self.items = items
         self.ownerKey = ownerKey
         self.barrier = barrier
@@ -342,6 +368,7 @@ final class PreviewVaultStore: VaultPresentable {
         try requireKey(ownerKey)
         update(id) { item in
             item.state = .open(mode: mode, resealsAt: window == .untilQuit ? nil : Date().addingTimeInterval(TimeInterval(window.rawValue * 60)))
+            item.sealsWhenAppQuits = window == .untilQuit
             item.lastOpened = Date()
             item.recent.insert(VaultLogEntry(time: Date(), title: mode.openedLabel, detail: "with the owner key"), at: 0)
         }
@@ -350,6 +377,7 @@ final class PreviewVaultStore: VaultPresentable {
     func seal(id: VaultEntry.ID) async throws {
         update(id) { item in
             item.state = item.policy.timeLock.flatMap { $0.isArmed ? .timeLocked(opensAt: $0.opensAt) : nil } ?? .sealed
+            item.sealsWhenAppQuits = false
             item.recent.insert(VaultLogEntry(time: Date(), title: "Sealed", detail: "by you"), at: 0)
         }
     }

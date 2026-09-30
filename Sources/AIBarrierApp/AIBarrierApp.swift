@@ -40,6 +40,8 @@ struct AIBarrierMenuBarApp: App {
             Group {
                 if let configError = model.configLoadError {
                     ConfigErrorView(message: configError)
+                } else if let problem = model.vaultStoreProblem {
+                    VaultStoreProblemView(model: model, message: problem)
                 } else if model.needsOwnerKeySetup {
                     // Before anything else, including the folder onboarding: the key comes first.
                     OwnerKeySetupView(model: model, store: model.vault) { model.select(.vault) }
@@ -186,7 +188,7 @@ struct MenuBarPopover<Store: VaultPresentable>: View {
     private func detail(_ item: VaultEntry) -> String {
         switch item.state {
         case .open(let mode, let resealsAt):
-            return resealsAt.map { "\(mode.openedLabel) · reseals in \(Formatters.countdown($0, now: now))" } ?? "\(mode.openedLabel) · until this app quits"
+            return resealsAt.map { "\(mode.openedLabel) · reseals in \(Formatters.countdown($0, now: now))" } ?? "\(mode.openedLabel) · \(item.sealsWhenAppQuits ? "until this app quits" : "until sealed by hand")"
         case .timeLocked(let opensAt):
             let regardless = item.policy.access == nil ? " · regardless" : ""
             return "Opens \(Formatters.dayTime(opensAt)) · \(Formatters.remaining(opensAt, now: now))\(regardless)"
@@ -215,8 +217,8 @@ struct MenuBarPopover<Store: VaultPresentable>: View {
 
     private var barrierLine: String {
         var line = "\(store.barrier.blockedToolCount) AI tool\(store.barrier.blockedToolCount == 1 ? "" : "s") blocked"
-        if let running = store.barrier.runningNow?.components(separatedBy: " · ").first {
-            line += " · \(running) denied"
+        if let running = store.barrier.runningShort {
+            line += " · \(running)"
         }
         return line
     }
@@ -234,6 +236,28 @@ private struct ConfigErrorView: View {
             Text(message).font(Theme.Typography.body).foregroundStyle(Theme.Ink.ink2).multilineTextAlignment(.center).textSelection(.enabled)
             Text("\(Brand.name) will not overwrite this file. Repair it in Terminal, then reopen or wait for the app to reload it.")
                 .font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink3).multilineTextAlignment(.center)
+        }
+        .padding(40).frame(maxWidth: 620)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.Surface.canvas).foregroundStyle(Theme.Ink.ink1)
+    }
+}
+
+/// The vault store cannot be read as it was left: never an invitation to create a new owner key,
+/// which would start over on top of the images the registry should account for.
+private struct VaultStoreProblemView: View {
+    @ObservedObject var model: AppModel
+    let message: String
+
+    var body: some View {
+        VStack(spacing: Theme.Space.x16) {
+            StatusLight(state: .alert, size: 14)
+            Text("The vault needs attention").font(Theme.Typography.heading).tracking(Theme.Typography.headingTracking)
+            Text(message).font(Theme.Typography.body).foregroundStyle(Theme.Ink.ink2).multilineTextAlignment(.center).textSelection(.enabled)
+            Text("\(Brand.name) will not create a new owner key over it. Anything still mounted can be sealed now; `ai-barrier doctor` reports the same problem.")
+                .font(Theme.Typography.meta).foregroundStyle(Theme.Ink.ink3).multilineTextAlignment(.center)
+            Button("Seal everything") { model.vaultAction("Sealing everything…") { try await model.vault.sealEverything() } }
+                .buttonStyle(.primaryFill).disabled(model.busy)
         }
         .padding(40).frame(maxWidth: 620)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

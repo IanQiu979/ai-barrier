@@ -1198,3 +1198,13 @@ timer alone. Each distinct binary that reads the keychain item (Homebrew CLI, th
 copy) is a separate keychain client and may be asked once. Legacy M2 images can only be rewrapped
 by typing the recovery key printed at their creation: the v1 wrap needs the Secure Enclave and a
 fingerprint, and that path was deleted rather than kept alongside.
+
+**Open limitation: "until this app quits" is only as durable as the app process.** The app opens
+such an item as an ordinary idle-0 session (the Kit's "until sealed by hand") and remembers in
+memory that it owns it; `applicationWillTerminate` seals it (proven end to end by
+`scripts/acceptance-m8-app.sh` step 8). If the app crashes, is force-quit or is killed before
+that notification, the image stays mounted and nothing reseals it — no idle timer, no `tick` —
+until someone presses Seal (or Seal everything, or `ai-barrier vault seal`). The relaunched app
+no longer claims it will seal on quit: it shows such a session as "until sealed by hand", the
+same as a CLI `vault open --idle 0`. Durable session ownership (an owner marker on the session
+that a relaunch or the watcher can reclaim) belongs to the Kit/daemon boundary and is not built.

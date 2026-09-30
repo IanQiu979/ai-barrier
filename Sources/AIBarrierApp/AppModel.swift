@@ -76,7 +76,10 @@ final class AppModel: ObservableObject {
     var needsOnboarding: Bool { config == nil && configLoadError == nil }
     /// The first launch goes straight into owner-key setup: the key is the first thing the
     /// barrier seals and everything in the vault is wrapped to it.
-    var needsOwnerKeySetup: Bool { vault.ownerKey == nil }
+    var needsOwnerKeySetup: Bool { vault.ownerKey == nil && vault.storeProblem == nil }
+    /// A registry that does not decode, or one that is gone while images or mount points remain:
+    /// the window shows it lit red instead of offering to start over with a new owner key.
+    var vaultStoreProblem: String? { vault.storeProblem }
 
     func select(_ section: AppSection) {
         self.section = section
@@ -117,10 +120,10 @@ final class AppModel: ObservableObject {
         sampling = true
         defer { sampling = false }
         let sampler = self.sampler
-        let sample = await Task.detached(priority: .utility) { sampler.sample() }.value
+        let (sample, browserFiles) = await Task.detached(priority: .utility) { (sampler.sample(), AppModel.browserBlockedFileCount()) }.value
         apply(sample)
         vault.configure(config: sample.config)
-        vault.barrier = AppModel.barrierFacts(sample)
+        vault.barrier = AppModel.barrierFacts(sample, browserBlockedFileCount: browserFiles)
         await vault.refresh()
         if let config = sample.config {
             let legacy = await Task.detached(priority: .utility) { VaultStore.legacyFolderVaults(config: config) }.value
@@ -130,19 +133,20 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// The M1–M7 facts the inspector shows beside an open item.
-    static func barrierFacts(_ sample: AppSample) -> BarrierFacts {
+    /// The M1–M7 facts the inspector and the menu bar show. A running tool the kernel is
+    /// denying is named first; otherwise the first catalogued tool with processes, with its own
+    /// verdict, so an allowed tool is never reported as denied.
+    nonisolated static func barrierFacts(_ sample: AppSample, browserBlockedFileCount: Int) -> BarrierFacts {
         let blocked = sample.config?.tools.filter { $0.mode == .block }.count ?? 0
-        let running = sample.snapshot.activity.first { !$0.processes.isEmpty }
-        let verdict: String? = running.map {
-            switch $0.verdict {
-            case .denied: "denied by kernel"
-            case .allowed: "allowed"
-            case .notRunning: "not running"
-            }
-        }
-        let files = (try? BrowserHashManifest.load())?.blockedHashes.count ?? 0
-        return BarrierFacts(blockedToolCount: blocked, runningNow: running.map { "\($0.tool.name) · \(verdict ?? "")" }, browserBlockedFileCount: files)
+        let active = sample.snapshot.activity.filter { !$0.processes.isEmpty }
+        let running = active.first { $0.verdict == .denied } ?? active.first
+        return BarrierFacts(blockedToolCount: blocked, runningTool: running?.tool.name, runningVerdict: running?.verdict,
+                            browserBlockedFileCount: browserBlockedFileCount)
+    }
+
+    /// Decodes the whole browser manifest, which grows with every hashed file: never on the main actor.
+    nonisolated static func browserBlockedFileCount() -> Int {
+        (try? BrowserHashManifest.load())?.blockedHashes.count ?? 0
     }
 
     /// A move in or out changed the watched-folder list; a running user watcher keeps the list

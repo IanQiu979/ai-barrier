@@ -15,8 +15,11 @@ import AIBarrierKit
 final class LiveVaultStore: VaultPresentable {
     @Published private(set) var items: [VaultEntry] = []
     @Published private(set) var ownerKey: OwnerKeyStatus?
-    @Published var barrier = BarrierFacts(blockedToolCount: 0, runningNow: nil, browserBlockedFileCount: 0)
+    @Published var barrier = BarrierFacts(blockedToolCount: 0, browserBlockedFileCount: 0)
     @Published private(set) var activity: [VaultLogEntry] = []
+    /// Why this store cannot be trusted to start over: its registry does not decode, or it is
+    /// gone while item images or mount points remain. nil for a healthy or brand-new store.
+    @Published private(set) var storeProblem: String?
     let isSampleData = false
 
     let store: AIBarrierKit.VaultStore
@@ -55,7 +58,7 @@ final class LiveVaultStore: VaultPresentable {
                                              removeWatch: { try controller.removeFolder(path: $0) })
             addWatch = { try controller.addFolder(path: $0, mode: .openUntilAI) }
         }
-        apply(store.registry())
+        apply(store.registry(), problem: LiveVaultStore.problem(of: store))
         quitObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.sealUntilQuitSessions() }
         }
@@ -82,14 +85,21 @@ final class LiveVaultStore: VaultPresentable {
     /// no watcher runs; the watcher does the same under the same lock.
     func refresh() async {
         let store = self.store, now = clock()
-        let registry = await Task.detached(priority: .utility) { () -> VaultRegistry in
+        let (registry, problem) = await Task.detached(priority: .utility) { () -> (VaultRegistry, String?) in
             if let due = store.nextDeadline(), due <= now { _ = store.tick() }
-            return store.registry()
+            return (store.registry(), LiveVaultStore.problem(of: store))
         }.value
-        apply(registry)
+        apply(registry, problem: problem)
     }
 
-    private func apply(_ registry: VaultRegistry) {
+    /// The same two tampering readings `tick` and `doctor` report, in the same words.
+    nonisolated static func problem(of store: AIBarrierKit.VaultStore) -> String? {
+        if store.registryCorrupt { return "\(store.registryPath) does not decode; nothing is overwritten — restore it from a backup" }
+        return store.missingRegistryTampering
+    }
+
+    private func apply(_ registry: VaultRegistry, problem: String?) {
+        untilQuit.formIntersection(registry.items.filter { $0.session?.idleMinutes == 0 }.map(\.id))
         let now = clock()
         let trail = Array(registry.activity.reversed())
         let key = registry.ownerKey.map { OwnerKeyStatus(setAt: $0.createdAt) }
@@ -105,6 +115,7 @@ final class LiveVaultStore: VaultPresentable {
         if entries != items { items = entries }
         if key != ownerKey { ownerKey = key }
         if whole != activity { activity = whole }
+        if problem != storeProblem { storeProblem = problem }
     }
 
     static let ownerKeyEntryID = "owner-key"
@@ -127,7 +138,7 @@ final class LiveVaultStore: VaultPresentable {
         return VaultEntry(id: item.id, name: item.name, kind: item.kind == .folder ? .folder : .file, sizeBytes: item.bytes,
                           itemCount: item.kind == .folder ? item.entries : nil, policy: policy, state: state, lastOpened: item.lastOpenedAt,
                           mountPath: PathDisplay.abbreviate(item.session?.mountpoint ?? store.openDir + "/" + item.name),
-                          originalPath: item.originalPath, recent: recent)
+                          originalPath: item.originalPath, recent: recent, sealsWhenAppQuits: untilQuit.contains(item.id))
     }
 
     static func mode(_ access: VaultAccess) -> VaultAccessMode { access == .edit ? .edit : .view }
@@ -197,6 +208,8 @@ final class LiveVaultStore: VaultPresentable {
     // MARK: Owner key
 
     func generateOwnerKey() async throws -> String {
+        let store = self.store
+        try await offMain { if let problem = LiveVaultStore.problem(of: store) { throw BarrierError.message(problem) } }
         let key = OwnerKey.generate()
         pendingKey = key
         return key.characters
@@ -205,7 +218,10 @@ final class LiveVaultStore: VaultPresentable {
     func commitOwnerKey() async throws {
         guard let key = pendingKey else { throw VaultUIError.noKeyGenerated }
         let store = self.store
-        try await offMain { try store.createOwnerKey(using: key) }
+        try await offMain {
+            if let problem = LiveVaultStore.problem(of: store) { throw BarrierError.message(problem) }
+            try store.createOwnerKey(using: key)
+        }
         pendingKey = nil
         await refresh()
     }
