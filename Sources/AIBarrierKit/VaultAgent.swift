@@ -58,6 +58,9 @@ public final class VaultAgent {
     public var offenders: () -> [String] = { [] }
     public var now: () -> Date = Date.init
     public var statusPath: String?
+    /// Where the store will appear; watched while it is absent so its registry's first write
+    /// wakes the agent even when the directory itself already existed.
+    public var storeDir: String?
     public var version = BarrierVersion.current
     /// A store with nothing open and no deadline sooner: how often to re-check for tampering.
     public var idlePoll: TimeInterval = 300
@@ -89,6 +92,7 @@ public final class VaultAgent {
     public convenience init(sink: EventSink, stateDir: String = Paths.stateDir) {
         let dir = stateDir + "/vault"
         self.init(sink: sink, store: { VaultStore.liveIfPresent(dir: dir) }, statusPath: Paths.vaultAgentStatusPath(stateDir: stateDir))
+        storeDir = dir
     }
 
     /// Late enough past the planned wake that the Mac must have slept in between.
@@ -231,6 +235,9 @@ public final class VaultAgent {
                 // Drain the burst a single registry write produces before ticking once.
                 _ = wake.wait(wallTimeout: .now() + debounce)
                 if let later = takeReason(), later.hasPrefix("wake") { reason = later }
+                // With no store the state dir is watched, and the agent's own status write lands
+                // there: only a store that has actually appeared is worth a pass.
+                if reason.hasPrefix("change under"), !plan.storeExists, store() == nil { continue }
             }
             if stopFlag() || shouldStop { break }
             plan = pass(reason: reason)
@@ -242,11 +249,13 @@ public final class VaultAgent {
     }
 
     /// The directories whose change should wake a pass: the store and its two subtrees when they
-    /// exist, else the state dir so the store's creation is noticed.
+    /// exist, else the state dir and the store dir so the store's creation is noticed.
     func watchedDirectories() -> [String] {
         guard let s = store() else {
             let parent = statusPath.map { ($0 as NSString).deletingLastPathComponent } ?? Paths.stateDir
-            return [parent].filter(Paths.isDirectory)
+            var dirs = [parent]
+            if let d = storeDir, d != parent { dirs.append(d) }
+            return dirs.filter(Paths.isDirectory)
         }
         return [s.dir, s.itemsDir, s.openDir].filter(Paths.isDirectory)
     }

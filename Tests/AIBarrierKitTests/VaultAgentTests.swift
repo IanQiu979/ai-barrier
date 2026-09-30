@@ -238,6 +238,35 @@ final class VaultAgentTests: VaultStoreTestCase {
         XCTAssertEqual(kinds("vault-agent-start").count, 1); XCTAssertEqual(kinds("vault-agent-stop").count, 1)
     }
 
+    func testWithNoStoreTheAgentsOwnStatusWriteNeverWakesItButTheStoreAppearingDoes() throws {
+        try FileManager.default.createDirectory(atPath: store.dir, withIntermediateDirectories: true)
+        agent.now = Date.init
+        agent.storeDir = store.dir
+        agent.absentPoll = 0.5
+        agent.idlePoll = 3600
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread { [agent] in agent!.run(handleSignals: false); done.signal() }
+        thread.start()
+        defer { agent.requestStop(); _ = done.wait(timeout: .now() + 5) }
+        // Two absent-store polls write the status file into the watched state dir; a self-woken
+        // agent would pass every debounce (~3 per second) instead of once per poll.
+        usleep(2_000_000)
+        let passes = agent.passes
+        XCTAssertGreaterThanOrEqual(passes, 2, "the absent-store poll still runs")
+        XCTAssertLessThanOrEqual(passes, 6, "own status writes must not wake the agent")
+        XCTAssertNotEqual(VaultAgent.Status.load(path: statusPath)?.lastReason.hasPrefix("change under"), true)
+
+        agent.absentPoll = 3600
+        usleep(700_000)
+        let before = agent.passes
+        _ = try store.createOwnerKey()
+        let deadline = Date().addingTimeInterval(5)
+        while VaultAgent.Status.load(path: statusPath)?.storeExists != true && Date() < deadline { usleep(10_000) }
+        XCTAssertGreaterThan(agent.passes, before)
+        XCTAssertEqual(VaultAgent.Status.load(path: statusPath)?.storeExists, true, "the store's creation is noticed without waiting out the poll")
+        XCTAssertEqual(VaultAgent.Status.load(path: statusPath)?.lastReason.hasPrefix("change under"), true)
+    }
+
     // MARK: Doctor and the LaunchAgent
 
     func testDoctorReportsInstallStateAndLastRun() throws {

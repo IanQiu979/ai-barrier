@@ -121,9 +121,9 @@ check "doctor: a store without an agent is a WARN naming the install" '$G -q "\[
 
 say "5. The terminal guard: a fake catalogued agent above the shell"
 check "from a plain shell, activity answers" '"$B" vault activity --n 1 >/dev/null 2>&1'
-check "under the fake agent, activity is refused with one line, exit 1" '! "$SCRATCH/$FAKE" "$B" vault activity 2>"$SCRATCH/refused.err"; [ "$(wc -l < "$SCRATCH/refused.err")" -eq 1 ] && $G -q "refused — AI tool in caller lineage: Fake Agent" "$SCRATCH/refused.err"'
+check "under the fake agent, activity is refused with one line, exit 1" '"$SCRATCH/$FAKE" "$B" vault activity 2>"$SCRATCH/refused.err"; [ $? -eq 1 ] && [ "$(wc -l < "$SCRATCH/refused.err")" -eq 1 ] && $G -q "refused — AI tool in caller lineage: Fake Agent" "$SCRATCH/refused.err"'
 check "the refusal is in the trail" '"$B" vault activity --n 3 | $G -q "vault-refused refused — AI tool in caller lineage: Fake Agent"'
-check "under the fake agent, seal / move-in / timelock / agent status / key show are refused" 'for v in "seal --all" "move-in $SCRATCH/src/Idle -y" "timelock Clock --until 30d" "agent status" "key status"; do "$SCRATCH/$FAKE" "$B" vault $v </dev/null >/dev/null 2>&1 && exit 1; done; true'
+check "under the fake agent, seal / move-in / timelock / agent status / key show are refused" '(for v in "seal --all" "move-in $SCRATCH/src/Idle -y" "timelock Clock --until 30d" "agent status" "key status"; do "$SCRATCH/$FAKE" "$B" vault $v </dev/null >/dev/null 2>&1 && exit 1; done; exit 0)'
 check "under the fake agent, list still answers" '"$SCRATCH/$FAKE" "$B" vault list | $G -q "Owner key"'
 check "under the fake agent, status (M2 folder verb) still answers" '"$SCRATCH/$FAKE" "$B" vault status >/dev/null 2>&1'
 check "a bogus --config does not empty the catalog (the built-in one still names claude)" 'CLAUDECODE=1 "$B" vault activity --config /nonexistent 2>&1 | $G -q "refused — AI tool in caller lineage: Claude Code"'
