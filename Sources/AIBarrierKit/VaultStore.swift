@@ -266,9 +266,12 @@ public struct SystemKeychain: VaultKeychain {
     }
 }
 
+#if DEBUG
 /// Scratch runs only (`AI_BARRIER_VAULT_KEYCHAIN_FILE=<path>`): the store secret in a mode-600
 /// file instead of the login keychain, so an acceptance script or a demo against a scratch
 /// `AI_BARRIER_HOME` never adds an item to the captain's keychain or prompts. Never the default.
+/// Debug builds only: a release binary does not know the variable, so the store secret of a
+/// shipped build is always the login keychain item (`scripts/check-proof-hooks.sh`, FINDINGS §21.2).
 public struct FileKeychain: VaultKeychain {
     public let path: String
     public init(path: String) { self.path = path }
@@ -284,6 +287,7 @@ public struct FileKeychain: VaultKeychain {
     }
     public func deleteStoreSecret() throws { try? FileManager.default.removeItem(atPath: path) }
 }
+#endif
 
 /// Image lifecycle, so the many policy/state tests need no hdiutil while a few integration tests
 /// prove the real thing.
@@ -362,7 +366,11 @@ public final class VaultStore {
 
     public init(dir: String = Paths.vaultDir, keychain: VaultKeychain? = nil, images: VaultImageBackend = .live) {
         self.dir = dir
+        #if DEBUG
         self.keychain = keychain ?? FileKeychain.fromEnvironment ?? SystemKeychain(storeDir: dir)
+        #else
+        self.keychain = keychain ?? SystemKeychain(storeDir: dir)
+        #endif
         self.images = images
     }
 

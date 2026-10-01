@@ -215,7 +215,8 @@ Denied attempts (sandboxed tool, or the lock) are logged too, without a banner. 
 `close`, …) are not reported.
 
 `scripts/acceptance-m1.sh` proves all of this on your Mac with a throwaway daemon under a scratch
-root (`--system-root`), then removes it.
+root (`--system-root`, which only a debug build has, so the script runs the debug CLI), then
+removes it.
 
 ### The AI user (M3): deny by construction
 
@@ -311,12 +312,14 @@ install records `launcher restore` needs, and the `vault/` store: `registry.json
 `items/<id>.sparsebundle` per item, built under `staging/` during a move-in, `open/<name>` mount
 points). The vault's *store secret* — what
 lets a time-lock-only item open without a human once its date has passed — is one generic-password
-item in the login keychain (`dev.ai-barrier.vault`); `AI_BARRIER_VAULT_KEYCHAIN_FILE=<path>` puts
-it in a mode-600 file instead, for scratch runs and acceptance scripts only. Back up
+item in the login keychain (`dev.ai-barrier.vault`); in debug builds only,
+`AI_BARRIER_VAULT_KEYCHAIN_FILE=<path>` puts it in a mode-600 file instead, for scratch runs and
+acceptance scripts (a release build does not know the variable). Back up
 `~/.ai-barrier/vault/` yourself: Time Machine skips the images, and the owner key alone opens
-nothing without the registry's wrapped material. `--system-root <dir>` /
+nothing without the registry's wrapped material. In debug builds only, `--system-root <dir>` /
 `AI_BARRIER_SYSTEM_ROOT` prefixes every system-install path and suffixes the launchd labels with
-`.harness`; it exists for `scripts/acceptance-m1.sh`, not for real installs.
+`.harness`; it exists for `scripts/acceptance-m1.sh`, not for real installs, and a release build
+does not know either.
 
 ## Config
 

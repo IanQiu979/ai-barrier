@@ -43,8 +43,13 @@ func parse(_ args: [String]) -> Options {
         if a == "--" { o.passthrough = Array(args[(i + 1)...]); break }
         if a.hasPrefix("--") {
             let name = String(a.dropFirst(2))
-            let valued = ["config", "folder", "tool", "ignore-pid", "action", "system-root", "user", "log", "for", "image", "size", "session", "name", "extension", "native-host-dir",
-                          "owner-only", "time-lock", "until", "to", "idle", "n", "item"]
+            #if DEBUG
+            let harness = ["system-root"]   // the root-mode harness (scripts/acceptance-m1.sh); never in a release build
+            #else
+            let harness: [String] = []
+            #endif
+            let valued = ["config", "folder", "tool", "ignore-pid", "action", "user", "log", "for", "image", "size", "session", "name", "extension", "native-host-dir",
+                          "owner-only", "time-lock", "until", "to", "idle", "n", "item"] + harness
             if valued.contains(name), i + 1 < args.count {
                 if name == "ignore-pid" { o.values[name] = (o.values[name].map { $0 + "," } ?? "") + args[i + 1] }
                 else { o.values[name] = args[i + 1] }
@@ -59,11 +64,13 @@ func parse(_ args: [String]) -> Options {
         i += 1
     }
     o.configPath = o.values["config"].map { Paths.expand($0) }
+    #if DEBUG
     if let r = o.values["system-root"] { setenv("AI_BARRIER_SYSTEM_ROOT", Paths.expand(r), 1) }
+    #endif
     return o
 }
 
-/// The real system layout, or the harness one (`--system-root` / `AI_BARRIER_SYSTEM_ROOT`).
+/// The real system layout, or (debug builds only) the harness one (`--system-root` / `AI_BARRIER_SYSTEM_ROOT`).
 var systemLayout: SystemLayout { SystemLayout.current }
 
 /// The captain's config: `--config`, else `AI_BARRIER_CONFIG`, else the stock path in *their* home

@@ -11,10 +11,11 @@ import Foundation
 ///     /var/log/ai-barrier/watch.log                        launchd stdout/stderr of the daemon
 ///     ~/Library/LaunchAgents/dev.ai-barrier.notify.plist   per-user helper that posts the daemon's banners
 ///
-/// `AI_BARRIER_SYSTEM_ROOT` (or `--system-root`) prefixes all of it and suffixes the launchd
-/// labels, so the acceptance script can install a throwaway daemon under a scratch directory and
-/// remove it without ever touching the real locations. That is a test harness, not a hardened
-/// layout: the scratch parents are user-owned.
+/// In debug builds only, `AI_BARRIER_SYSTEM_ROOT` (or `--system-root`) prefixes all of it and
+/// suffixes the launchd labels, so the acceptance script can install a throwaway daemon under a
+/// scratch directory and remove it without ever touching the real locations. That is a test
+/// harness, not a hardened layout: the scratch parents are user-owned. A release binary does not
+/// know the variable or the flag (`scripts/check-proof-hooks.sh`, FINDINGS §21.2).
 public struct SystemLayout: Equatable {
     public var root: String
     public var labelSuffix: String
@@ -24,6 +25,7 @@ public struct SystemLayout: Equatable {
         self.labelSuffix = labelSuffix
     }
 
+    #if DEBUG
     public static let harnessSuffix = ".harness"
 
     /// The real layout, or the harness one when `AI_BARRIER_SYSTEM_ROOT` is set.
@@ -32,6 +34,10 @@ public struct SystemLayout: Equatable {
         return SystemLayout()
     }
     public static func harness(root: String) -> SystemLayout { SystemLayout(root: Paths.expand(root), labelSuffix: harnessSuffix) }
+    #else
+    /// The real layout: a release build has no harness root.
+    public static var current: SystemLayout { SystemLayout() }
+    #endif
     public var isHarness: Bool { !root.isEmpty }
 
     public var daemonLabel: String { "dev.ai-barrier.watch" + labelSuffix }

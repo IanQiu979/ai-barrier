@@ -9,7 +9,8 @@
 #
 # Since M8 the owner key replaced Touch ID: `vault create` prints it once and `vault open` reads
 # it from stdin. The store secret goes to a scratch file (AI_BARRIER_VAULT_KEYCHAIN_FILE), never
-# the login keychain.
+# the login keychain — a variable only a DEBUG build knows, so this runs the debug CLI and refuses
+# a binary without it (scripts/check-proof-hooks.sh).
 set -u
 CURSOR=0
 for a in "$@"; do case "$a" in --real-cursor) CURSOR=1;; --touch-id) echo "--touch-id is gone: the owner key replaced Touch ID in M8"; exit 2;; *) echo "unknown flag $a"; exit 2;; esac; done
@@ -31,8 +32,10 @@ cleanup() {
 trap cleanup EXIT
 
 say "Building"
-(cd "$ROOT" && swift build -c release 2>&1 | tail -1) || exit 1
-B="$ROOT/.build/release/ai-barrier"
+(cd "$ROOT" && swift build --product ai-barrier 2>&1 | tail -1) || exit 1
+B="$ROOT/.build/debug/ai-barrier"
+"$ROOT/scripts/check-proof-hooks.sh" --present "$B" keychain-file >/dev/null 2>&1 || {
+  echo "$B has no file keychain and would write the scratch store's secret to the login keychain; it must be a debug build"; exit 2; }
 
 say "Scratch config at $SCRATCH (one fake tool; the real catalog is not used)"
 FAKE="aibfake$$"; printf '#include <unistd.h>\n#include <stdlib.h>\nint main(int c,char**v){sleep(atoi(v[1]));return 0;}\n' > "$SCRATCH/fake.c"; cc -o "$SCRATCH/$FAKE" "$SCRATCH/fake.c" || exit 1

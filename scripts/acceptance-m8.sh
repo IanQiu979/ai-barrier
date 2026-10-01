@@ -3,6 +3,9 @@
 # HARNESS-labelled LaunchAgent (`dev.ai-barrier.vault.harness`, plist under the scratch root, never
 # ~/Library/LaunchAgents). No sudo, no focus, nothing published. The real store, the real agent
 # and the login keychain are never touched (AI_BARRIER_HOME, AI_BARRIER_VAULT_KEYCHAIN_FILE).
+# The file keychain and the harness label (AI_BARRIER_SYSTEM_ROOT) exist only in DEBUG builds, so
+# this runs the debug CLI and refuses a binary without them (scripts/check-proof-hooks.sh): a
+# release one would write the login keychain and install the real `dev.ai-barrier.vault` agent.
 # Cleans up on exit: boots the harness agent out, detaches any scratch image, removes the tree.
 #
 #   scripts/acceptance-m8.sh          run from a terminal no AI tool started (the guard refuses the
@@ -42,8 +45,10 @@ cleanup() {
 trap cleanup EXIT
 
 say "Building"
-(cd "$ROOT" && swift build -c release 2>&1 | tail -1) || exit 1
-B="$ROOT/.build/release/ai-barrier"
+(cd "$ROOT" && swift build --product ai-barrier 2>&1 | tail -1) || exit 1
+B="$ROOT/.build/debug/ai-barrier"
+"$ROOT/scripts/check-proof-hooks.sh" --present "$B" keychain-file system-root >/dev/null 2>&1 || {
+  echo "$B has no file keychain or harness layout and would touch the login keychain and the real agent label; it must be a debug build"; exit 2; }
 mkdir -p "$AI_BARRIER_HOME" "$SCRATCH/src/Clock" "$SCRATCH/src/Both" "$SCRATCH/src/Idle"
 echo clock > "$SCRATCH/src/Clock/c.txt"; echo both > "$SCRATCH/src/Both/b.txt"; echo idle > "$SCRATCH/src/Idle/i.txt"
 

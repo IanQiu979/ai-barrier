@@ -55,15 +55,20 @@ jobs:
         run: |
           swift test
           scripts/package-release.sh --version "$VERSION" --output dist
-      # `swift test` runs the debug configuration, where the `--prove-vault` test harness exists;
-      # the archive is release, where it must not. Inspect the app binary that is about to ship.
-      - name: Verify the shipped app has no --prove-vault harness
+      # `swift test` runs the debug configuration, where the test-harness seams exist (the app's
+      # `--prove-vault`, the `AI_BARRIER_VAULT_KEYCHAIN_FILE` file keychain, `AI_BARRIER_SYSTEM_ROOT`
+      # and the CLI's `--system-root`); the archives are release, where they must not. Inspect
+      # every binary in both archives that are about to ship.
+      - name: Verify the shipped binaries carry no test-harness seams
         env:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
           shipped=$(mktemp -d)
           tar -xzf "dist/ai-barrier-app-$VERSION-darwin-${{ matrix.arch }}.tar.gz" -C "$shipped"
-          scripts/check-proof-hooks.sh --absent "$shipped/AI Barrier.app/Contents/MacOS/AI Barrier"
+          tar -xzf "dist/ai-barrier-$VERSION-darwin-${{ matrix.arch }}.tar.gz" -C "$shipped"
+          app="$shipped/AI Barrier.app/Contents/MacOS"
+          scripts/check-proof-hooks.sh --absent "$app/AI Barrier" "$app/ai-barrier" "$app/ai-barrier-launcher" \
+            "$shipped/ai-barrier/bin/ai-barrier" "$shipped/ai-barrier/bin/ai-barrier-launcher"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.arch }}
