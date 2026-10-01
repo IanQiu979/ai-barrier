@@ -13,7 +13,7 @@ system maps onto the code so nobody re-derives it, and what the renders in `roun
 | Tokens (surfaces, hairlines, ink, lights, type, spacing, radii, motion), `Brand.name` | `Theme.swift` — the only file allowed to spell a colour |
 | Reusable pieces (lights, pills, cards, buttons, switch, key entry, ring, sheet chrome, dropdown, the mark) | `Components.swift` |
 | The view-model contract (`VaultPresentable`), plus `PreviewVaultStore` (the mockups' data) | `VaultPresentable.swift` — read its header before the views |
-| The running app's conformer over the Kit's `VaultStore`, and the headless proof / real-data renderer | `LiveVaultStore.swift`, `VaultProof.swift` (`AIBarrierApp --prove-vault …`) |
+| The running app's conformer over the Kit's `VaultStore`, and the headless proof / real-data renderer | `LiveVaultStore.swift`, `VaultProof.swift` (`AIBarrierApp --prove-vault …`, debug builds only) |
 | Shell: sidebar, content column, inspector, sheet layer, `AppSection`, `VaultSheet`, `referenceDate` / `staticRender` environment | `AppShell.swift` |
 | Screens | `VaultScreen.swift` (01), `Sheets.swift` (02, 03, 05, 06), `TimeLocksScreen.swift` (07), `OwnerKeyViews.swift` (04 + the Owner key section), `AIBarrierApp.swift` (08, the menu bar), `BarrierScreens.swift` (Activity, AI tools, Watched folders), `SettingsView.swift`, `OnboardingView.swift` |
 | Previews and the headless renderer | `DesignPreviews.swift`; `AIBarrierApp --render-design <dir> [--render-scale 1\|2]` |

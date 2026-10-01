@@ -1316,6 +1316,29 @@ literally and symlink-resolved), `AI_BARRIER_VAULT_KEYCHAIN_FILE` and `AI_BARRIE
 real store it also refuses an AI lineage and any `--clock-offset`, each checked on its own. A
 copied store gains nothing on scratch: time-lock-only passwords are sealed by the store secret in
 the login keychain, which a scratch keychain file does not hold. `VaultProofGuardTests` runs the
-demonstrated command against the built binary and fails without the check. Compiling the harness
-out of release builds is the stronger answer and is tracked separately, because the packaging
-gate's bundle proof drives the shipped binary.
+demonstrated command against the built binary and fails without the check.
+
+**Compiled out of release, 2026-10-01.** A runtime guard is code that can be misconfigured,
+refactored away or reasoned around, and a security product's shipped binary should not carry a
+test door at all, so VaultProof.swift (the harness, `--clock-offset`, and the real-data renderer
+only it calls) and its dispatch in `Entry.main` are now `#if DEBUG`. SwiftPM defines `DEBUG` for
+the debug configuration in every target and never for release, so there is no per-target flag to
+drift out of step between the app and its tests. A release binary does not refuse the flag — it
+does not know it: `--prove-vault` falls through to the ordinary app launch. That is proven on the
+binary, not inferred from the build setting: `scripts/check-proof-hooks.sh --absent` finds none
+of the harness's type names (emitted for the runtime whether or not symbols are stripped), its
+long literals or its symbols, `build-app.sh` runs it on every non-debug bundle, `release.yml` runs
+it on the extracted app archive before upload, and `--present` on a debug build is the control
+that the probe can see them. Its limit: Swift keeps literals of 15 bytes or fewer inside
+instructions, so a bare `"--prove-vault"` check written elsewhere without the harness's types
+would not be seen. The runtime guard above stays — it protects the debug build developers and
+`swift test` run.
+
+What this costs, stated plainly: the packaging gate never did drive the shipped binary. Until this
+change `scripts/test-packaging.sh` built its bundle, archives and installer in the **debug**
+configuration, so its vault proof was a debug-app proof already. It now has two named scopes:
+RELEASE (bundle, archives, installer and tap built in release, harness absent from the release
+app binary and from the shipped archive) and DEBUG (the 36-step `acceptance-m8-app.sh` vault proof
+on a debug app binary, with the release CLI). Still unproven by any gate: the vault *behaviour*
+of the release app binary itself — `LiveVaultStore` compiled with optimisation is exercised only
+by hand. `swift test` likewise runs debug only.

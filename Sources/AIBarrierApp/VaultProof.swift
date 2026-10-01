@@ -2,6 +2,16 @@ import AppKit
 import SwiftUI
 import AIBarrierKit
 
+// Debug builds only. A security product's release binary must not carry a headless path that
+// drives the real store and moves its clock, however well guarded at runtime: guards can be
+// misconfigured, refactored away or reasoned around, while code that is not compiled cannot be
+// reached. So this whole file — the harness, its `--clock-offset`, and the real-data renderer it
+// alone calls — exists only under `DEBUG`, which SwiftPM defines for the debug configuration and
+// never for release. `scripts/check-proof-hooks.sh --absent` proves a release binary holds none
+// of it, and `build-app.sh` runs that on every release bundle. The runtime guard below still
+// protects the debug build, which developers and the test suite run.
+#if DEBUG
+
 /// `AIBarrierApp --prove-vault <command> [--clock-offset <seconds>] [args]`: the app's own
 /// vault path, driven from a script and without a window. Every command runs through
 /// `LiveVaultStore` — the same adapter the screens use — against whatever `AI_BARRIER_HOME`,
@@ -272,3 +282,5 @@ enum LiveRenderer {
         }
     }
 }
+
+#endif

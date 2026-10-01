@@ -2,6 +2,10 @@ import XCTest
 import AIBarrierKit
 @testable import AIBarrierApp
 
+// VaultProof exists only in debug builds (see its header); a release build has nothing here to
+// test, and `scripts/check-proof-hooks.sh` proves that absence on the release binary instead.
+#if DEBUG
+
 /// What this protects: the app binary's headless `--prove-vault` harness was a way around the
 /// barrier. Until 2026-10-01 it drove whatever store the environment named — the real one by
 /// default — with no terminal guard, and `--clock-offset` moved the Kit's clock, so from a shell
@@ -132,3 +136,5 @@ final class VaultProofGuardTests: XCTestCase {
         XCTAssertTrue(out.contains("owner-key=none"), out)
     }
 }
+
+#endif
