@@ -9,15 +9,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 /// `AIBarrierApp --render-design <dir> [--render-scale 1|2] [--render-width <px>]` writes the
-/// design screens as PNGs headlessly and exits without opening a window; `--prove-vault …` drives
-/// the live vault from a script (VaultProof.swift); anything else runs the app.
+/// design screens as PNGs headlessly and exits without opening a window; in a debug build only,
+/// `--prove-vault …` drives the live vault from a script (VaultProof.swift); anything else runs
+/// the app.
 @main
 enum Entry {
     static func main() {
         let args = CommandLine.arguments
+        #if DEBUG
+        // The proof harness is compiled out of release builds: a release binary does not know the
+        // flag, and `scripts/check-proof-hooks.sh` (run by build-app.sh on every release bundle)
+        // fails the build if its strings or types ever reach one. See VaultProof.swift.
         if let index = args.firstIndex(of: "--prove-vault") {
             VaultProof.main(Array(args[(index + 1)...]))
         }
+        #endif
         if let index = args.firstIndex(of: "--render-design"), index + 1 < args.count {
             let scale = args.firstIndex(of: "--render-scale").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 2
             let width = args.firstIndex(of: "--render-width").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil }

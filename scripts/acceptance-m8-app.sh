@@ -1,7 +1,10 @@
 #!/bin/bash
 # M8 app acceptance: the vault screens' own path (`LiveVaultStore`, the adapter the app's views
 # use) proven end to end, headlessly, against a SCRATCH store with real encrypted images —
-# never the account's `~/.ai-barrier`, never the login keychain, never a window.
+# never the account's `~/.ai-barrier`, never the login keychain, never a window. It drives the
+# app's `--prove-vault` harness, which only a DEBUG build contains, so `--app` must be a debug
+# binary: this proves the vault behaviour, not the shipped (release) app binary — that one is
+# inspected by scripts/check-proof-hooks.sh --absent in scripts/test-packaging.sh.
 #
 #   scripts/acceptance-m8-app.sh [--app <AIBarrierApp binary>] [--cli <ai-barrier binary>]
 #                                [--render <dir>] [--agent-label <launchd label>] [--wait-agent]
@@ -58,6 +61,10 @@ if [ -z "$APP" ] || [ -z "$CLI" ]; then
 fi
 [ -x "$APP" ] || { echo "no app binary at $APP" >&2; exit 1; }
 [ -x "$CLI" ] || { echo "no CLI binary at $CLI" >&2; exit 1; }
+# `--prove-vault` exists only in debug builds. A release app binary does not know the flag and would
+# start the real app with its window instead, so refuse one up front rather than hang.
+"$ROOT/scripts/check-proof-hooks.sh" --present "$APP" >/dev/null 2>&1 || {
+  echo "$APP has no --prove-vault harness (a release build compiles it out); point --app at a debug build" >&2; exit 2; }
 
 say "Scratch store at $SCRATCH (one fake tool; the real catalog is not used)"
 FAKE="aibfake$$"

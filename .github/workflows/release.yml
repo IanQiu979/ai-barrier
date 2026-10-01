@@ -55,6 +55,15 @@ jobs:
         run: |
           swift test
           scripts/package-release.sh --version "$VERSION" --output dist
+      # `swift test` runs the debug configuration, where the `--prove-vault` test harness exists;
+      # the archive is release, where it must not. Inspect the app binary that is about to ship.
+      - name: Verify the shipped app has no --prove-vault harness
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          shipped=$(mktemp -d)
+          tar -xzf "dist/ai-barrier-app-$VERSION-darwin-${{ matrix.arch }}.tar.gz" -C "$shipped"
+          scripts/check-proof-hooks.sh --absent "$shipped/AI Barrier.app/Contents/MacOS/AI Barrier"
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.arch }}
