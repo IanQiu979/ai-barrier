@@ -42,10 +42,11 @@ swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --product AI
 swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --product ai-barrier
 swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --product ai-barrier-launcher
 BIN_DIR=$(swift build --package-path "$ROOT" --configuration "$CONFIGURATION" --show-bin-path)
-# The `--prove-vault` test harness is compiled only into debug builds. Every other bundle is one
-# that could ship, so refuse it if the harness's code reached the app binary (FINDINGS §21.2).
+# The test-harness seams (`--prove-vault`, the file keychain, the system-root layout) are compiled
+# only into debug builds. Every other bundle is one that could ship, so refuse it if any seam's
+# code reached any of its three binaries (FINDINGS §21.2).
 if [ "$CONFIGURATION" != debug ]; then
-  "$ROOT/scripts/check-proof-hooks.sh" --absent "$BIN_DIR/AIBarrierApp"
+  "$ROOT/scripts/check-proof-hooks.sh" --absent "$BIN_DIR/AIBarrierApp" "$BIN_DIR/ai-barrier" "$BIN_DIR/ai-barrier-launcher"
 fi
 
 mkdir -p "$(dirname "$OUTPUT")" "$OUTPUT/Contents/MacOS" "$OUTPUT/Contents/Resources"

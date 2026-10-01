@@ -11,6 +11,11 @@
 # (trap), even on failure. --real-cursor also opens the real Cursor on the scratch file (alert
 # mode only; refused if Cursor is already running so we never quit yours).
 #
+# `--system-root` exists only in DEBUG builds — a release binary does not know the flag and would
+# install the REAL daemon — so this builds and installs the debug CLI and refuses, before the first
+# sudo, a binary without it (scripts/check-proof-hooks.sh). Its proof (and step 5's CPU numbers) is
+# therefore about a debug binary, not the shipped one.
+#
 # What it proves, in order (the M1 acceptance bar):
 #   1. doctor passes: every piece root-owned, daemon running as root
 #   2. as your user, `launchctl bootout` and `kill` on the daemon both fail
@@ -45,12 +50,14 @@ wait_for(){ # wait_for <seconds> <description> <command...>
 }
 
 say "Building"
-(cd "$ROOT" && swift build -c release 2>&1 | tail -1) || exit 1
+(cd "$ROOT" && swift build --product ai-barrier 2>&1 | tail -1) || exit 1
+"$ROOT/scripts/check-proof-hooks.sh" --present "$ROOT/.build/debug/ai-barrier" system-root system-root-flag >/dev/null 2>&1 || {
+  echo "$ROOT/.build/debug/ai-barrier has no --system-root harness and would install the real daemon; it must be a debug build"; exit 2; }
 SCRATCH="$(mktemp -d /private/tmp/ai-barrier-m1.XXXXXX)"
 chmod 755 "$SCRATCH"
 FOLDER="$SCRATCH/protected"; CFG="$SCRATCH/config.json"; HOME_DIR="$SCRATCH/home"
 mkdir -p "$FOLDER" "$HOME_DIR" "$SCRATCH/bin"
-cp "$ROOT/.build/release/ai-barrier" "$SCRATCH/bin/ai-barrier"
+cp "$ROOT/.build/debug/ai-barrier" "$SCRATCH/bin/ai-barrier"
 cp /usr/bin/tail "$SCRATCH/bin/cursor"          # a process whose name is "cursor" and that really reads
 echo "TOP SECRET 42" > "$FOLDER/notes.txt"
 export AI_BARRIER_CONFIG="$CFG" AI_BARRIER_HOME="$HOME_DIR"

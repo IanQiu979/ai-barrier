@@ -17,12 +17,15 @@ trap cleanup EXIT
 
 # Two scopes, kept apart so a pass of one is never read as the other:
 #   RELEASE — the configuration that ships. The bundle, archives, installer and tap below are all
-#             built in release, and the release app binary is inspected for the `--prove-vault`
-#             test harness, which must be compiled out of it (build-app.sh refuses otherwise;
-#             this gate checks again, explicitly).
+#             built in release, and every shipped binary (app, CLI, launcher; in the bundle and in
+#             both archives) is inspected for the test-harness seams — `--prove-vault`, the
+#             `AI_BARRIER_VAULT_KEYCHAIN_FILE` file keychain, `AI_BARRIER_SYSTEM_ROOT` and the
+#             CLI's `--system-root` — which must be compiled out of them (build-app.sh refuses
+#             otherwise; this gate checks again, explicitly).
 #   DEBUG   — the behavioural vault proof. `acceptance-m8-app.sh` drives the app through
-#             `--prove-vault`, which exists only in debug builds, so that half runs a debug app
-#             binary: it proves the vault logic, NOT the shipped app binary.
+#             `--prove-vault` and keeps the store secret out of the login keychain through the file
+#             keychain, both of which exist only in debug builds, so that half runs a debug app
+#             binary AND a debug CLI: it proves the vault logic, NOT the shipped binaries.
 echo "== RELEASE configuration: the bundle and archives that ship =="
 APP="$TEST_ROOT/AI Barrier.app"
 if "$ROOT/scripts/build-app.sh" --configuration debug --output "$TEST_ROOT/Invalid.app" --version "$VERSION-test" >/dev/null 2>&1; then
@@ -30,7 +33,7 @@ if "$ROOT/scripts/build-app.sh" --configuration debug --output "$TEST_ROOT/Inval
   exit 1
 fi
 "$ROOT/scripts/build-app.sh" --configuration release --output "$APP"
-"$ROOT/scripts/check-proof-hooks.sh" --absent "$APP/Contents/MacOS/AI Barrier"
+"$ROOT/scripts/check-proof-hooks.sh" --absent "$APP/Contents/MacOS/AI Barrier" "$APP/Contents/MacOS/ai-barrier" "$APP/Contents/MacOS/ai-barrier-launcher"
 test -x "$APP/Contents/MacOS/AI Barrier"
 test -x "$APP/Contents/MacOS/ai-barrier"
 test -x "$APP/Contents/MacOS/ai-barrier-launcher"
@@ -87,27 +90,34 @@ test -f "$TAP/Casks/ai-barrier.rb"
 /usr/bin/ruby -c "$TAP/Formula/ai-barrier.rb"
 /usr/bin/ruby -c "$TAP/Casks/ai-barrier.rb"
 
-# The shipped archive itself, not just the bundle build-app.sh produced on the way to it.
-mkdir "$TEST_ROOT/shipped-app"
+# The shipped archives themselves, not just the bundle build-app.sh produced on the way to them:
+# the app archive (cask) and the CLI archive (formula, install.sh) each carry their own copies.
+mkdir "$TEST_ROOT/shipped-app" "$TEST_ROOT/shipped-cli"
 tar -xzf "$APP_ARCHIVE" -C "$TEST_ROOT/shipped-app"
-"$ROOT/scripts/check-proof-hooks.sh" --absent "$TEST_ROOT/shipped-app/AI Barrier.app/Contents/MacOS/AI Barrier"
+tar -xzf "$CLI_ARCHIVE" -C "$TEST_ROOT/shipped-cli"
+SHIPPED="$TEST_ROOT/shipped-app/AI Barrier.app/Contents/MacOS"
+"$ROOT/scripts/check-proof-hooks.sh" --absent "$SHIPPED/AI Barrier" "$SHIPPED/ai-barrier" "$SHIPPED/ai-barrier-launcher" \
+  "$TEST_ROOT/shipped-cli/ai-barrier/bin/ai-barrier" "$TEST_ROOT/shipped-cli/ai-barrier/bin/ai-barrier-launcher"
 
-echo "== DEBUG configuration: the vault behaviour proof (not the shipped app binary) =="
+echo "== DEBUG configuration: the vault behaviour proof (not the shipped binaries) =="
 DEBUG_APP="$TEST_ROOT/debug/AI Barrier.app"
 "$ROOT/scripts/build-app.sh" --configuration debug --output "$DEBUG_APP"
-# The control for the release check above: the same probe must see the harness in a debug build,
-# or "absent" would only mean the probe is blind.
-"$ROOT/scripts/check-proof-hooks.sh" --present "$DEBUG_APP/Contents/MacOS/AI Barrier"
+# The control for the release check above: the same probe must see every seam in the debug build
+# of each binary that links it, or "absent" would only mean the probe is blind.
+"$ROOT/scripts/check-proof-hooks.sh" --present "$DEBUG_APP/Contents/MacOS/AI Barrier" prove-vault keychain-file system-root
+"$ROOT/scripts/check-proof-hooks.sh" --present "$DEBUG_APP/Contents/MacOS/ai-barrier" keychain-file system-root system-root-flag
+"$ROOT/scripts/check-proof-hooks.sh" --present "$DEBUG_APP/Contents/MacOS/ai-barrier-launcher" keychain-file system-root
 # The app's vault path end to end (LiveVaultStore over the Kit's store) on a scratch store with
-# real images: the owner key, move in/out, open/seal, the idle reseal and a time-lock. The app
-# binary is the debug one (the harness is not in release); the CLI is the shipped release one.
-# Needs hdiutil (~1 min); AIB_SKIP_M8_APP_PROOF=1 skips it.
-BEHAVIOUR="vault behaviour proven on a debug app binary"
+# real images: the owner key, move in/out, open/seal, the idle reseal and a time-lock. Both
+# binaries are the debug ones: the harness and the file keychain that keeps the scratch store's
+# secret out of the login keychain are not in release. Needs hdiutil (~1 min);
+# AIB_SKIP_M8_APP_PROOF=1 skips it.
+BEHAVIOUR="vault behaviour proven on a debug app binary and a debug CLI"
 if [ "${AIB_SKIP_M8_APP_PROOF:-0}" != 1 ]; then
-  "$ROOT/scripts/acceptance-m8-app.sh" --app "$DEBUG_APP/Contents/MacOS/AI Barrier" --cli "$APP/Contents/MacOS/ai-barrier"
+  "$ROOT/scripts/acceptance-m8-app.sh" --app "$DEBUG_APP/Contents/MacOS/AI Barrier" --cli "$DEBUG_APP/Contents/MacOS/ai-barrier"
 else
   BEHAVIOUR="vault behaviour proof SKIPPED (AIB_SKIP_M8_APP_PROOF=1)"
   echo "SKIPPED: acceptance-m8-app.sh — $BEHAVIOUR"
 fi
 
-echo "packaging checks passed: release bundle, archives, installer and tap built in release with the --prove-vault harness absent; $BEHAVIOUR"
+echo "packaging checks passed: release bundle, archives, installer and tap built in release with every test-harness seam absent from the app, CLI and launcher; $BEHAVIOUR"

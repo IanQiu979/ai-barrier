@@ -2,9 +2,11 @@
 # M8 app acceptance: the vault screens' own path (`LiveVaultStore`, the adapter the app's views
 # use) proven end to end, headlessly, against a SCRATCH store with real encrypted images —
 # never the account's `~/.ai-barrier`, never the login keychain, never a window. It drives the
-# app's `--prove-vault` harness, which only a DEBUG build contains, so `--app` must be a debug
-# binary: this proves the vault behaviour, not the shipped (release) app binary — that one is
-# inspected by scripts/check-proof-hooks.sh --absent in scripts/test-packaging.sh.
+# app's `--prove-vault` harness, which only a DEBUG build contains, and keeps the scratch store's
+# secret out of the login keychain through `AI_BARRIER_VAULT_KEYCHAIN_FILE`, which also only a
+# DEBUG build knows — so `--app` and `--cli` must both be debug binaries: this proves the vault
+# behaviour, not the shipped (release) binaries — those are inspected by
+# scripts/check-proof-hooks.sh --absent in scripts/test-packaging.sh.
 #
 #   scripts/acceptance-m8-app.sh [--app <AIBarrierApp binary>] [--cli <ai-barrier binary>]
 #                                [--render <dir>] [--agent-label <launchd label>] [--wait-agent]
@@ -62,9 +64,13 @@ fi
 [ -x "$APP" ] || { echo "no app binary at $APP" >&2; exit 1; }
 [ -x "$CLI" ] || { echo "no CLI binary at $CLI" >&2; exit 1; }
 # `--prove-vault` exists only in debug builds. A release app binary does not know the flag and would
-# start the real app with its window instead, so refuse one up front rather than hang.
-"$ROOT/scripts/check-proof-hooks.sh" --present "$APP" >/dev/null 2>&1 || {
-  echo "$APP has no --prove-vault harness (a release build compiles it out); point --app at a debug build" >&2; exit 2; }
+# start the real app with its window instead, so refuse one up front rather than hang. Neither
+# does a release binary know `AI_BARRIER_VAULT_KEYCHAIN_FILE`: it would put the scratch store's
+# secret in the login keychain, so refuse a release app or CLI before either touches the store.
+"$ROOT/scripts/check-proof-hooks.sh" --present "$APP" prove-vault keychain-file >/dev/null 2>&1 || {
+  echo "$APP has no --prove-vault harness or file keychain (a release build compiles them out); point --app at a debug build" >&2; exit 2; }
+"$ROOT/scripts/check-proof-hooks.sh" --present "$CLI" keychain-file >/dev/null 2>&1 || {
+  echo "$CLI has no file keychain (a release build compiles it out) and would write the scratch store's secret to the login keychain; point --cli at a debug build" >&2; exit 2; }
 
 say "Scratch store at $SCRATCH (one fake tool; the real catalog is not used)"
 FAKE="aibfake$$"

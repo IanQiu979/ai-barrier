@@ -849,10 +849,16 @@ public enum Installers {
 
     /// The overrides worth carrying into the agent's environment, when set: the state dir and
     /// the file keychain of a scratch run, and the config whose catalog names the offenders the
-    /// agent seals open items against (the watcher bakes the same path in as `--config`).
+    /// agent seals open items against (the watcher bakes the same path in as `--config`). The
+    /// file keychain exists only in debug builds, so a release binary neither knows nor carries it.
     public static func vaultAgentEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var out: [String: String] = [:]
-        for key in ["AI_BARRIER_HOME", "AI_BARRIER_CONFIG", "AI_BARRIER_VAULT_KEYCHAIN_FILE"] {
+        #if DEBUG
+        let keys = ["AI_BARRIER_HOME", "AI_BARRIER_CONFIG", "AI_BARRIER_VAULT_KEYCHAIN_FILE"]
+        #else
+        let keys = ["AI_BARRIER_HOME", "AI_BARRIER_CONFIG"]
+        #endif
+        for key in keys {
             if let v = env[key], !v.isEmpty { out[key] = v }
         }
         return out

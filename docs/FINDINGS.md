@@ -360,7 +360,8 @@ daemon.
 * **Harness.** `--system-root <dir>` / `AI_BARRIER_SYSTEM_ROOT` prefixes the whole layout and
   suffixes the labels with `.harness`, so the acceptance script bootstraps a throwaway daemon into
   the real system domain from a root-owned scratch root and removes it on exit. Nothing under
-  `/Library`, `/etc` or `/var/db` is touched.
+  `/Library`, `/etc` or `/var/db` is touched. Debug builds only since 2026-10-01 (§21.2): the
+  script runs a debug CLI.
 
 ### Not yet verified (needs the captain's sudo)
 
@@ -1339,6 +1340,40 @@ change `scripts/test-packaging.sh` built its bundle, archives and installer in t
 configuration, so its vault proof was a debug-app proof already. It now has two named scopes:
 RELEASE (bundle, archives, installer and tap built in release, harness absent from the release
 app binary and from the shipped archive) and DEBUG (the 36-step `acceptance-m8-app.sh` vault proof
-on a debug app binary, with the release CLI). Still unproven by any gate: the vault *behaviour*
-of the release app binary itself — `LiveVaultStore` compiled with optimisation is exercised only
-by hand. `swift test` likewise runs debug only.
+on a debug app binary, with the release CLI until the follow-up below). Still unproven by any
+gate: the vault *behaviour* of the release app binary itself — `LiveVaultStore` compiled with
+optimisation is exercised only by hand. `swift test` likewise runs debug only.
+
+**The two remaining harness seams, compiled out of release the same way (2026-10-01).** Both
+were environment switches that every binary linking the Kit — the app, the CLI *and* the
+launcher — honoured in release:
+
+* `AI_BARRIER_VAULT_KEYCHAIN_FILE`: `VaultStore.init` took `FileKeychain.fromEnvironment` over
+  the login keychain for the store secret, and `Installers.vaultAgentEnvironment` carried the
+  variable into the vault agent's plist. It never moved the registry, images or clock, but a
+  first owner-key setup or `vault key repair` run with it set would have put the real store
+  secret — what opens time-lock-only items without a human — in a same-user-readable file.
+* `AI_BARRIER_SYSTEM_ROOT` and the CLI's `--system-root`: `SystemLayout.current` re-rooted every
+  root-mode path and suffixed the labels with `.harness`. It held no vault path and could not
+  reach the root daemon (root-owned plist, `sudo`'s `env_reset`); a same-user caller could only
+  make `status`, `doctor` or the app misreport the root install.
+
+`FileKeychain`, the variable in the agent environment, `SystemLayout.current`'s environment read,
+`SystemLayout.harness(root:)`/`harnessSuffix`, and the flag in the CLI's valued-option table and
+its `setenv` are now `#if DEBUG`. A release binary does not know either: the store secret is
+always the login keychain item, and the layout is always the real one (`--system-root` is an
+unknown flag, which this CLI ignores like any other — so `sudo ai-barrier install --system
+--system-root X` on a release binary installs the *real* daemon; `acceptance-m1.sh` refuses a
+binary without the seam before its first `sudo` for exactly that reason).
+`scripts/check-proof-hooks.sh` now names four seams (`prove-vault`, `keychain-file`,
+`system-root`, `system-root-flag`) with markers each probe can see in a debug build (`FileKeychain`,
+the two variable names, the CLI's `system-root` table entry); `--absent` checks all of them on
+every binary of the release bundle and of both shipped archives (`build-app.sh`,
+`test-packaging.sh`, `release.yml`), and `--present <binary> <seam>…` is the debug control per
+binary. The harness keeps them by running debug binaries: `acceptance-m1.sh`, `-m2.sh`, `-m8.sh`
+and `-m8-app.sh` build or require the debug CLI (and app) and refuse, up front, one that lacks the
+seam they rely on — a release CLI would otherwise write the scratch store's secret to the login
+keychain or install the real agent label — and the DEBUG scope of `test-packaging.sh` now runs
+`acceptance-m8-app.sh` with the debug bundle's CLI. Consequence: the M1, M2 and M8.5 acceptance
+proofs (M1's idle-CPU numbers included) are now statements about debug binaries, like the M8 app
+proof already was.
